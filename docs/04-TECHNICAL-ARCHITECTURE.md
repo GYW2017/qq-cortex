@@ -77,9 +77,10 @@ flowchart TB
 
 ## 三、端到端消息处理与三级门控流水线
 
-### 3.1 入站解析与 Stage 0 零延迟媒体登记（`OneBotClient` + `MediaResolver`）
-1. `OneBotClient` 通过持久化 WebSocket (`ws://127.0.0.1:3002`) 接收 OneBot v11 `array` 消息段事件：
+### 3.1 入站解析、心跳看门狗与 Stage 0 零延迟媒体登记（`OneBotClient` + `MediaResolver`）
+1. `OneBotClient` 通过持久化 WebSocket (`ws://127.0.0.1:3002`，内置 `30s` `ping/pong` 心跳与 `95s` 半开假死看门狗主动重连) 接收 OneBot v11 `array` 消息段事件：
    - 解析 `text`、`at`（区分 `@<self_qq>` 与 `@其他成员/其他Bot`）、`reply`（优先查本地 SQLite 最近消息秒级还原被引用人 ID 与摘要，未命中回退 `/get_msg`）、`face`、`forward`（递归展开合并转发与内嵌卡片）、`json`（提取小程序/B 站/链接卡片标题与干净 URL）。
+   - **防身份伪造提示词清洗**：入站自动剥离发送者昵称/群名片中的换行控制符并将半角 `[` `]` 归一化为全角 `［` `］`，唤醒提示词对多行消息正文添加 `│` 续行缩进，杜绝群友通过改名片或多行换行伪造 `[主人]` 标记行。
    - 将双击头像 `notify.poke`（目标为本机 QQ）自动转换为虚拟直达互动消息。
 2. **媒体两阶段解耦（Stage 0）**：
    - 收到图片、动画表情、商城表情 (`mface`)、语音 (`record`)、短视频 (`video`) 时，**入站阶段绝不阻塞下载大文件**，仅将文件引用登记至 `media_items` 表（严格绑定 `scope_key`）。
@@ -93,7 +94,7 @@ flowchart TB
 3. **直达呼叫判定（`isDirect`）**：私聊、群内显式 `@<self_qq>`、引用回复本机器人消息，或文本包含唤醒词（`bot.primary_name` 及 `bot.aliases`）。
 4. **反抢话铁律**：群消息非直达呼叫本机，但 `@` 了其他群友或引用/呼叫了同群其他 Bot（配置于 `gate.peer_bots`，如 `300000001`）时，强制 `record_only`。
 5. **同群 Bot 防乒乓熔断**：发送者属于 `peer_bots` 时，若未点名本机则一律忽略；即使点名本机，每个 `(scopeKey, peerBotId)` 在 `300 秒` 冷却窗口内最多放行 `1` 次，并标记 `targetIsPeerBot = true`。
-6. **非主人高频刷屏熔断**：在防抖合并**之前**对原始直达触发计数——同一非主人用户在 `60 秒` 内直达呼叫超过 `8 次`，自动对该用户静默 `300 秒`；主人 `bot.owner_qq`（如示例 `100000001`）永久豁免。
+6. **非主人高频刷屏熔断（前置落库去重）**：先经 SQLite `platform_msg_id` 唯一约束过滤 WS 重连重放事件，再在防抖合并**之前**对真实新直达触发计数——同一非主人用户在 `60 秒` 内直达呼叫超过 `8 次`，自动对该用户静默 `300 秒`（限流窗口表周期性自动清理防内存滞留）；主人 `bot.owner_qq`（如示例 `100000001`）永久豁免。
 7. **仅 `@` 唤醒群（`gate.at_only_groups`，如示例 `200000003`）与紧急配额保护态（`< 5%`）**：非直达消息一律 `record_only`。
 
 ### 3.3 P1 / P2 / P3 三档注意力调度与 `PreInvocation` 运行中插话（`TurnQueue`）
@@ -102,16 +103,17 @@ flowchart TB
   2. **P2 热群跟进窗口（`hot_window_sec = 240s`）**：机器人在某群发言后的 **4 分钟内**自动将该群置为 `hot` 热聊态（首条 `4.5s` 防抖，追发延长 `2.5s`，上限 `10s`）。支持 4B 返回 `defer` 时顺延 `3.5s`（最多 1 次）等群友把半截话或截图发完。
   3. **P3 冷群固定窗口聚合与冷却（`cold_aggregate_ms = 15000ms`、`cold_cooldown_sec = 600s`）**：超过 4 分钟未发言退回冷群观察态，固定聚合 15 秒内的新消息一次性送审。
 - **`PreInvocation` 主聊白名单插话与未消费回退**：仅当某会话正在跑**主聊轮次**（`isMainChatTurn === true`，排除闹钟与分身回调轮次）时，新到达的同会话消息可在下一步模型调用前由 `PreInvocation` 钩子实时拉取并通过 `injectSteps` 注入当前轮；若模型恰好处在收尾阶段未消费该注入消息，轮次结束时自动退回 `pendingBatches` 重新调度，确保 0 丢消息。
+- **两阶段定时闹钟状态机（`pending -> firing -> fired`）**：`tickAlarms` 带防重入锁与会话忙碌原地顺延；若闹钟轮次在未发出任何气泡前异常中断，自动退回 `pending` 并在 `60s` 后重试（上限 2 次，守护进程重启自动通过 `recoverInterruptedAlarms` 自愈恢复）；若已发出提醒则直接置 `fired` 防止重复响铃。
 
 ### 3.4 L2 本地显卡 4B 门控：冷群 `1-token top_logprobs` 初筛 + 三态 JSON（`Local4BGate`）
 对 P2 / P3 被动群聊批次，调用常驻本机 `127.0.0.1:18791` 的 `llama-server`（`Qwen3.5-4B-Q4_K_M.gguf`）：
 - **冷群单表情 0ms 快筛（`ignore_idle_lone_sticker`）**：冷群未读若仅为孤立单张表情包（`stk_*`）且无文本，0ms 直接拦截。
-- **冷群 `1-token top_logprobs` 毫秒级二元初筛（`cold_logprobs_prefilter`）**：对 P3 冷群批次先请求 `n_predict: 1, logprobs: 5`，计算 `P(wake) / (P(wake) + P(skip))` 归一化唤醒概率；低于冷群初筛线时 ~15ms 直接静默拦截，越过初筛线才升级到完整三态 JSON 提取理由。
-- **三态 JSON 输出与反向拦截极性（`wake | defer | ignore`）**：在均衡/活跃群或 P2 热群态下，仅当 `action === "ignore"` 且置信度达标时才拦截；在高阈值克制群冷态下则要求明确 `wake` 且置信度达标才冒泡，异常时保持 **Fail-Silent**。
+- **冷群 `1-token top_logprobs` 毫秒级二元初筛（`cold_logprobs_prefilter`）**：对 P3 冷群批次先请求 `n_predict: 1, logprobs: 5`，校验 `P(wake) + P(ignore) >= 0.5` 概率质量门槛后计算归一化唤醒概率；低于冷群初筛线时 ~15ms 直接静默拦截，越过初筛线或概率质量不足时升级到完整三态 JSON 提取理由。
+- **三态 JSON 输出与反向拦截极性（`wake | defer | ignore`）**：在均衡/活跃群或 P2 热群态下，仅当 `action === "ignore"` 且置信度达标时才拦截（解析异常显式计入 `stats.errors` 并在热群保持 Fail-Open 不漏接话）；在高阈值克制群冷态下则要求明确 `wake` 且置信度达标才冒泡，异常时保持 **Fail-Silent**。
 
-### 3.5 L3 出站护栏与防重幂等（`OutboundGuard` + `turn_sent_log`）
-- **内容校验**：拦截本地工作目录绝对路径泄露与内部工具堆栈报错，清理单行短消息末尾机械句号，校验每轮气泡数与清理后字数预算。
-- **宁漏勿重幂等账本（`turn_sent_log`）**：在发起 HTTP `/send_group_msg` 或 `/send_private_msg` **之前**，以 `(turn_id, segment_idx)` 唯一主键写入 `in_flight` 记录；若传输状态未明或同一轮重复触发同一序号，唯一约束直接拦截，杜绝群聊复读刷屏。
+### 3.5 L3 出站护栏与三态防重幂等（`OutboundGuard` + `turn_sent_log`）
+- **内容与文件防泄密校验**：拦截本地工作目录绝对路径泄露与内部工具堆栈报错，清理单行短消息末尾机械句号，校验每轮气泡数与清理后字数预算；私聊发文件前对高达 24MB 文件执行 `256KB` 流式分块 PEM 私钥与高危凭据扫描。
+- **三态幂等账本（`turn_sent_log`）与引用/`@` 容错**：在发起 HTTP `/send_group_msg` 或 `/send_private_msg` **之前**，以 `(turn_id, segment_idx)` 唯一主键写入 `in_flight` 记录——若遇超时或回执未明（`unknown`），保持该序号锁定宁漏勿重；若遇 OneBot 明确协议拒绝（`definitiveReject -> failed`），记录失败并递增尝试序号以免锁死同轮后续正常气泡（若因附带的 `quote_msg_id` 失效被拒则自动剥离引用头纯文本重发一次；`qq_poke` 使用独立负序号空间互不干扰）。
 
 ---
 
@@ -125,7 +127,7 @@ flowchart TB
 | **Layer 2：`PreToolUse` 默认拒绝白名单** | `agent-home/.agents/hooks.json` -> `pre-tool-check.mjs` -> `PreToolGuard` | 1. **Fail-Closed**：守护进程未响应、密钥不匹配或轮次已结束一律返回 `deny`<br>2. **Default-Deny 白名单**：除显式放行的工具与 `bot-agy` MCP 命名空间外一律拒绝<br>3. **`read_file` / `view_file` 真实路径牢笼**：经 `fs.realpathSync` 解析软硬链接后，严格限制仅可读取当前会话专属目录 `agent-home/media_cache/<safeScope>/*`<br>4. **子代理与重工具配额锁**：内存原子执行单轮搜索上限、任务前置报信锁与群聊冷却 |
 | **Layer 3：同进程不可伪造世代鉴权** | `daemon-mcp-bridge.mjs` -> `POST /internal/mcp` | 子进程启动时由父进程注入随机 32 字节 `BOT_AGY_IPC_SECRET`、固定 `BOT_AGY_SCOPE_KEY` 与唯一进程世代号 `BOT_AGY_PROC_GEN`；模型参数中**不存在 `scope_key` 字段**，无法伪造跨群或跨私聊调用 |
 | **Layer 4：记忆读写与双缓冲蒸馏物理分桶** | `MemoryMcpService` + `SleepRunner` | 1. 群聊请求访问 `memory/private/**`、`memory/review_pending/**` 或其他群 `public/groups/<other>.md`、`public/diary/<other>/**` 时直接拒绝；非主人私聊禁止访问任何 `public/groups/**`、`public/diary/**` 及他人印象卡<br>2. 睡眠蒸馏按 `scope_key` 独立执行且校验通过+乐观并发锁匹配后才按精确 `batchIds` 推进游标：私聊仅写 `private/<uid>/notes.md`，群聊按群分桶写 `public/groups/<gid>.md` 与 `public/diary/<gid>/<date>.md`，实现 **0% 跨群串台与 0% 私聊隐私外溢** |
-| **Layer 5：本地 WebUI 防跨站保护** | `WebUiController` (`127.0.0.1:18790`) | 强制仅绑定本机回环网卡；强制校验 `Host`（防 DNS 重绑定）、`Origin`、`Sec-Fetch-Site`、首次启动随机生成并按实例持久化于 `data/state/webui_csrf.token` 的 `X-BotAgy-Token`（防 CSRF，兼顾服务重启免刷页）以及严格 CSP 响应头 |
+| **Layer 5：受控脚本沙箱与本地 WebUI 防护** | `ScriptSandboxRunner` + `WebUiController` (`127.0.0.1:18790`) | 1. **脚本沙箱**：零外网、环境变量脱敏、POSIX `RLIMIT_AS` (512MB) / `RLIMIT_FSIZE` (64MB) + 父进程 64MB 实时磁盘配额巡检、并发信号量、弹出式 `_main()` 零特权栈帧 + `sys._getframe` 调用源白名单、可选 `owner_only` 门禁<br>2. **WebUI & IPC**：强制仅绑定本机回环网卡，`crypto.timingSafeEqual` 校验 IPC Bearer，WebUI 强制校验 `Host`、`Origin`、`Sec-Fetch-Site`、持久化于 `data/state/webui_csrf.token` 的 `X-BotAgy-Token`（防 CSRF）及严格 CSP 响应头 |
 
 ---
 
@@ -157,6 +159,6 @@ qq-cortex/
 │   ├── scheduler/                        # TurnQueue / HeavyTaskManager / SleepRunner / GrokFeedSync
 │   └── webui/                            # ActivityBus / TurnReviewStore / WebUiController / 单页前端 UI
 ├── extensions/                           # 自定义扩展工具插件目录
-├── scripts/                              # 服务启停、后端切换、Codex 授权与零明文隐私扫描脚本
-└── test/                                 # 33 个核心安全边界、门控、分身、沙箱与多模态契约测试套件
+├── scripts/                              # 服务启停、后端切换、Codex 授权、零明文隐私门禁与双平台 CI 模板 (ci.workflow.example.yml)
+└── test/                                 # 33 个核心安全边界、门控、分身、沙箱、蒸馏游标与多模态契约测试套件 (209+ 用例)
 ```

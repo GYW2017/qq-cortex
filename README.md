@@ -15,15 +15,15 @@
    - **L1 确定性硬门控 (`HardGuard`)**：$O(1)$ 反抢话铁律（群友 `@` 他人或同群友商 Bot 时绝不插嘴）、同群 Bot `300s` 防乒乓冷却、非主人高频刷屏熔断、按群分级参与策略。
    - **P1 / P2 / P3 三档调度 (`TurnQueue`)**：P1 直呼快响应（`1.2s` 合并）、P2 发言后 `240s` 热聊跟进窗口（支持 `defer` 顺延等待群友把半截话或截图发完）、P3 冷群 `15s` 聚合观察。
    - **L2 本地 GPU 守门员 (`Local4BGate`)**：基于 `llama-server` (`Qwen3.5-4B-Q4_K_M`)，结合冷群 `1-token top_logprobs` 毫秒级二元初筛与三态 JSON (`wake | defer | ignore`) 评估，零云端成本挡住 90%+ 日常水群噪音。
-3. **`PreInvocation` 运行中实时插话引导与撤回急停**
-   - 无需 PTY 伪终端，借助工作区 `PreInvocation` 钩子在每次模型推理步前拉取同会话新消息并以 `injectSteps` 动态注入当前轮（未消费消息自动退回调度队列防丢），遇触发消息被撤回立即优雅停轮。
+3. **`PreInvocation` 主聊实时插话引导与撤回急停**
+   - 无需 PTY 伪终端，借助工作区 `PreInvocation` 钩子在主聊轮次每次模型推理步前拉取同会话新消息并以 `injectSteps` 动态注入当前轮（分身回调与闹钟轮次严格隔离不吞消息，未消费注入自动退回调度队列防丢），遇触发消息被撤回立即优雅停轮。
 4. **主聊零阻塞的后台重活分身与网页游戏子代理**
    - **重活分身 (`HeavyTaskManager`)**：遇到 GIF 逐帧拆解重绘合成、高清长图细读、多轮搜 X + 搜网页深查、长时段漫游历史汇总或私聊文件修改时，`qq_dispatch_task(ack_text=...)` 一步报信派单，SQLite 账本持久化排队执行，主对话继续畅聊不卡顿。
    - **网页游戏分身 (`BrowserTaskManager`)**：支持群友合作指挥在线打牌/网页小游戏，后台标签页跨步保活并自动截图引用回传战况。
 5. **热聊零停顿双缓冲睡眠记忆蒸馏 (`SleepRunner`)**
    - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing,diary/<gid>}` 与 `memory/private/<qq>/notes.md`），群聊间按群分桶隔离、群聊与非主人私聊在代码层 100% 物理隔离。上下文达阈值时按精确消息 ID 批次无锁并发蒸馏并经乐观并发校验落盘，切新会话自动桥接过渡期新消息。
-6. **五层纵深安全防御 (Defense-in-Depth)**
-   - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、受控无网/限权 Python 脚本沙箱、以及仅监听 `127.0.0.1` 的 Host/Origin/CSRF/CSP 防护 WebUI。
+6. **五层纵深安全防御与进程级高可用隔离 (Defense-in-Depth)**
+   - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、带 512MB/64MB 资源配额与零特权栈帧隔离的无网 Python/Node 脚本沙箱、全链路子进程/WS/IPC 异常隔离与两阶段闹钟重试自愈，以及仅监听本机回环的 Host/Origin/CSRF/CSP 防护 WebUI。
 
 ---
 
