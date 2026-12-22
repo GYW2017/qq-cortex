@@ -380,8 +380,11 @@ test("2. Non-blocking background browser game: main chat stays responsive while 
       `已打开 UNO 牌桌并发好 7 张手牌：红+2、红7、蓝反转、黄5、绿9、变色牌。顶牌是红3！\n[SCREENSHOT_PATH: ${step1Shot}]\n[GAME_STATUS: WAITING_INPUT]`,
     );
 
-    // Wait briefly for async callback turn to drain on TurnQueue
-    await new Promise((r) => setTimeout(r, 80));
+    // Wait deterministically for async callback turn to drain on TurnQueue
+    const deadline1 = Date.now() + 3000;
+    while (sentGroupMsgs.length < 2 && Date.now() < deadline1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
 
     // Verify main conversation delivered quoted bubble + live screenshot, AND browser tab stays alive!
     assert.equal(sentGroupMsgs.length, 2);
@@ -424,7 +427,10 @@ test("2. Non-blocking background browser game: main chat stays responsive while 
       `成功打出红+2压制对手，随后连出变色牌清空手牌拿下第一名获胜啦！\n[SCREENSHOT_PATH: ${step2Shot}]\n[GAME_STATUS: FINISHED]`,
     );
 
-    await new Promise((r) => setTimeout(r, 80));
+    const deadline2 = Date.now() + 3000;
+    while (sentGroupMsgs.length < 3 && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
 
     // Match finished -> screenshot delivered quoting Member B (70005), background worker cleanly closed!
     assert.equal(sentGroupMsgs.length, 3);

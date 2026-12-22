@@ -11,6 +11,7 @@ import type { AgentDriver } from "../drivers/types.ts";
 import type { ExtensionRegistry } from "../extensions/registry.ts";
 import type { Local4BGate } from "../gate/local-4b-gate.ts";
 import type { QqMcpService } from "../mcp/qq-mcp.ts";
+import { bumpMemoryFileRevision } from "../memory/person-doc.ts";
 import type { MediaResolver } from "../qq/media-resolver.ts";
 import type { OneBotClient } from "../qq/onebot-client.ts";
 import { QqMusicService } from "../qq/qq-music.ts";
@@ -1434,6 +1435,7 @@ export class WebUiController {
         const tmp = `${abs}.webui.tmp`;
         fs.writeFileSync(tmp, content + "\n", "utf8");
         fs.renameSync(tmp, abs);
+        bumpMemoryFileRevision(abs);
         sendJson(res, 200, { ok: true, path: rel });
         return;
       }
@@ -1442,6 +1444,7 @@ export class WebUiController {
         const { abs, rel } = resolveSafeMemPath(String(urlObj.searchParams.get("path") ?? ""));
         if (fs.existsSync(abs)) {
           fs.rmSync(abs, { force: true });
+          bumpMemoryFileRevision(abs);
         }
         sendJson(res, 200, { ok: true, deleted: rel });
         return;

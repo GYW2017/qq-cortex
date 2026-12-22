@@ -175,9 +175,17 @@ function killProcessTreeWindows(pid: number | undefined): void {
   if (!pid || pid <= 0) return;
   try {
     if (process.platform === "win32") {
-      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { windowsHide: true, stdio: "ignore" });
+      const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.on("error", () => {});
     } else {
-      process.kill(pid, "SIGKILL");
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        process.kill(pid, "SIGKILL");
+      }
     }
   } catch {
     /* already exited */
@@ -1204,13 +1212,15 @@ export class HeavyTaskManager {
       }
     }
 
+    const MAX_STAGED_IMAGE_BYTES = 20 * 1024 * 1024;
     const staged: string[] = [];
     const candidates: Array<{ file: string; buf: Buffer; ext: string; order: number }> = [];
     for (let i = 0; i < rawFiles.length; i++) {
       const f = rawFiles[i];
       if (!f || !fs.existsSync(f)) continue;
       try {
-        if (fs.lstatSync(f).isSymbolicLink()) continue;
+        const st = fs.lstatSync(f);
+        if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_STAGED_IMAGE_BYTES) continue;
         const buf = fs.readFileSync(f);
         const ext = detectValidImageBufferExt(buf);
         if (!ext) continue;
@@ -1302,6 +1312,7 @@ export class HeavyTaskManager {
       const child: ChildProcessWithoutNullStreams = spawn(cfg.models.agy_bin, args, {
         cwd: this.agentHomeDir,
         windowsHide: true,
+        detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
         env,
       });
@@ -1375,6 +1386,22 @@ export class HeavyTaskManager {
       };
       scheduleWatchdog(input.idleTimeoutMs);
 
+      child.on("error", (err) => {
+        stderrTail = `${stderrTail}\n${err.message}`.slice(-800);
+        finish(
+          {
+            conversationId,
+            responseText: chunks.join("").trim(),
+            durationMs: Date.now() - startedMs,
+            timedOut: false,
+            error: `后台重活分身启动异常: ${err.message}`,
+          },
+          false,
+        );
+      });
+      child.stdin.on("error", () => {});
+      child.stdout.on("error", () => {});
+      child.stderr.on("error", () => {});
       child.stderr.on("data", (c) => {
         stderrTail = (stderrTail + String(c)).slice(-800);
       });

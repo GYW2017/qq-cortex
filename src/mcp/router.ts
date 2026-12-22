@@ -33,6 +33,11 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
           type: "string",
           description: "可选：需要显式引用回复的目标 msg_id（人类群友 @ 你时系统已自动挂载引用，通常无需手填）",
         },
+        mention_user_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：群聊中需要真实 @ 提醒的本群成员 QQ 号列表（按 QQ 号精准 @，禁止填 'all' 或同群其他 Bot）",
+        },
       },
     },
   },

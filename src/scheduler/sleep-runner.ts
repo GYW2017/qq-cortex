@@ -1,16 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ConfigManager } from "../config.ts";
+import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { RuntimeDB, ScopeSessionRow, StoredMessage } from "../db.ts";
 import { schedulingMode, type AgentDriver } from "../drivers/types.ts";
 import {
   backupMemoryFilesBeforeWrite,
+  bumpMemoryFileRevision,
   extractPersonExistingForDistill,
+  getMemoryFileSnapshotVersion,
   LAZY_OMISSION_RE,
   MEMORY_SOFT_LIMITS,
   splicePersonScopeSection,
   validateMemoryRewrite,
+  withMemoryPathLock,
 } from "../memory/person-doc.ts";
+import type { ActivityBus } from "../webui/activity-bus.ts";
 
 interface GroupSleepDistillResult {
   group_working_note: string;
@@ -80,6 +84,7 @@ function atomicWriteUtf8(filePath: string, content: string): void {
   const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmp, content.trim() + "\n", "utf8");
   fs.renameSync(tmp, filePath);
+  bumpMemoryFileRevision(filePath);
 }
 
 function stripLeadingTitleHeading(md: string): string {
@@ -138,6 +143,8 @@ export function compactTranscriptForMemoryDistill(
 }
 
 const SLEEP_FAILURE_BACKOFF_MS = 30 * 60_000;
+const SLEEP_REJECT_RETRY_BACKOFF_MS = 5 * 60_000;
+const SLEEP_MAX_REJECT_STRIKES = 3;
 const SLEEP_HARD_ROTATE_CONTEXT_TOKENS = 220_000;
 const SLEEP_MAX_BATCH_MESSAGES = 80;
 const SLEEP_MAX_TRANSCRIPT_CHARS = 12_000;
@@ -149,7 +156,9 @@ export class SleepRunner {
   private readonly memoryRoot: string;
   private readonly mediaCacheRoot: string;
   private readonly backupRootDir: string;
+  private readonly activityBus?: ActivityBus;
   private readonly failedBackoffUntilMs = new Map<string, number>();
+  private readonly rejectStreaks = new Map<string, { batchKey: string; count: number }>();
   private readonly distillingScopes = new Set<string>();
   private timer: NodeJS.Timeout | null = null;
   private running = false;
@@ -161,6 +170,7 @@ export class SleepRunner {
     memoryRoot: string;
     agentHomeDir: string;
     backupRootDir?: string;
+    activityBus?: ActivityBus;
   }) {
     this.configMgr = opts.configMgr;
     this.db = opts.db;
@@ -169,6 +179,7 @@ export class SleepRunner {
     this.mediaCacheRoot = path.join(path.resolve(opts.agentHomeDir), "media_cache");
     this.backupRootDir =
       opts.backupRootDir ?? path.join(this.memoryRoot, "..", "data", "backups", "memory_auto");
+    this.activityBus = opts.activityBus;
   }
 
   start(): void {
@@ -195,12 +206,13 @@ export class SleepRunner {
       return false;
     }
 
-    if (nowMs - sess.last_sleep_ms < sleepCfg.min_interval_minutes * 60_000) {
+    const hasLargeBacklog = this.db.countUndistilledMessages(sess.scope_key) >= SLEEP_MAX_BATCH_MESSAGES;
+    if (!hasLargeBacklog && nowMs - sess.last_sleep_ms < sleepCfg.min_interval_minutes * 60_000) {
       return false;
     }
 
-    // 双缓冲无感小睡：一旦上下文达到阈值，无需苦等热聊群安静满 60 秒，直接后台拍快照异步蒸馏并在轮次边界无缝切新会话
-    if (sess.last_context_tokens >= sleepCfg.context_token_threshold) {
+    // 双缓冲无感小睡：一旦上下文达到阈值或存在 >=80 条待消化积压，后台拍快照异步蒸馏
+    if (sess.last_context_tokens >= sleepCfg.context_token_threshold || hasLargeBacklog) {
       return true;
     }
 
@@ -232,6 +244,7 @@ export class SleepRunner {
         await this.distillSingleScope(sess);
       }
       this.cleanupExpiredMediaCache(now);
+      this.db.pruneExpiredRuntimeData(now);
     } finally {
       this.running = false;
     }
@@ -279,32 +292,95 @@ export class SleepRunner {
     }
   }
 
-  private async distillSingleScopeCore(sess: ScopeSessionRow): Promise<boolean> {
-    const scopeKey = sess.scope_key;
-    const allUndistilled = this.db.getUndistilledMessages(scopeKey, SLEEP_MAX_BATCH_MESSAGES * 2);
-    const undistilled = allUndistilled.slice(-SLEEP_MAX_BATCH_MESSAGES);
-    if (
-      undistilled.length < 4 &&
-      sess.last_context_tokens < this.configMgr.snapshot.config.sleep.context_token_threshold
-    ) {
+  private handleRejectedDistillBatch(opts: {
+    scopeKey: string;
+    sess: ScopeSessionRow;
+    batchIds: number[];
+    transcript: string;
+    reason: string;
+  }): boolean {
+    const { scopeKey, sess, batchIds, transcript, reason } = opts;
+    const batchKey = batchIds.join(",");
+    const prev = this.rejectStreaks.get(scopeKey);
+    const count = prev && prev.batchKey === batchKey ? prev.count + 1 : 1;
+    this.rejectStreaks.set(scopeKey, { batchKey, count });
+
+    console.warn(`[SleepRunner] Rejected distill for ${scopeKey} (strike ${count}/${SLEEP_MAX_REJECT_STRIKES}): ${reason}`);
+    this.activityBus?.push({
+      kind: "system",
+      scopeKey,
+      summary: `[记忆蒸馏校验拦截 ${count}/${SLEEP_MAX_REJECT_STRIKES}] ${scopeKey}: ${reason}`,
+    });
+
+    if (count < SLEEP_MAX_REJECT_STRIKES) {
+      this.failedBackoffUntilMs.set(scopeKey, Date.now() + SLEEP_REJECT_RETRY_BACKOFF_MS);
       return false;
     }
 
-    const maxMsgId = undistilled.length > 0 ? undistilled[undistilled.length - 1]!.id : 0;
+    // 连续 3 次被拒：将原始转写完整落盘至 review_pending/ 留档防丢，再推进该批 ID 防止流水线永久死锁
+    const archivePath = path.join(
+      this.memoryRoot,
+      "review_pending",
+      `distill_rejected_${scopeToSafeDir(scopeKey)}_${Date.now()}.md`,
+    );
+    atomicWriteUtf8(
+      archivePath,
+      [
+        `# 待审记忆转写归档 (${scopeKey})`,
+        "",
+        `- 触发原因：连续 ${count} 次自动蒸馏输出未通过安全/完整性校验（${reason}）`,
+        `- 消息数量：${batchIds.length} 条（ID: ${batchIds[0] ?? 0} ~ ${batchIds[batchIds.length - 1] ?? 0}）`,
+        `- 归档时间：${new Date().toISOString()}`,
+        "",
+        "## 原始待整理对话摘录",
+        "",
+        transcript || "（空）",
+      ].join("\n"),
+    );
+    this.rejectStreaks.delete(scopeKey);
+    console.warn(`[SleepRunner] Archived 3x-rejected transcript to ${archivePath} to prevent data loss & deadlock.`);
+    return true;
+  }
+
+  private async distillSingleScopeCore(sess: ScopeSessionRow): Promise<boolean> {
+    const scopeKey = sess.scope_key;
     const cfg = this.configMgr.snapshot.config;
     const botName = cfg.bot.primary_name;
     const ownerQq = cfg.bot.owner_qq;
 
-    const rawTranscript = compactTranscriptForMemoryDistill(undistilled, { ownerQq });
-    const transcript =
-      rawTranscript.length > SLEEP_MAX_TRANSCRIPT_CHARS
-        ? `...[较早消息已节选]...\n${rawTranscript.slice(-SLEEP_MAX_TRANSCRIPT_CHARS)}`
-        : rawTranscript;
+    // 从最旧的未蒸馏消息开始按条与字符预算装载：装得下多少条，成功后就严格只标这几条 ID，绝不截断跳过未读消息
+    const candidates = this.db.getUndistilledMessages(scopeKey, SLEEP_MAX_BATCH_MESSAGES);
+    const undistilled: StoredMessage[] = [];
+    const renderedLines: string[] = [];
+    let totalChars = 0;
+    for (const m of candidates) {
+      const singleLine = compactTranscriptForMemoryDistill([m], { ownerQq });
+      const addLen = singleLine ? singleLine.length + (renderedLines.length > 0 ? 1 : 0) : 0;
+      if (undistilled.length > 0 && totalChars + addLen > SLEEP_MAX_TRANSCRIPT_CHARS) {
+        break;
+      }
+      undistilled.push(m);
+      if (singleLine) {
+        renderedLines.push(singleLine);
+        totalChars += addLen;
+      }
+    }
+
+    if (
+      undistilled.length < 4 &&
+      sess.last_context_tokens < cfg.sleep.context_token_threshold
+    ) {
+      return false;
+    }
+
+    const batchIds = undistilled.map((m) => m.id);
+    const transcript = renderedLines.join("\n").slice(0, SLEEP_MAX_TRANSCRIPT_CHARS);
 
     try {
       if (scopeKey.startsWith("private:")) {
         const uid = scopeKey.slice("private:".length);
         const privPath = path.join(this.memoryRoot, "private", uid, "notes.md");
+        const snapVerBefore = getMemoryFileSnapshotVersion(privPath);
         const existing = fs.existsSync(privPath) ? fs.readFileSync(privPath, "utf8") : "";
         const existingBody = stripLeadingTitleHeading(existing);
 
@@ -327,23 +403,48 @@ export class SleepRunner {
           prompt,
           PRIVATE_DISTILL_SCHEMA,
         );
-        const nextNote = String(out.private_working_note ?? "").trim();
-        if (nextNote) {
+        const nextNote = String(out?.private_working_note ?? "").trim();
+        if (batchIds.length > 0 || existingBody) {
           const check = validateMemoryRewrite({
             prevContent: existingBody,
             nextContent: nextNote,
             softLimitBytes: MEMORY_SOFT_LIMITS.privateNoteBytes,
           });
           if (!check.ok) {
-            console.warn(`[SleepRunner] Rejected private rewrite for ${scopeKey}: ${check.reason}`);
+            const archivedFallback = this.handleRejectedDistillBatch({
+              scopeKey,
+              sess,
+              batchIds,
+              transcript,
+              reason: check.reason ?? "私聊记忆输出为空或校验未通过",
+            });
+            if (!archivedFallback) {
+              if (sess.last_context_tokens >= SLEEP_HARD_ROTATE_CONTEXT_TOKENS) {
+                await this.emergencyRotatePreservingUndistilled(scopeKey, sess);
+              }
+              return false;
+            }
           } else {
-            backupMemoryFilesBeforeWrite(this.backupRootDir, this.memoryRoot, [privPath]);
-            atomicWriteUtf8(privPath, `# 私聊专属记忆 (${uid})\n\n${nextNote}`);
+            const committed = await withMemoryPathLock(privPath, () => {
+              if (getMemoryFileSnapshotVersion(privPath) !== snapVerBefore) {
+                return false;
+              }
+              backupMemoryFilesBeforeWrite(this.backupRootDir, this.memoryRoot, [privPath]);
+              atomicWriteUtf8(privPath, `# 私聊专属记忆 (${uid})\n\n${nextNote}`);
+              return true;
+            });
+            if (!committed) {
+              console.warn(`[SleepRunner] Concurrent edit detected on ${privPath}; deferring distill to next cycle.`);
+              this.failedBackoffUntilMs.set(scopeKey, Date.now() + 60_000);
+              return false;
+            }
+            this.rejectStreaks.delete(scopeKey);
           }
         }
       } else if (scopeKey.startsWith("group:")) {
         const gid = scopeKey.slice("group:".length);
         const grpPath = path.join(this.memoryRoot, "public", "groups", `${gid}.md`);
+        const snapVerBefore = getMemoryFileSnapshotVersion(grpPath);
         const existingGrp = fs.existsSync(grpPath) ? fs.readFileSync(grpPath, "utf8") : "";
         const existingGrpBody = stripLeadingTitleHeading(existingGrp);
 
@@ -405,23 +506,10 @@ export class SleepRunner {
           prompt,
           GROUP_DISTILL_SCHEMA,
         );
-        const hasDiary = Boolean(out.diary_entry && out.diary_entry.trim());
+        const hasDiary = Boolean(out?.diary_entry && out.diary_entry.trim());
+        const nextGrpNote = String(out?.group_working_note ?? "").trim();
 
-        // 收集即将写入的目标文件并统一执行覆写前快照备份
-        const candidatePaths: string[] = [grpPath];
-        for (const p of (out.people_updates ?? []).slice(0, 5)) {
-          const qq = String(p.qq ?? "").replace(/\D/g, "");
-          if (qq.length >= 5) {
-            candidatePaths.push(path.join(this.memoryRoot, "public", "people", `${qq}.md`));
-          }
-        }
-        const today = new Date().toLocaleDateString("sv-SE");
-        const diaryPath = path.join(this.memoryRoot, "public", "diary", `${today}.md`);
-        if (hasDiary) candidatePaths.push(diaryPath);
-        backupMemoryFilesBeforeWrite(this.backupRootDir, this.memoryRoot, candidatePaths);
-
-        const nextGrpNote = String(out.group_working_note ?? "").trim();
-        if (nextGrpNote) {
+        if (batchIds.length > 0 || existingGrpBody) {
           const grpCheck = validateMemoryRewrite({
             prevContent: existingGrpBody,
             nextContent: nextGrpNote,
@@ -429,49 +517,92 @@ export class SleepRunner {
             hasDiaryArchive: hasDiary,
           });
           if (!grpCheck.ok) {
-            console.warn(`[SleepRunner] Rejected group rewrite for ${scopeKey}: ${grpCheck.reason}`);
+            const archivedFallback = this.handleRejectedDistillBatch({
+              scopeKey,
+              sess,
+              batchIds,
+              transcript,
+              reason: grpCheck.reason ?? "群聊记忆输出为空或校验未通过",
+            });
+            if (!archivedFallback) {
+              if (sess.last_context_tokens >= SLEEP_HARD_ROTATE_CONTEXT_TOKENS) {
+                await this.emergencyRotatePreservingUndistilled(scopeKey, sess);
+              }
+              return false;
+            }
           } else {
-            atomicWriteUtf8(grpPath, `# 群聊近期记忆 (${gid})\n\n${nextGrpNote}`);
+            const today = new Date().toLocaleDateString("sv-SE");
+            const diaryPath = path.join(this.memoryRoot, "public", "diary", gid, `${today}.md`);
+            const candidatePaths: string[] = [grpPath];
+            for (const p of (out.people_updates ?? []).slice(0, 5)) {
+              const qq = String(p.qq ?? "").replace(/\D/g, "");
+              if (qq.length >= 5) {
+                candidatePaths.push(path.join(this.memoryRoot, "public", "people", `${qq}.md`));
+              }
+            }
+            if (hasDiary) candidatePaths.push(diaryPath);
+
+            const grpCommitted = await withMemoryPathLock(grpPath, () => {
+              if (getMemoryFileSnapshotVersion(grpPath) !== snapVerBefore) {
+                return false;
+              }
+              backupMemoryFilesBeforeWrite(this.backupRootDir, this.memoryRoot, candidatePaths);
+              atomicWriteUtf8(grpPath, `# 群聊近期记忆 (${gid})\n\n${nextGrpNote}`);
+              return true;
+            });
+            if (!grpCommitted) {
+              console.warn(`[SleepRunner] Concurrent edit detected on ${grpPath}; deferring distill to next cycle.`);
+              this.failedBackoffUntilMs.set(scopeKey, Date.now() + 60_000);
+              return false;
+            }
+            this.rejectStreaks.delete(scopeKey);
+
+            for (const p of (out.people_updates ?? []).slice(0, 5)) {
+              const qq = String(p.qq ?? "").replace(/\D/g, "");
+              if (!qq || qq.length < 5) continue;
+              const rawScopeNote = String(p.group_note ?? p.impression_markdown ?? "").trim();
+              const rawBasic = String(p.basic_impression ?? "").trim();
+              if (!rawScopeNote && !rawBasic) continue;
+              if (LAZY_OMISSION_RE.test(rawScopeNote) || LAZY_OMISSION_RE.test(rawBasic)) {
+                console.warn(`[SleepRunner] Skipped lazy omission in person update qq=${qq}`);
+                continue;
+              }
+              if (Buffer.byteLength(rawScopeNote, "utf8") > MEMORY_SOFT_LIMITS.personDocBytes) {
+                console.warn(`[SleepRunner] Skipped oversized person group_note qq=${qq}`);
+                continue;
+              }
+
+              const personPath = path.join(this.memoryRoot, "public", "people", `${qq}.md`);
+              await withMemoryPathLock(personPath, () => {
+                const existingPersonRaw = fs.existsSync(personPath)
+                  ? fs.readFileSync(personPath, "utf8")
+                  : "";
+                const spliced = splicePersonScopeSection({
+                  existingRaw: existingPersonRaw,
+                  qq,
+                  displayName: p.display_name,
+                  scopeKey,
+                  nextBasicImpression: rawBasic || undefined,
+                  nextScopeNote: rawScopeNote || undefined,
+                });
+                atomicWriteUtf8(personPath, spliced);
+              });
+            }
+
+            if (hasDiary) {
+              await withMemoryPathLock(diaryPath, () => {
+                const prev = fs.existsSync(diaryPath)
+                  ? fs.readFileSync(diaryPath, "utf8").trimEnd()
+                  : `# ${botName}群聊小记 (群 ${gid} · ${today})`;
+                atomicWriteUtf8(diaryPath, `${prev}\n\n- ${out.diary_entry.trim()}`);
+              });
+            }
           }
-        }
-
-        for (const p of (out.people_updates ?? []).slice(0, 5)) {
-          const qq = String(p.qq ?? "").replace(/\D/g, "");
-          if (!qq || qq.length < 5) continue;
-          const rawScopeNote = String(p.group_note ?? p.impression_markdown ?? "").trim();
-          const rawBasic = String(p.basic_impression ?? "").trim();
-          if (!rawScopeNote && !rawBasic) continue;
-          if (LAZY_OMISSION_RE.test(rawScopeNote) || LAZY_OMISSION_RE.test(rawBasic)) {
-            console.warn(`[SleepRunner] Skipped lazy omission in person update qq=${qq}`);
-            continue;
-          }
-
-          const personPath = path.join(this.memoryRoot, "public", "people", `${qq}.md`);
-          const existingPersonRaw = fs.existsSync(personPath)
-            ? fs.readFileSync(personPath, "utf8")
-            : "";
-
-          const spliced = splicePersonScopeSection({
-            existingRaw: existingPersonRaw,
-            qq,
-            displayName: p.display_name,
-            scopeKey,
-            nextBasicImpression: rawBasic || undefined,
-            nextScopeNote: rawScopeNote || undefined,
-          });
-          atomicWriteUtf8(personPath, spliced);
-        }
-
-        if (hasDiary) {
-          const prev = fs.existsSync(diaryPath)
-            ? fs.readFileSync(diaryPath, "utf8").trimEnd()
-            : `# ${botName}群聊小记 (${today})`;
-          atomicWriteUtf8(diaryPath, `${prev}\n\n- [群 ${gid}] ${out.diary_entry.trim()}`);
         }
       }
 
-      if (maxMsgId > 0) {
-        this.db.markMessagesDistilled(scopeKey, maxMsgId);
+      if (batchIds.length > 0) {
+        this.db.markMessagesDistilledByIds(scopeKey, batchIds);
       }
       const sleepNowMs = Date.now();
       let rotMode: "rotated_idle" | "scheduled_after_turn" = "rotated_idle";
@@ -503,55 +634,71 @@ export class SleepRunner {
       );
       // 超长上下文硬保底轮换（>22万 token）：即便本次蒸馏失败，也先把膨胀过度的旧会话轮换掉，不丢弃本地未蒸馏消息
       if (sess.last_context_tokens >= SLEEP_HARD_ROTATE_CONTEXT_TOKENS) {
-        try {
-          const sleepNowMs = Date.now();
-          if (typeof this.driver.scheduleScopeRotation === "function") {
-            await this.driver.scheduleScopeRotation(scopeKey, "sleep_emergency_context_cap", sleepNowMs);
-          } else {
-            await this.driver.invalidateScopeConversation(scopeKey, "sleep_emergency_context_cap");
-            this.db.upsertScopeSession({
-              scope_key: scopeKey,
-              conversation_id: "",
-              model_id: this.driver.targetChatModel ?? this.configMgr.snapshot.config.models.primary_model,
-              persona_hash: this.configMgr.snapshot.personaHash,
-              last_context_tokens: 0,
-              cumulative_input_tokens: 0,
-              last_active_ms: sess.last_active_ms,
-              last_sleep_ms: sleepNowMs,
-            });
-          }
-          console.warn(
-            `[SleepRunner] Emergency rotated ${scopeKey} due to oversized context (${sess.last_context_tokens} tokens); undistilled SQLite messages preserved.`,
-          );
-        } catch (rotErr) {
-          console.warn(
-            `[SleepRunner] Emergency rotate failed for ${scopeKey}:`,
-            rotErr instanceof Error ? rotErr.message : String(rotErr),
-          );
-        }
+        await this.emergencyRotatePreservingUndistilled(scopeKey, sess);
       }
       return false;
+    }
+  }
+
+  private async emergencyRotatePreservingUndistilled(scopeKey: string, sess: ScopeSessionRow): Promise<void> {
+    try {
+      const sleepNowMs = Date.now();
+      if (typeof this.driver.scheduleScopeRotation === "function") {
+        await this.driver.scheduleScopeRotation(scopeKey, "sleep_emergency_context_cap", sleepNowMs);
+      } else {
+        await this.driver.invalidateScopeConversation(scopeKey, "sleep_emergency_context_cap");
+        this.db.upsertScopeSession({
+          scope_key: scopeKey,
+          conversation_id: "",
+          model_id: this.driver.targetChatModel ?? this.configMgr.snapshot.config.models.primary_model,
+          persona_hash: this.configMgr.snapshot.personaHash,
+          last_context_tokens: 0,
+          cumulative_input_tokens: 0,
+          last_active_ms: sess.last_active_ms,
+          last_sleep_ms: sleepNowMs,
+        });
+      }
+      console.warn(
+        `[SleepRunner] Emergency rotated ${scopeKey} due to oversized context (${sess.last_context_tokens} tokens); undistilled SQLite messages preserved.`,
+      );
+    } catch (rotErr) {
+      console.warn(
+        `[SleepRunner] Emergency rotate failed for ${scopeKey}:`,
+        rotErr instanceof Error ? rotErr.message : String(rotErr),
+      );
     }
   }
 
   private cleanupExpiredMediaCache(nowMs: number): void {
     if (!fs.existsSync(this.mediaCacheRoot)) return;
     const ttlMs = this.configMgr.snapshot.config.sleep.media_cache_ttl_days * 86_400_000;
+    let scopeEntries: fs.Dirent[] = [];
     try {
-      for (const scopeEnt of fs.readdirSync(this.mediaCacheRoot, { withFileTypes: true })) {
-        if (!scopeEnt.isDirectory()) continue;
-        const scopeDir = path.join(this.mediaCacheRoot, scopeEnt.name);
-        for (const f of fs.readdirSync(scopeDir, { withFileTypes: true })) {
-          if (!f.isFile()) continue;
-          const fp = path.join(scopeDir, f.name);
+      scopeEntries = fs.readdirSync(this.mediaCacheRoot, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const scopeEnt of scopeEntries) {
+      if (!scopeEnt.isDirectory()) continue;
+      const scopeDir = path.join(this.mediaCacheRoot, scopeEnt.name);
+      let files: fs.Dirent[] = [];
+      try {
+        files = fs.readdirSync(scopeDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const f of files) {
+        if (!f.isFile()) continue;
+        const fp = path.join(scopeDir, f.name);
+        try {
           const st = fs.statSync(fp);
           if (nowMs - st.mtimeMs > ttlMs) {
             fs.rmSync(fp, { force: true });
           }
+        } catch {
+          // isolate single-file transient error so sibling files still get cleaned
         }
       }
-    } catch {
-      // ignore transient errors
     }
   }
 }

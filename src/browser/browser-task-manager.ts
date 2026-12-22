@@ -125,9 +125,17 @@ function killProcessTreeWindows(pid: number | undefined): void {
   if (!pid || pid <= 0) return;
   try {
     if (process.platform === "win32") {
-      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { windowsHide: true, stdio: "ignore" });
+      const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.on("error", () => {});
     } else {
-      process.kill(pid, "SIGKILL");
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        process.kill(pid, "SIGKILL");
+      }
     }
   } catch {
     /* already exited */
@@ -921,6 +929,7 @@ export class BrowserTaskManager {
     const child: ChildProcessWithoutNullStreams = spawn(cfg.models.agy_bin, args, {
       cwd: this.agentHomeDir,
       windowsHide: true,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       env,
     });
@@ -942,6 +951,25 @@ export class BrowserTaskManager {
       }) => void;
     } | null = null;
 
+    child.on("error", (err) => {
+      stderrTail = `${stderrTail}\n${err.message}`.slice(-800);
+      destroyed = true;
+      if (pending) {
+        const cur = pending;
+        pending = null;
+        clearTimeout(cur.timer);
+        cur.resolve({
+          conversationId,
+          responseText: cur.chunks.join("").trim(),
+          durationMs: Date.now() - cur.startedMs,
+          timedOut: false,
+          error: `后台分身启动异常: ${err.message}`,
+        });
+      }
+    });
+    child.stdin.on("error", () => {});
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
     child.stderr.on("data", (c) => {
       stderrTail = (stderrTail + String(c)).slice(-800);
     });
@@ -1070,7 +1098,24 @@ export class BrowserTaskManager {
             event: "user",
             message: { content: promptText },
           });
-          child.stdin.write(payload + "\n", "utf8");
+          try {
+            if (child.stdin.destroyed || child.exitCode !== null) {
+              throw new Error("browser worker stdin already closed");
+            }
+            child.stdin.write(payload + "\n", "utf8");
+          } catch (writeErr) {
+            const cur = pending;
+            pending = null;
+            clearTimeout(cur.timer);
+            destroyed = true;
+            cur.resolve({
+              conversationId,
+              responseText: cur.chunks.join("").trim(),
+              durationMs: Date.now() - startedMs,
+              timedOut: false,
+              error: `后台分身管道写入失败: ${writeErr instanceof Error ? writeErr.message : String(writeErr)}`,
+            });
+          }
         }),
       destroy,
     };

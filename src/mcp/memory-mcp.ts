@@ -3,8 +3,12 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
 import {
+  backupMemoryFilesBeforeWrite,
+  bumpMemoryFileRevision,
+  extractPersonExistingForDistill,
   filterPersonMarkdownForScope,
   LAZY_OMISSION_RE,
+  MEMORY_SOFT_LIMITS,
   splicePersonScopeSection,
 } from "../memory/person-doc.ts";
 
@@ -242,11 +246,21 @@ export class MemoryMcpService {
         return { allowed: true };
       }
 
+      if (relPosix.startsWith("public/diary/")) {
+        const diaryPrefix = `public/diary/${gid}/`;
+        if (!relPosix.startsWith(diaryPrefix) || relPosix.slice(diaryPrefix.length).includes("/")) {
+          return {
+            allowed: false,
+            reason: `安全隔离拦截：当前群 (${gid}) 仅允许访问本群专属日记目录 "public/diary/${gid}/<日期>.md"`,
+          };
+        }
+        return { allowed: true };
+      }
+
       if (mode === "read") {
         if (
           relPosix.startsWith("public/people/") ||
-          relPosix.startsWith("public/surfing/") ||
-          relPosix.startsWith("public/diary/")
+          relPosix.startsWith("public/surfing/")
         ) {
           return { allowed: true };
         }
@@ -254,7 +268,7 @@ export class MemoryMcpService {
       }
 
       // mode === "write" in group
-      if (relPosix.startsWith("public/people/") || relPosix.startsWith("public/diary/")) {
+      if (relPosix.startsWith("public/people/")) {
         return { allowed: true };
       }
       return { allowed: false, reason: `群聊不允许写入路径 "${relPosix}"（热讯目录由系统自动维护）` };
@@ -281,10 +295,29 @@ export class MemoryMcpService {
       }
 
       if (mode === "read" && relPosix.startsWith("public/")) {
-        return { allowed: true };
+        if (isOwner) {
+          return { allowed: true };
+        }
+        // 非主人私聊严格禁止读取任何群专属笔记 (public/groups/*)、群日记 (public/diary/*) 或其他群友档案
+        if (relPosix.startsWith("public/surfing/")) {
+          return { allowed: true };
+        }
+        if (relPosix === `public/people/${uid}.md`) {
+          return { allowed: true };
+        }
+        return {
+          allowed: false,
+          reason: "安全隔离拦截：私聊会话不可读取群聊工作笔记、群日记或其他群友档案",
+        };
       }
 
-      if (mode === "write" && isOwner && (relPosix.startsWith("public/people/") || relPosix.startsWith("public/diary/"))) {
+      if (
+        mode === "write" &&
+        isOwner &&
+        (relPosix.startsWith("public/people/") ||
+          relPosix.startsWith("public/diary/") ||
+          relPosix.startsWith("public/groups/"))
+      ) {
         return { allowed: true };
       }
 
@@ -330,6 +363,13 @@ export class MemoryMcpService {
     const perm = this.checkAccess(turn, rel, "write");
     if (!perm.allowed) return { ok: false, text: perm.reason! };
 
+    if (turn.scopeKey.startsWith("group:") && rel.startsWith("public/diary/") && mode !== "append") {
+      return {
+        ok: false,
+        text: "安全护栏：群聊会话写入本群日记仅允许使用 append 追加模式，禁止整份覆盖 (overwrite)",
+      };
+    }
+
     const cleanContent = String(content ?? "").trim();
     if (!cleanContent) return { ok: false, text: "写入内容不能为空" };
     if (mode === "overwrite" && LAZY_OMISSION_RE.test(cleanContent)) {
@@ -346,17 +386,18 @@ export class MemoryMcpService {
     let finalContent: string;
     const personMatch = /^public\/people\/(\d{5,20})\.md$/.exec(rel);
     if (personMatch && turn.scopeKey.startsWith("group:")) {
-      // 群聊写入人物卡时：自动局部写入当前群专属小节 (## group:<gid>)，无损保留顶部 frontmatter 固定关系与其他群小节！
+      // 群聊写入人物卡时：自动使用结构化分节解析器局部更新当前群专属小节 (## group:<gid>)，兼容旧版 "## 群 <gid>" 且绝不重复拷贝尾部小节！
       const qq = personMatch[1]!;
       let nextSectionBody = cleanContent;
       if (mode === "append" && existingRaw) {
-        const currentVisible = filterPersonMarkdownForScope(existingRaw, turn.scopeKey, this.ownerQq);
-        const scopeHeader = `## ${turn.scopeKey.toLowerCase()}`;
-        const secIdx = currentVisible.toLowerCase().indexOf(scopeHeader);
-        if (secIdx >= 0) {
-          const prevSecBody = currentVisible.slice(secIdx + scopeHeader.length).trim();
-          nextSectionBody = prevSecBody ? `${prevSecBody}\n${cleanContent}` : cleanContent;
-        }
+        const prevSecBody = extractPersonExistingForDistill(existingRaw, turn.scopeKey).scopeNote.trim();
+        nextSectionBody = prevSecBody ? `${prevSecBody}\n${cleanContent}` : cleanContent;
+      }
+      if (Buffer.byteLength(nextSectionBody, "utf8") > MEMORY_SOFT_LIMITS.personDocBytes) {
+        return {
+          ok: false,
+          text: `人物卡单群印象小节上限为 ${MEMORY_SOFT_LIMITS.personDocBytes} bytes，请提炼浓缩后再使用 overwrite 更新本群小节`,
+        };
       }
       finalContent = splicePersonScopeSection({
         existingRaw,
@@ -378,9 +419,15 @@ export class MemoryMcpService {
       };
     }
 
+    if (existingRaw) {
+      const backupRoot = path.join(this.memoryRoot, "..", "data", "backups", "memory_auto");
+      backupMemoryFilesBeforeWrite(backupRoot, this.memoryRoot, [abs]);
+    }
+
     const tmp = `${abs}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmp, finalContent, "utf8");
     fs.renameSync(tmp, abs);
+    bumpMemoryFileRevision(abs);
     this.upsertSingleDocIndex(rel, abs, finalContent);
     return { ok: true, text: `已保存记忆至 ${rel}（${Buffer.byteLength(finalContent, "utf8")} bytes）` };
   }

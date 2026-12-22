@@ -129,6 +129,7 @@ function parseThreeStateJson(rawContent: string): {
   confidence: number;
   note: string;
   summary?: string;
+  parseError?: boolean;
 } {
   const trimmed = String(rawContent ?? "").trim();
   const jsonMatch = trimmed.match(/\{[\s\S]*\}/);
@@ -140,36 +141,52 @@ function parseThreeStateJson(rawContent: string): {
         reason?: unknown;
         summary?: unknown;
       };
-      const rawAct = String(obj.action ?? "").trim().toLowerCase();
-      const action: "wake" | "defer" | "ignore" =
-        rawAct === "wake" || rawAct === "yes"
-          ? "wake"
-          : rawAct === "defer" || rawAct === "wait"
-            ? "defer"
-            : "ignore";
-      const numConf = Number(obj.confidence);
-      const confidence = Number.isFinite(numConf)
-        ? Math.min(1, Math.max(0, numConf))
-        : 0.8;
-      const note = String(obj.reason ?? "")
-        .replace(/\s+/g, " ")
+      const rawAct = String(obj.action ?? "")
         .trim()
-        .slice(0, 60);
-      const summary = ["wake", "defer", "ignore"].includes(rawAct) ? parseTopic(obj.summary) : undefined;
-      return { action, confidence, note, summary };
+        .toLowerCase()
+        .replace(/[.!,;]+$/, "");
+      if (
+        rawAct === "wake" ||
+        rawAct === "yes" ||
+        rawAct === "defer" ||
+        rawAct === "wait" ||
+        rawAct === "ignore" ||
+        rawAct === "skip" ||
+        rawAct === "no"
+      ) {
+        const action: "wake" | "defer" | "ignore" =
+          rawAct === "wake" || rawAct === "yes"
+            ? "wake"
+            : rawAct === "defer" || rawAct === "wait"
+              ? "defer"
+              : "ignore";
+        const numConf = Number(obj.confidence);
+        const confidence = Number.isFinite(numConf)
+          ? Math.min(1, Math.max(0, numConf))
+          : 0.8;
+        const note = String(obj.reason ?? "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 60);
+        const summary = ["wake", "defer", "ignore"].includes(rawAct) ? parseTopic(obj.summary) : undefined;
+        return { action, confidence, note, summary };
+      }
     } catch {
       // fall through to keyword fallback
     }
   }
 
   const lower = trimmed.toLowerCase();
-  if (lower.startsWith("yes") || lower.includes('"wake"')) {
+  if (lower === "yes" || lower === "wake" || lower.includes('"wake"')) {
     return { action: "wake", confidence: 0.8, note: "" };
   }
-  if (lower.includes('"defer"')) {
+  if (lower === "defer" || lower === "wait" || lower.includes('"defer"')) {
     return { action: "defer", confidence: 0.8, note: "" };
   }
-  return { action: "ignore", confidence: 0.85, note: "" };
+  if (lower === "no" || lower === "ignore" || lower === "skip" || lower.includes('"ignore"')) {
+    return { action: "ignore", confidence: 0.85, note: "" };
+  }
+  return { action: "ignore", confidence: 0, note: "门控输出格式异常", parseError: true };
 }
 
 function actionToEquivalentPYes(action: "wake" | "defer" | "ignore", confidence: number): number {
@@ -208,7 +225,8 @@ export function extractBinaryWakeProbabilityFromLogprobs(
     }
   }
   const total = wakeMass + ignoreMass;
-  if (total <= 1e-9) return null;
+  // 绝对概率质量护栏：若候选 token 主要落在 '{'、引号或其他未识别子词上（wake+ignore 总质量 < 0.5），拒绝采信初筛，自动升级跑完整 JSON 评估
+  if (total < 0.5) return null;
   return {
     pWake: wakeMass / total,
     pIgnore: ignoreMass / total,
@@ -675,6 +693,31 @@ export class Local4BGate {
 
       const data = (await resp.json()) as { content?: string };
       const parsed = parseThreeStateJson(String(data.content ?? ""));
+      if (parsed.parseError) {
+        this.stats.errors += 1;
+        // 门控输出损坏时显式计错：P2 热聊跟进态宁可放行由主脑判断（防假绿禁言），P3 冷群保持静默
+        const wakeOnParseErr = mode === "hot";
+        if (wakeOnParseErr) {
+          this.stats.woke += 1;
+        } else {
+          this.stats.suppressed += 1;
+        }
+        return {
+          mode,
+          action: wakeOnParseErr ? "wake" : "fail_silent",
+          confidence: 0,
+          shouldWake: wakeOnParseErr,
+          shouldDefer: false,
+          shouldSuppress: !wakeOnParseErr,
+          pYes: wakeOnParseErr ? 0.55 : 0,
+          effectiveThreshold,
+          effectiveIgnoreConfidence,
+          icebreakerApplied,
+          latencyMs,
+          reason: wakeOnParseErr ? "gate_parse_error_hot_pass" : "gate_parse_error_cold_silent",
+          modelNote: parsed.note,
+        };
+      }
       if (parsed.summary !== undefined && this.pendingTopicUpdates.get(opts.groupId) === updateId) {
         this.updateGroupTopic(opts.groupId, parsed.summary, newBatch, nowMs);
       }

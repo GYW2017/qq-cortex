@@ -417,3 +417,49 @@ export function backupMemoryFilesBeforeWrite(
 
   return snapDir;
 }
+
+const memoryFileRevisions = new Map<string, number>();
+
+function normalizeRevisionKey(absPath: string): string {
+  const resolved = path.resolve(absPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function getMemoryFileSnapshotVersion(absPath: string): string {
+  const key = normalizeRevisionKey(absPath);
+  const rev = memoryFileRevisions.get(key) ?? 0;
+  try {
+    const st = fs.statSync(absPath);
+    return `${rev}:${Math.round(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return `${rev}:absent`;
+  }
+}
+
+export function bumpMemoryFileRevision(absPath: string): void {
+  const key = normalizeRevisionKey(absPath);
+  memoryFileRevisions.set(key, (memoryFileRevisions.get(key) ?? 0) + 1);
+}
+
+const memoryPathLocks = new Map<string, Promise<void>>();
+
+export async function withMemoryPathLock<T>(absPath: string, fn: () => T | Promise<T>): Promise<T> {
+  const key = normalizeRevisionKey(absPath);
+  const prev = memoryPathLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((r) => {
+    release = r;
+  });
+  const chained = prev.then(() => current, () => current);
+  memoryPathLocks.set(key, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (memoryPathLocks.get(key) === chained) {
+      memoryPathLocks.delete(key);
+    }
+  }
+}
+

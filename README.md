@@ -21,7 +21,7 @@
    - **重活分身 (`HeavyTaskManager`)**：遇到 GIF 逐帧拆解重绘合成、高清长图细读、多轮搜 X + 搜网页深查、长时段漫游历史汇总或私聊文件修改时，`qq_dispatch_task(ack_text=...)` 一步报信派单，SQLite 账本持久化排队执行，主对话继续畅聊不卡顿。
    - **网页游戏分身 (`BrowserTaskManager`)**：支持群友合作指挥在线打牌/网页小游戏，后台标签页跨步保活并自动截图引用回传战况。
 5. **热聊零停顿双缓冲睡眠记忆蒸馏 (`SleepRunner`)**
-   - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing}` 与 `memory/private/<qq>/notes.md`），群聊与私聊在代码层 100% 物理隔离。上下文达阈值时后台无锁并发蒸馏，切新会话自动桥接过渡期新消息。
+   - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing,diary/<gid>}` 与 `memory/private/<qq>/notes.md`），群聊间按群分桶隔离、群聊与非主人私聊在代码层 100% 物理隔离。上下文达阈值时按精确消息 ID 批次无锁并发蒸馏并经乐观并发校验落盘，切新会话自动桥接过渡期新消息。
 6. **五层纵深安全防御 (Defense-in-Depth)**
    - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、受控无网/限权 Python 脚本沙箱、以及仅监听 `127.0.0.1` 的 Host/Origin/CSRF/CSP 防护 WebUI。
 

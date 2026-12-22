@@ -281,6 +281,79 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function nextOutboundSegmentIdx(turn: ActiveTurnAuth): number {
+  return turn.outboundBubbles + (turn.outboundFailedAttempts ?? 0) + 1;
+}
+
+function recordOutboundFailure(
+  db: RuntimeDB,
+  turn: ActiveTurnAuth,
+  segmentIdx: number,
+  definitiveReject?: boolean,
+): void {
+  if (definitiveReject) {
+    db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "failed");
+    turn.outboundFailedAttempts = (turn.outboundFailedAttempts ?? 0) + 1;
+  } else {
+    db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "unknown");
+  }
+}
+
+function stripPeerBotMentionsOnly(text: string): string {
+  // 剥离句首或空白后的 @提及（如 @友商Bot、@全体成员、@123456），但保留正常邮箱 (dev@example.com) 与 npm 包名 (@types/node)
+  return text
+    .replace(/(?:^|(?<=\s))@(?![a-z0-9._-]+\/[a-z0-9._-]+)[^\s@/]+\s*/gi, "")
+    .trim();
+}
+
+function isValidSameScopeQuoteId(db: RuntimeDB, scopeKey: string, msgId: string): boolean {
+  const clean = msgId.trim();
+  if (!clean || clean.startsWith("poke_") || !/^-?\d+$/.test(clean)) return false;
+  const row = db.getMessageByPlatformId(scopeKey, clean);
+  if (row) {
+    return !row.is_recalled;
+  }
+  if (typeof db.isMessageIdInAnotherScope === "function" && db.isMessageIdInAnotherScope(scopeKey, clean)) {
+    return false;
+  }
+  return true;
+}
+
+function scanFileForLeakedSecretsSync(absPath: string, snowToken: string): string | null {
+  const CHUNK_SIZE = 256 * 1024;
+  const OVERLAP = 4096;
+  const pemRe = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+  const checkSnow = Boolean(snowToken && snowToken.length >= 10);
+  const fd = fs.openSync(absPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(CHUNK_SIZE);
+    let carryLatin1 = "";
+    let carryUtf8 = "";
+    let pos = 0;
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, CHUNK_SIZE, pos);
+      if (bytesRead <= 0) break;
+      pos += bytesRead;
+      const slice = buf.subarray(0, bytesRead);
+      const winLatin1 = carryLatin1 + slice.toString("latin1");
+      if (pemRe.test(winLatin1)) {
+        return "安全护栏拦截：文件内容疑似包含私钥片段，拒绝发出";
+      }
+      carryLatin1 = winLatin1.slice(-OVERLAP);
+      if (checkSnow) {
+        const winUtf8 = carryUtf8 + slice.toString("utf8");
+        if (winUtf8.includes(snowToken)) {
+          return "安全护栏拦截：文件内容包含内部通信凭据，拒绝发出";
+        }
+        carryUtf8 = winUtf8.slice(-OVERLAP);
+      }
+    }
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export class QqMcpService {
   private readonly configMgr: ConfigManager;
   private readonly db: RuntimeDB;
@@ -366,7 +439,13 @@ export class QqMcpService {
 
   async sendMessage(
     turn: ActiveTurnAuth,
-    args: { segments?: string[]; text?: string; message?: string; quote_msg_id?: string },
+    args: {
+      segments?: string[];
+      text?: string;
+      message?: string;
+      quote_msg_id?: string;
+      mention_user_ids?: string[];
+    },
   ): Promise<{ ok: boolean; text: string; lengthExceeded?: OutboundLengthExceeded }> {
     if (turn.cancelled) {
       return { ok: false, text: "当前轮次已结束或被取消，停止发送" };
@@ -413,13 +492,13 @@ export class QqMcpService {
       }
 
       let bubbleText = validated.segments[i]!;
-      // 同群其他 Bot 接话铁律：剥离一切 @提及 与引用回复，避免重新唤醒对方陷入循环
+      // 同群其他 Bot 接话铁律：仅剥离 @全体成员 与同群 Bot 账号提及，绝不误伤正常邮箱或 @types/node 代码包名
       if (turn.targetIsPeerBot) {
-        bubbleText = bubbleText.replace(/@\S+\s*/g, "").trim();
+        bubbleText = stripPeerBotMentionsOnly(bubbleText);
         if (!bubbleText) continue;
       }
 
-      const segmentIdx = turn.outboundBubbles + 1;
+      const segmentIdx = nextOutboundSegmentIdx(turn);
       const registered = this.db.registerOutboundAttempt(
         turn.turnId,
         segmentIdx,
@@ -438,20 +517,23 @@ export class QqMcpService {
         const typingDelay = Math.min(1400, Math.max(600, [...bubbleText].length * 75));
         await sleep(typingDelay);
         if (turn.cancelled) {
-          this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "failed");
+          recordOutboundFailure(this.db, turn, segmentIdx, true);
           return { ok: false, text: "轮次在打字等待期间被取消" };
         }
       }
 
       const obSegments: OneBotSegment[] = [];
-      // 首条回复气泡自动挂载引用；若前序已发过「收到去处理」接单通知且跑完了干活工具，成果气泡也自动再次挂载原提问引用，避免群聊刷屏后找不到回谁
-      const explicitQuote = !turn.targetIsPeerBot ? (args.quote_msg_id?.trim() || "") : "";
+      // 首条回复气泡自动挂载引用；显式传入的 quote_msg_id 必须校验属于当前会话且未撤回
+      const rawExplicitQuote = !turn.targetIsPeerBot ? (args.quote_msg_id?.trim() || "") : "";
+      const explicitQuote =
+        rawExplicitQuote && isValidSameScopeQuoteId(this.db, turn.scopeKey, rawExplicitQuote)
+          ? rawExplicitQuote
+          : "";
       const shouldReattachTaskQuote =
         !turn.targetIsPeerBot && turn.outboundBubbles > 0 && Boolean(turn.reattachQuoteOnResult);
-      const quoteId = !turn.targetIsPeerBot
-        ? (explicitQuote ||
-          ((turn.triggeredByHumanAt || shouldReattachTaskQuote) ? turn.triggerMsgId : ""))
-        : "";
+      const autoQuoteId =
+        (turn.triggeredByHumanAt || shouldReattachTaskQuote) ? turn.triggerMsgId : "";
+      const quoteId = !turn.targetIsPeerBot ? (explicitQuote || autoQuoteId) : "";
       let attachedQuoteId = "";
       if (
         turn.isGroup &&
@@ -465,22 +547,66 @@ export class QqMcpService {
           turn.reattachQuoteOnResult = false;
         }
       }
+
+      // 按 QQ 号精准构造真实出站 at 消息段（仅限群聊首气泡、非回复友商 Bot、禁止 @all 与 peer_bots）
+      if (
+        turn.isGroup &&
+        i === 0 &&
+        !turn.targetIsPeerBot &&
+        Array.isArray(args.mention_user_ids) &&
+        args.mention_user_ids.length > 0
+      ) {
+        const gid = turn.scopeKey.slice("group:".length);
+        const roster = await this.onebot.getGroupMemberMap(gid).catch(() => new Map());
+        const seenAt = new Set<string>();
+        for (const rawUid of args.mention_user_ids.slice(0, 5)) {
+          const uid = String(rawUid ?? "").trim();
+          if (
+            !/^[1-9]\d{4,19}$/.test(uid) ||
+            uid === cfg.bot.self_qq ||
+            cfg.gate.peer_bots.includes(uid) ||
+            seenAt.has(uid)
+          ) {
+            continue;
+          }
+          const knownInGroup =
+            uid === turn.triggerSenderId ||
+            this.db.hasSenderInScope(turn.scopeKey, uid) ||
+            (roster.size > 0 && roster.has(uid));
+          if (!knownInGroup && roster.size > 0) {
+            continue;
+          }
+          seenAt.add(uid);
+          obSegments.push({ type: "at", data: { qq: uid } });
+          obSegments.push({ type: "text", data: { text: " " } });
+        }
+      }
+
       obSegments.push({ type: "text", data: { text: bubbleText } });
 
-      let sendRes: { ok: boolean; messageId: string; error?: string };
+      let sendRes: { ok: boolean; messageId: string; error?: string; definitiveReject?: boolean };
       if (turn.isGroup) {
         const gid = turn.scopeKey.slice("group:".length);
         sendRes = await this.onebot.sendGroupSegments(gid, obSegments);
+        // 若因挂载的引用段或 @ 段失效被协议端明确拒绝（definitiveReject=true，确知未发出），自动剥离引用/@降级纯文本重试一次
+        if (!sendRes.ok && sendRes.definitiveReject && !turn.cancelled && obSegments.length > 1) {
+          attachedQuoteId = "";
+          sendRes = await this.onebot.sendGroupSegments(gid, [
+            { type: "text", data: { text: bubbleText } },
+          ]);
+        }
       } else {
         const uid = turn.scopeKey.slice("private:".length);
         sendRes = await this.onebot.sendPrivateSegments(uid, obSegments);
       }
 
       if (!sendRes.ok) {
-        this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "unknown");
+        recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
         return {
           ok: false,
-          text: `发送未确认（为防止重发刷屏，请勿对同一句话重试）：${sendRes.error ?? "unknown"}`,
+          text: sendRes.definitiveReject
+            ? `消息被协议端明确拒绝（已释放后续发送序号）：${sendRes.error ?? "rejected"}`
+            : `发送未确认（为防止重发刷屏，请勿对同一句话重试）：${sendRes.error ?? "unknown"}`,
         };
       }
 
@@ -567,7 +693,7 @@ export class QqMcpService {
       return { ok: false, text: `表情包本地文件不存在: ${chosen.md5}` };
     }
 
-    const segmentIdx = turn.outboundBubbles + 1;
+    const segmentIdx = nextOutboundSegmentIdx(turn);
     if (!this.db.registerOutboundAttempt(turn.turnId, segmentIdx, turn.scopeKey, `[sticker:${chosen.md5}]`)) {
       return { ok: false, text: "当前轮次同一序号表情包已存在发送记录，拒绝重发" };
     }
@@ -589,7 +715,7 @@ export class QqMcpService {
       : await this.onebot.sendPrivateSegments(turn.scopeKey.slice("private:".length), obSegments);
 
     if (!sendRes.ok) {
-      this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "unknown");
+      recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
       return { ok: false, text: `表情包发送未确认（请勿重试）：${sendRes.error ?? "unknown"}` };
     }
 
@@ -624,14 +750,36 @@ export class QqMcpService {
   async sendPoke(turn: ActiveTurnAuth, args: { user_id: string }): Promise<{ ok: boolean; text: string }> {
     if (turn.cancelled) return { ok: false, text: "当前轮次已取消" };
     const uid = String(args.user_id ?? "").trim();
-    if (!uid) return { ok: false, text: "缺少目标 user_id" };
+    if (!/^[1-9]\d{4,19}$/.test(uid)) return { ok: false, text: "无效的目标 user_id" };
 
     const cfg = this.configMgr.snapshot.config;
+    if (uid === cfg.bot.self_qq) {
+      return { ok: false, text: "不能戳机器人自己" };
+    }
     if (cfg.gate.peer_bots.includes(uid)) {
       return { ok: false, text: "禁止主动戳同群其他机器人，避免触发循环互动" };
     }
 
-    const segmentIdx = turn.outboundBubbles + 100;
+    if (!turn.isGroup) {
+      const peerUid = turn.scopeKey.startsWith("private:") ? turn.scopeKey.slice("private:".length) : "";
+      if (uid !== peerUid) {
+        return { ok: false, text: "安全隔离拦截：私聊会话仅允许戳当前对话对象本人" };
+      }
+    } else {
+      const gid = turn.scopeKey.slice("group:".length);
+      const knownInGroup =
+        uid === turn.triggerSenderId || this.db.hasSenderInScope(turn.scopeKey, uid);
+      if (!knownInGroup) {
+        const roster = await this.onebot.getGroupMemberMap(gid).catch(() => new Map());
+        if (roster.size > 0 && !roster.has(uid)) {
+          return { ok: false, text: `目标用户 (${uid}) 不在当前群聊成员列表中` };
+        }
+      }
+    }
+
+    // 使用独立负数序号命名空间（按目标 QQ 哈希映射至负整数区间），防止私聊超过 100 条气泡时与正向气泡序号撞车，同时拦截同轮对同一人重复连戳
+    const uidHash = crypto.createHash("md5").update(uid).digest().readUInt32BE(0) % 900_000_000;
+    const segmentIdx = -(1000 + uidHash);
     if (!this.db.registerOutboundAttempt(turn.turnId, segmentIdx, turn.scopeKey, `[poke:${uid}]`)) {
       return { ok: false, text: "本轮已戳过对方，请勿连戳" };
     }
@@ -641,7 +789,11 @@ export class QqMcpService {
       groupId: turn.isGroup ? turn.scopeKey.slice("group:".length) : undefined,
       userId: uid,
     }, () => turn.cancelled);
-    this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, res.ok ? "confirmed" : "failed");
+    this.db.finalizeOutboundAttempt(
+      turn.turnId,
+      segmentIdx,
+      res.ok ? "confirmed" : res.definitiveReject ? "failed" : "unknown",
+    );
     return res.ok
       ? { ok: true, text: `已戳一戳 ${uid}` }
       : { ok: false, text: `戳一戳失败：${res.error ?? "unknown"}` };
@@ -1415,7 +1567,7 @@ export class QqMcpService {
     }
     const finalMessage = cleanGreeting ? `${cleanGreeting}\n\n${compactBody}` : compactBody;
 
-    const segmentIdx = turn.outboundBubbles + 1;
+    const segmentIdx = nextOutboundSegmentIdx(turn);
     if (
       !this.db.registerOutboundAttempt(
         turn.turnId,
@@ -1482,7 +1634,7 @@ export class QqMcpService {
     }
 
     if (!sendRes.ok) {
-      this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "unknown");
+      recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
       return {
         ok: false,
         text: `早报发送未确认（为防止刷屏请勿重试）：${sendRes.error ?? "unknown"}`,
@@ -2132,7 +2284,7 @@ export class QqMcpService {
       finalAudio !== baseResolved.audioUrl ||
       finalImage !== baseResolved.track.coverUrl;
 
-    const segmentIdx = turn.outboundBubbles + 1;
+    const segmentIdx = nextOutboundSegmentIdx(turn);
     if (
       !this.db.registerOutboundAttempt(
         turn.turnId,
@@ -2163,7 +2315,7 @@ export class QqMcpService {
       : await this.onebot.sendPrivateSegments(turn.scopeKey.slice("private:".length), obSegments);
 
     if (!sendRes.ok) {
-      this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "unknown");
+      recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
       return {
         ok: false,
         text: `QQ 音乐卡片发送未确认（请勿重试）：${sendRes.error ?? "unknown"}`,
@@ -2513,10 +2665,12 @@ export class QqMcpService {
         return { ok: false, notSent: true, text: `配文被护栏拦截：${capCheck.reason}` };
       }
       cleanCaption = capCheck.segments[0] ?? "";
-      if (turn.targetIsPeerBot) cleanCaption = cleanCaption.replace(/@\S+\s*/g, "").trim();
+      if (turn.targetIsPeerBot) {
+        cleanCaption = stripPeerBotMentionsOnly(cleanCaption);
+      }
     }
 
-    const segmentIdx = turn.outboundBubbles + 1;
+    const segmentIdx = nextOutboundSegmentIdx(turn);
     const marker = generated ? `[gen_img:${path.basename(generated.realTarget)}]` : `[search_images:${images.length}]`;
     if (!this.db.registerOutboundAttempt(turn.turnId, segmentIdx, turn.scopeKey, marker)) {
       return { ok: false, text: "宁漏勿重拦截：本轮该图片已存在发送记录，请勿重复发送" };
@@ -2538,7 +2692,11 @@ export class QqMcpService {
     }
 
     const obSegments: OneBotSegment[] = [];
-    const explicitImgQuote = quoteMsgId?.trim() || "";
+    const rawExplicitImgQuote = quoteMsgId?.trim() || "";
+    const explicitImgQuote =
+      rawExplicitImgQuote && isValidSameScopeQuoteId(this.db, turn.scopeKey, rawExplicitImgQuote)
+        ? rawExplicitImgQuote
+        : "";
     const shouldReattachImgQuote =
       !turn.targetIsPeerBot && turn.outboundBubbles > 0 && Boolean(turn.reattachQuoteOnResult);
     const quoteId =
@@ -2569,7 +2727,7 @@ export class QqMcpService {
       : await this.onebot.sendPrivateSegments(turn.scopeKey.slice("private:".length), obSegments);
 
     if (!sendRes.ok) {
-      this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "unknown");
+      recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
       return { ok: false, text: `图片发送未确认（请勿重试）：${sendRes.error ?? "unknown"}` };
     }
 
@@ -2993,6 +3151,7 @@ export class QqMcpService {
     const cfg = this.configMgr.snapshot.config;
     const sbxCfg = cfg.script_sandbox ?? {
       enabled: true,
+      access_mode: "all" as const,
       timeout_ms: 15000,
       group_cooldown_sec: 15,
       max_calls_per_turn: 3,
@@ -3011,6 +3170,12 @@ export class QqMcpService {
     }
 
     const isOwner = turn.triggerSenderId === cfg.bot.owner_qq || turn.scopeKey === `private:${cfg.bot.owner_qq}`;
+    if (sbxCfg.access_mode === "owner_only" && !isOwner) {
+      return {
+        ok: false,
+        text: "安全策略拦截：当前脚本沙箱已配置为仅限主人触发 (access_mode='owner_only')",
+      };
+    }
     const usedCount = turn.scriptRunCount ?? 0;
     const maxCalls = turn.isHeavyBackgroundWorker || (!turn.isGroup && isOwner)
       ? Math.max(sbxCfg.max_calls_per_turn, 6)
@@ -3196,7 +3361,7 @@ export class QqMcpService {
     const cfg = this.configMgr.snapshot.config;
     const reqId = `req_${crypto.randomBytes(4).toString("hex")}`;
     const cleanComment = sanitizeSocialComment(evt.comment);
-    const { inserted, record } = this.db.insertSocialRequestIfNew({
+    const { record } = this.db.insertSocialRequestIfNew({
       req_id: reqId,
       kind: evt.kind,
       sub_type: evt.subType,
@@ -3206,15 +3371,37 @@ export class QqMcpService {
       comment: cleanComment,
       created_ms: evt.tsMs || Date.now(),
     });
-    if (!inserted) {
+    if (record.notified) {
       return { notified: false, reqId: record.req_id };
     }
+    const ok = await this.deliverSingleSocialRequestNotice(record);
+    return { notified: ok, reqId: record.req_id };
+  }
 
+  async retryPendingSocialNotifications(): Promise<number> {
+    const pending = this.db.listUnnotifiedSocialRequests(20);
+    let delivered = 0;
+    for (const record of pending) {
+      if (await this.deliverSingleSocialRequestNotice(record)) {
+        delivered += 1;
+      }
+    }
+    return delivered;
+  }
+
+  private async deliverSingleSocialRequestNotice(record: {
+    req_id: string;
+    kind: "friend" | "group_invite";
+    user_id: string;
+    group_id: string;
+    comment: string;
+  }): Promise<boolean> {
+    const cfg = this.configMgr.snapshot.config;
     const ownerQq = cfg.bot.owner_qq;
     const ownerScope = `private:${ownerQq}`;
-    const commentLine = cleanComment ? `「${cleanComment}」` : "（无附言）";
+    const commentLine = record.comment ? `「${record.comment}」` : "（无附言）";
     const reportText =
-      evt.kind === "friend"
+      record.kind === "friend"
         ? [
             `【好友申请提醒 #${record.req_id}】`,
             `申请 QQ：${record.user_id}`,
@@ -3232,7 +3419,11 @@ export class QqMcpService {
     const sendRes = await this.onebot.sendPrivateSegments(ownerQq, [
       { type: "text", data: { text: reportText } },
     ]);
+    if (!sendRes.ok) {
+      return false;
+    }
 
+    this.db.markSocialRequestNotified(record.req_id);
     this.db.insertMessage({
       scope_key: ownerScope,
       platform_msg_id: sendRes.messageId || `social_${record.req_id}`,
@@ -3250,12 +3441,11 @@ export class QqMcpService {
       kind: "outbound",
       scopeKey: ownerScope,
       summary:
-        evt.kind === "friend"
+        record.kind === "friend"
           ? `[社交申请汇报] QQ ${record.user_id} 申请加好友 (#${record.req_id})`
           : `[社交申请汇报] QQ ${record.user_id} 邀请进入群 ${record.group_id} (#${record.req_id})`,
     });
-
-    return { notified: sendRes.ok, reqId: record.req_id };
+    return true;
   }
 
   async executeSocialRequestDecision(opts: {
@@ -3558,15 +3748,11 @@ export class QqMcpService {
         };
       }
       const fileSize = fs.statSync(realTarget).size;
-      if (fileSize > 0 && fileSize <= 2 * 1024 * 1024) {
-        const rawBuf = fs.readFileSync(realTarget);
-        const asLatin1 = rawBuf.toString("latin1");
-        if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(asLatin1)) {
-          return { ok: false, text: "安全护栏拦截：文件内容疑似包含私钥片段，拒绝发出" };
-        }
+      if (fileSize > 0 && fileSize <= cfg.limits.max_media_bytes) {
         const snowTok = this.configMgr.resolveSnowLumaToken();
-        if (snowTok && snowTok.length >= 10 && rawBuf.toString("utf8").includes(snowTok)) {
-          return { ok: false, text: "安全护栏拦截：文件内容包含内部通信凭据，拒绝发出" };
+        const leakErr = scanFileForLeakedSecretsSync(realTarget, snowTok);
+        if (leakErr) {
+          return { ok: false, text: leakErr };
         }
       }
       finalFileName = sanitizeSafeFileName(
@@ -3621,7 +3807,7 @@ export class QqMcpService {
       };
     }
 
-    const segmentIdx = turn.outboundBubbles + 1;
+    const segmentIdx = nextOutboundSegmentIdx(turn);
     if (
       !this.db.registerOutboundAttempt(
         turn.turnId,
@@ -3643,7 +3829,7 @@ export class QqMcpService {
     });
 
     if (!upRes.ok) {
-      this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "unknown");
+      recordOutboundFailure(this.db, turn, segmentIdx, upRes.definitiveReject);
       return {
         ok: false,
         text: `私聊文件发回未确认（为防重复刷文件请勿直接重试）：${upRes.error ?? "unknown"}`,

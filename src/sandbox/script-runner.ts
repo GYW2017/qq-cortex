@@ -50,6 +50,9 @@ export interface RunSandboxScriptResult {
 
 const MAX_OUTPUT_BYTES = 16 * 1024;
 const MAX_CODE_CHARS = 48 * 1024;
+const MAX_RUN_DISK_BYTES = 64 * 1024 * 1024;
+const MAX_PYTHON_VMEM_BYTES = 512 * 1024 * 1024;
+const MAX_CONCURRENT_SANDBOX_RUNS = 2;
 const RUN_DIR_TTL_MS = 2 * 60 * 60 * 1000;
 const GC_MIN_INTERVAL_MS = 5 * 60 * 1000;
 
@@ -179,9 +182,12 @@ for (const k of ["fetch", "WebSocket", "XMLHttpRequest", "EventSource"]) {
 `;
 
 const PYTHON_BOOTSTRAP_PY = `import builtins
-import nt
 import os
 import sys
+try:
+    import nt as _ll_os
+except ImportError:
+    import posix as _ll_os
 
 def _main():
     if len(sys.argv) < 2:
@@ -197,15 +203,27 @@ def _main():
         for p in (extra_roots_raw.split(os.pathsep) if extra_roots_raw else [])
         if p and os.path.exists(p)
     )
-    fonts_root = os.path.realpath(os.path.join(os.environ.get("WINDIR", r"C:\\Windows"), "Fonts"))
+    win_dir = os.environ.get("WINDIR", r"C:\\Windows")
+    fonts_candidate = os.path.join(win_dir, "Fonts") if os.name == "nt" else "/usr/share/fonts"
+    fonts_root = os.path.realpath(fonts_candidate) if os.path.exists(fonts_candidate) else ""
     py_prefix = os.path.realpath(sys.prefix)
     py_base_prefix = os.path.realpath(sys.base_prefix)
+
+    # Apply OS-level memory & file-size rlimits on POSIX before executing untrusted code
+    try:
+        import resource
+        if hasattr(resource, "RLIMIT_AS"):
+            resource.setrlimit(resource.RLIMIT_AS, (${MAX_PYTHON_VMEM_BYTES}, ${MAX_PYTHON_VMEM_BYTES}))
+        if hasattr(resource, "RLIMIT_FSIZE"):
+            resource.setrlimit(resource.RLIMIT_FSIZE, (${MAX_RUN_DISK_BYTES}, ${MAX_RUN_DISK_BYTES}))
+    except Exception:
+        pass
 
     # Pre-import safe stdlib, MIME table, Pillow image codecs, and numpy before activating lockdown
     try:
         import math, random, statistics, json, re, datetime, collections, itertools, functools
         import decimal, fractions, csv, io, base64, hashlib, logging, traceback, pathlib, zipfile, shutil, tempfile
-        import mimetypes, uuid, xml.etree.ElementTree
+        import mimetypes, uuid, xml.etree.ElementTree, typing, enum, dataclasses
         mimetypes._mimetypes_read_windows_registry = None
         mimetypes.init(files=[])
         uuid._iphlpapi = None
@@ -217,6 +235,10 @@ def _main():
         import PIL.Image, PIL.ImageDraw, PIL.ImageFont, PIL.ImageFilter, PIL.ImageOps, PIL.ImageSequence
         PIL.Image.init()
         import numpy
+    except Exception:
+        pass
+    try:
+        import typing_extensions
     except Exception:
         pass
 
@@ -309,10 +331,10 @@ def _main():
         | getattr(os, "O_TRUNC", 512)
     )
 
-    _orig_stat = nt.stat
-    _orig_lstat = nt.lstat
-    _orig_access = nt.access
-    _orig_open = nt.open
+    _orig_stat = _ll_os.stat
+    _orig_lstat = _ll_os.lstat
+    _orig_access = _ll_os.access
+    _orig_open = _ll_os.open
 
     def _safe_stat(p, *a, **kw):
         if kw.get("dir_fd") is not None or not _is_read_allowed(p):
@@ -343,7 +365,7 @@ def _main():
     def _denied_fn(*a, **kw):
         raise PermissionError("Sandbox security policy: operation disabled")
 
-    for mod in (os, nt):
+    for mod in (os, _ll_os):
         try:
             mod.stat = _safe_stat
             mod.lstat = _safe_lstat
@@ -374,12 +396,48 @@ def _main():
                         setattr(mod, fn_name, _denied_fn)
                     except Exception:
                         pass
+    BOOTSTRAP_FILE = NORMCASE(REALPATH(ABSPATH(__file__))) if "__file__" in globals() else ""
+    PY_TRUSTED_PREFIXES = tuple(_norm_prefix(p) for p in (py_prefix, py_base_prefix) if p)
+    _orig_getframe = getattr(sys, "_getframe", None)
+
+    def _safe_getframe(depth=0):
+        if _orig_getframe is None or not ISINSTANCE(depth, INT_TYPE) or depth < 0:
+            raise PermissionError("Sandbox security policy: sys._getframe disabled")
+        caller = _orig_getframe(1)
+        caller_raw = caller.f_code.co_filename if caller is not None else ""
+        if not caller_raw or caller_raw.startswith("<") or BASENAME(caller_raw) == "inspect.py":
+            raise PermissionError("Sandbox security policy: sys._getframe disabled")
+        caller_rp = NORMCASE(REALPATH(ABSPATH(caller_raw)))
+        if caller_rp == WRITE_EXACT or caller_rp.startswith(WRITE_PREFIX):
+            raise PermissionError("Sandbox security policy: sys._getframe disabled")
+        if not any(caller_rp.startswith(pref) for pref in PY_TRUSTED_PREFIXES):
+            raise PermissionError("Sandbox security policy: sys._getframe disabled")
+        target = _orig_getframe(depth + 1)
+        target_raw = target.f_code.co_filename if target is not None else ""
+        if target_raw and BOOTSTRAP_FILE and NORMCASE(REALPATH(ABSPATH(target_raw))) == BOOTSTRAP_FILE:
+            raise PermissionError("Sandbox security policy: bootstrap frame access denied")
+        return target
+
+    if _orig_getframe is not None:
+        try:
+            sys._getframe = _safe_getframe
+        except Exception:
+            pass
+
+    for fn_sys in ("_current_frames", "_current_exceptions", "settrace", "setprofile"):
+        if hasattr(sys, fn_sys):
+            try:
+                setattr(sys, fn_sys, _denied_fn)
+            except Exception:
+                pass
+
     BLOCKED_EVENT_PREFIXES = (
         "socket.", "urllib.", "http.", "ftplib.", "smtplib.", "poplib.", "imaplib.", "telnetlib.",
         "subprocess.", "ctypes.", "winreg.", "msvcrt.", "sqlite3.", "webbrowser.", "pdb.", "mmap.",
-        "os.system", "os.popen", "os.spawn", "os.exec", "os.startfile", "os.kill",
+        "os.system", "os.popen", "os.spawn", "os.exec", "os.startfile", "os.kill", "os.fork",
         "os.link", "os.symlink", "os.chmod", "os.chown", "os.putenv", "os.unsetenv",
-        "gc.get_objects", "gc.get_referrers", "gc.get_referents", "sys._current_frames",
+        "gc.get_objects", "gc.get_referrers", "gc.get_referents",
+        "sys._current_frames", "sys._current_exceptions", "object.__subclasses__",
         "cpython.PyEval_SetProfile", "cpython.PyEval_SetTrace", "sys.settrace", "sys.setprofile",
         "cpython._PyImport_LoadDynamicModuleWithSpec", "imp.load_dynamic",
     )
@@ -436,13 +494,15 @@ def _main():
         code_bytes = f.read()
     compiled = compile(code_bytes, user_script, "exec")
 
-    # Install unremovable CPython audit hook right before executing user code
+    # Install unremovable CPython audit hook right before returning to clean top-level exec
     sys.addaudithook(_audit_hook)
 
     g = {"__name__": "__main__", "__file__": user_script, "__builtins__": builtins}
-    exec(compiled, g, g)
+    return (compiled, g, g)
 
-_main()
+_run_args = _main()
+del _main, _ll_os
+exec(*_run_args)
 `;
 
 export function normalizeSandboxLanguage(raw: unknown): SandboxLanguage | null {
@@ -497,12 +557,98 @@ function ensureFileWithContent(filePath: string, content: string): string {
   return fs.realpathSync(filePath);
 }
 
+function resolveExecutableOnPath(rawBin: string): string | null {
+  const trimmed = rawBin.trim();
+  if (!trimmed) return null;
+  if (fs.existsSync(trimmed)) {
+    try {
+      const st = fs.statSync(trimmed);
+      if (st.isFile()) return fs.realpathSync(trimmed);
+    } catch {
+      // fall through
+    }
+  }
+  if (path.isAbsolute(trimmed) || trimmed.includes("/") || trimmed.includes("\\")) {
+    return null;
+  }
+  const pathEnv = process.env.PATH || process.env.Path || "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const exts =
+    process.platform === "win32"
+      ? trimmed.toLowerCase().endsWith(".exe")
+        ? [""]
+        : [".exe", ".cmd", ".bat", ""]
+      : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, `${trimmed}${ext}`);
+      try {
+        if (!fs.existsSync(candidate)) continue;
+        // Skip Windows Store zero-byte app execution alias stubs
+        const st = fs.statSync(candidate);
+        if (!st.isFile() || (process.platform === "win32" && st.size === 0)) continue;
+        if (process.platform !== "win32") {
+          fs.accessSync(candidate, fs.constants.X_OK);
+        }
+        return fs.realpathSync(candidate);
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
+}
+
+function measureDirBytesSync(dirPath: string): number {
+  let total = 0;
+  try {
+    for (const ent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      const full = path.join(dirPath, ent.name);
+      try {
+        if (ent.isDirectory()) {
+          total += measureDirBytesSync(full);
+        } else if (ent.isFile()) {
+          total += fs.statSync(full).size;
+        }
+      } catch {
+        // ignore transient file error
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return total;
+}
+
 export class ScriptSandboxRunner {
   readonly rootDir: string;
   readonly agentHomeDir: string;
   readonly sandboxRootDir: string;
   readonly runtimeHelpersDir: string;
   private lastGcMs = 0;
+  private activeRuns = 0;
+  private readonly waitQueue: Array<() => void> = [];
+
+  private async acquireRunSlot(): Promise<() => void> {
+    if (this.activeRuns < MAX_CONCURRENT_SANDBOX_RUNS) {
+      this.activeRuns += 1;
+    } else {
+      await new Promise<void>((resolve) => {
+        this.waitQueue.push(resolve);
+      });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.waitQueue.shift();
+      if (next) {
+        next();
+      } else {
+        this.activeRuns = Math.max(0, this.activeRuns - 1);
+      }
+    };
+  }
 
   constructor(opts: { rootDir: string; agentHomeDir?: string; stateDir?: string }) {
     this.rootDir = path.resolve(opts.rootDir);
@@ -542,7 +688,12 @@ export class ScriptSandboxRunner {
         if (!scopeEntry.isDirectory()) continue;
         const scopePath = path.join(this.sandboxRootDir, scopeEntry.name);
         for (const runEntry of fs.readdirSync(scopePath, { withFileTypes: true })) {
-          if (!runEntry.isDirectory() || !runEntry.name.startsWith("run_")) continue;
+          if (
+            !runEntry.isDirectory() ||
+            !(runEntry.name.startsWith("run_") || runEntry.name.startsWith("direct_"))
+          ) {
+            continue;
+          }
           const runPath = path.join(scopePath, runEntry.name);
           try {
             const st = fs.statSync(runPath);
@@ -633,25 +784,35 @@ export class ScriptSandboxRunner {
       }
     }
 
+    const isWin = process.platform === "win32";
     const sysRoot = process.env.SystemRoot || "C:\\Windows";
     const cleanEnv: Record<string, string> = {
       ...(opts.extraEnv ?? {}),
-      SystemRoot: sysRoot,
-      WINDIR: process.env.WINDIR || sysRoot,
-      SYSTEMDRIVE: process.env.SYSTEMDRIVE || "C:",
-      COMSPEC: process.env.COMSPEC || path.join(sysRoot, "System32", "cmd.exe"),
-      PATH: path.join(sysRoot, "System32"),
-      PATHEXT: ".COM;.EXE;.BAT;.CMD",
-      HOMEDRIVE: "C:",
-      HOMEPATH: "\\sandbox",
+      ...(isWin
+        ? {
+            SystemRoot: sysRoot,
+            WINDIR: process.env.WINDIR || sysRoot,
+            SYSTEMDRIVE: process.env.SYSTEMDRIVE || "C:",
+            COMSPEC: process.env.COMSPEC || path.join(sysRoot, "System32", "cmd.exe"),
+            PATH: path.join(sysRoot, "System32"),
+            PATHEXT: ".COM;.EXE;.BAT;.CMD",
+            HOMEDRIVE: "C:",
+            HOMEPATH: "\\sandbox",
+            USERPROFILE: realRunDir,
+            APPDATA: realRunDir,
+            LOCALAPPDATA: realRunDir,
+            USERNAME: "sandbox",
+            USERDOMAIN: "SANDBOX",
+            COMPUTERNAME: "SANDBOX",
+            LOGONSERVER: "\\\\SANDBOX",
+          }
+        : {
+            PATH: "/usr/local/bin:/usr/bin:/bin",
+            TMPDIR: realRunDir,
+            USER: "sandbox",
+            LOGNAME: "sandbox",
+          }),
       HOME: realRunDir,
-      USERPROFILE: realRunDir,
-      APPDATA: realRunDir,
-      LOCALAPPDATA: realRunDir,
-      USERNAME: "sandbox",
-      USERDOMAIN: "SANDBOX",
-      COMPUTERNAME: "SANDBOX",
-      LOGONSERVER: "\\\\SANDBOX",
       TEMP: realRunDir,
       TMP: realRunDir,
       OUTPUT_DIR: realRunDir,
@@ -694,7 +855,8 @@ export class ScriptSandboxRunner {
       ];
     } else {
       const pyBinRaw = String(opts.pythonBin ?? "").trim();
-      if (!pyBinRaw || !fs.existsSync(pyBinRaw)) {
+      const resolvedPy = resolveExecutableOnPath(pyBinRaw) ?? (pyBinRaw === "python" ? resolveExecutableOnPath("python3") : null);
+      if (!resolvedPy) {
         return {
           ok: false,
           timedOut: false,
@@ -709,7 +871,7 @@ export class ScriptSandboxRunner {
           error: `Python 解释器未找到（配置路径: "${pyBinRaw || "未配置"}"），可改用 javascript 或 typescript 语言执行`,
         };
       }
-      const pyBin = fs.realpathSync(pyBinRaw);
+      const pyBin = resolvedPy;
       const bootstrapPath = ensureFileWithContent(
         path.join(this.runtimeHelpersDir, "python_bootstrap.py"),
         PYTHON_BOOTSTRAP_PY,
@@ -730,6 +892,7 @@ export class ScriptSandboxRunner {
     }
 
     const timeoutMs = Math.max(1000, Math.min(60_000, Math.floor(opts.timeoutMs || 15_000)));
+    const releaseSlot = await this.acquireRunSlot();
 
     const execOutcome = await new Promise<{
       exitCode: number | null;
@@ -737,6 +900,7 @@ export class ScriptSandboxRunner {
       stderr: string;
       timedOut: boolean;
       cancelled: boolean;
+      diskExceeded: boolean;
       spawnError?: string;
     }>((resolve) => {
       let stdoutBuf = Buffer.alloc(0);
@@ -745,11 +909,13 @@ export class ScriptSandboxRunner {
       let stderrTruncated = false;
       let timedOut = false;
       let cancelled = false;
+      let diskExceeded = false;
       let settled = false;
 
       const child = spawn(cmd, cmdArgs, {
         cwd: realRunDir,
         env: cleanEnv,
+        detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -759,18 +925,20 @@ export class ScriptSandboxRunner {
         settled = true;
         clearTimeout(timer);
         if (cancelPoll) clearInterval(cancelPoll);
+        clearInterval(diskPoll);
         opts.signal?.removeEventListener("abort", onAbort);
 
         let stdout = stdoutBuf.toString("utf8");
         let stderr = stderrBuf.toString("utf8");
         if (stdoutTruncated) stdout += "\n...[stdout 已截断，超过 16KB 上限]";
         if (stderrTruncated) stderr += "\n...[stderr 已截断，超过 16KB 上限]";
-        resolve({ exitCode, stdout, stderr, timedOut, cancelled, spawnError });
+        resolve({ exitCode, stdout, stderr, timedOut, cancelled, diskExceeded, spawnError });
       };
 
-      const terminateNow = (reason: "timeout" | "cancel") => {
+      const terminateNow = (reason: "timeout" | "cancel" | "disk") => {
         if (settled) return;
         if (reason === "timeout") timedOut = true;
+        else if (reason === "disk") diskExceeded = true;
         else cancelled = true;
         killProcessTree(child.pid);
         try {
@@ -791,6 +959,13 @@ export class ScriptSandboxRunner {
 
       const timer = setTimeout(() => terminateNow("timeout"), timeoutMs);
       timer.unref();
+
+      const diskPoll = setInterval(() => {
+        if (!settled && measureDirBytesSync(realRunDir) > MAX_RUN_DISK_BYTES) {
+          terminateNow("disk");
+        }
+      }, 250);
+      diskPoll.unref();
 
       const cancelPoll = opts.isCancelled
         ? setInterval(() => {
@@ -834,9 +1009,31 @@ export class ScriptSandboxRunner {
       child.on("close", (code) => {
         finish(code);
       });
+    }).finally(() => {
+      releaseSlot();
     });
 
     const durationMs = Date.now() - startedMs;
+    if (execOutcome.diskExceeded) {
+      try {
+        fs.rmSync(realRunDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      return {
+        ok: false,
+        timedOut: false,
+        cancelled: false,
+        exitCode: execOutcome.exitCode,
+        durationMs,
+        stdout: execOutcome.stdout,
+        stderr: execOutcome.stderr,
+        runDir: realRunDir,
+        generatedImages: [],
+        otherFiles: [],
+        error: `脚本输出超出 ${Math.round(MAX_RUN_DISK_BYTES / (1024 * 1024))}MB 磁盘配额上限，已被沙箱强制终止并清理`,
+      };
+    }
     const { generatedImages, otherFiles } = this.collectGeneratedArtifacts(
       realRunDir,
       opts.maxMediaBytes,

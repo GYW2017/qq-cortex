@@ -56,6 +56,11 @@ export interface ActiveTurnAuth {
   ranForegroundTaskTool?: boolean;
   reattachQuoteOnResult?: boolean;
   pendingTaskResultAfterAck?: boolean;
+  /** 仅主聊天轮次 (TurnQueue.runChat) 为 true；重活回调/网页回调/闹钟轮次不设为 true，不接收 PreInvocation 插话注入 */
+  isMainChatTurn?: boolean;
+  /** 本轮被协议端明确拒绝 (definitiveReject) 的出站尝试次数，用于推进下一条幂等序号且不占用成功气泡配额 */
+  outboundFailedAttempts?: number;
+  pokeAttempts?: number;
   outboundChars: number;
   outboundBubbles: number;
   configVersion: number;

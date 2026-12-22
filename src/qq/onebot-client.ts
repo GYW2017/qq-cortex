@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import WebSocket from "ws";
@@ -107,12 +108,41 @@ export function parseJsonCardSummary(rawData: string): string {
   }
 }
 
+/**
+ * 清洗群名片/昵称以防利用换行或方括号伪造上下文行（如伪造 `[主人]` / `[你自己]` 标签或新消息头）。
+ */
+export function sanitizeSenderDisplayName(raw: unknown, fallback = "用户"): string {
+  const cleaned = String(raw ?? "")
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .replace(/\[/g, "［")
+    .replace(/\]/g, "］")
+    .replace(/\s+/g, " ")
+    .trim();
+  const safe = cleaned || String(fallback ?? "用户").trim() || "用户";
+  return [...safe].slice(0, 48).join("");
+}
+
+function isAmbiguousTransportOrSilentDrop(errMsg: string | undefined): boolean {
+  const msg = String(errMsg ?? "").toLowerCase();
+  return (
+    msg.includes("no message receipt") ||
+    msg.includes("not confirmed") ||
+    msg.includes("timeout") ||
+    msg.includes("timed out") ||
+    msg.includes("aborted") ||
+    msg.includes("econnreset") ||
+    msg.includes("socket hang up")
+  );
+}
+
 export class OneBotClient extends EventEmitter {
   private readonly configMgr: ConfigManager;
   private readonly db: RuntimeDB;
   private readonly mediaResolver: MediaResolver;
   private ws: WebSocket | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private heartbeatWatchdogTimer: NodeJS.Timeout | null = null;
+  private lastWsActivityMs = 0;
   private reconnectAttempt = 0;
   private stopped = false;
   private wsConnected = false;
@@ -140,6 +170,7 @@ export class OneBotClient extends EventEmitter {
   stop(): void {
     this.stopped = true;
     this.wsConnected = false;
+    this.stopHeartbeatWatchdog();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -151,6 +182,37 @@ export class OneBotClient extends EventEmitter {
         // ignore
       }
       this.ws = null;
+    }
+  }
+
+  private startHeartbeatWatchdog(ws: WebSocket): void {
+    this.stopHeartbeatWatchdog();
+    this.lastWsActivityMs = Date.now();
+    this.heartbeatWatchdogTimer = setInterval(() => {
+      if (this.stopped || this.ws !== ws || !this.wsConnected) return;
+      const idleMs = Date.now() - this.lastWsActivityMs;
+      if (idleMs > 95_000) {
+        this.emit("wsError", `OneBot WS heartbeat silent for ${Math.round(idleMs / 1000)}s; terminating half-open socket`);
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      try {
+        ws.ping();
+      } catch {
+        // ignore
+      }
+    }, 30_000);
+    this.heartbeatWatchdogTimer.unref();
+  }
+
+  private stopHeartbeatWatchdog(): void {
+    if (this.heartbeatWatchdogTimer) {
+      clearInterval(this.heartbeatWatchdogTimer);
+      this.heartbeatWatchdogTimer = null;
     }
   }
 
@@ -174,18 +236,32 @@ export class OneBotClient extends EventEmitter {
       headers.Authorization = `Bearer ${token}`;
     }
 
-    const ws = new WebSocket(cfg.network.snowluma_ws, { headers });
+    const ws = new WebSocket(cfg.network.snowluma_ws, {
+      headers,
+      handshakeTimeout: 10_000,
+    });
     this.ws = ws;
 
     ws.on("open", () => {
       this.wsConnected = true;
       this.reconnectAttempt = 0;
+      this.startHeartbeatWatchdog(ws);
       this.emit("connected");
     });
 
+    ws.on("pong", () => {
+      this.lastWsActivityMs = Date.now();
+    });
+
     ws.on("message", (raw) => {
+      this.lastWsActivityMs = Date.now();
       const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
-      void this.handleRawEvent(text);
+      void this.handleRawEvent(text).catch((err) => {
+        console.error(
+          "[OneBot] Unhandled error in handleRawEvent:",
+          err instanceof Error ? err.message : String(err),
+        );
+      });
     });
 
     ws.on("error", (err) => {
@@ -195,6 +271,7 @@ export class OneBotClient extends EventEmitter {
     ws.on("close", () => {
       this.wsConnected = false;
       if (this.ws === ws) {
+        this.stopHeartbeatWatchdog();
         this.ws = null;
       }
       this.emit("disconnected");
@@ -206,7 +283,8 @@ export class OneBotClient extends EventEmitter {
     endpoint: string,
     payload: Record<string, unknown>,
     isOutboundAction = false,
-  ): Promise<{ ok: boolean; data?: T; error?: string }> {
+    timeoutMs = 12_000,
+  ): Promise<{ ok: boolean; data?: T; error?: string; definitiveReject?: boolean }> {
     const cfg = this.configMgr.snapshot.config;
     if (isOutboundAction && !cfg.network.outbound_enabled) {
       return {
@@ -227,10 +305,14 @@ export class OneBotClient extends EventEmitter {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(12_000),
+        signal: AbortSignal.timeout(Math.max(3_000, timeoutMs)),
       });
       if (!resp.ok) {
-        return { ok: false, error: `SnowLuma HTTP ${resp.status}` };
+        return {
+          ok: false,
+          error: `SnowLuma HTTP ${resp.status}`,
+          definitiveReject: resp.status >= 400 && resp.status < 500,
+        };
       }
       const json = (await resp.json()) as {
         status?: string;
@@ -240,21 +322,27 @@ export class OneBotClient extends EventEmitter {
         wording?: string;
       };
       if (json.status !== "ok") {
+        const errMsg = json.wording || json.message || `retcode=${json.retcode ?? -1}`;
         return {
           ok: false,
-          error: json.wording || json.message || `retcode=${json.retcode ?? -1}`,
+          error: errMsg,
+          definitiveReject: !isAmbiguousTransportOrSilentDrop(errMsg),
         };
       }
       return { ok: true, data: json.data };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        definitiveReject: false,
+      };
     }
   }
 
   async sendGroupSegments(
     groupId: string,
     segments: OneBotSegment[],
-  ): Promise<{ ok: boolean; messageId: string; error?: string }> {
+  ): Promise<{ ok: boolean; messageId: string; error?: string; definitiveReject?: boolean }> {
     const res = await this.callApi<{ message_id?: number | string }>(
       "/send_group_msg",
       {
@@ -267,13 +355,14 @@ export class OneBotClient extends EventEmitter {
       ok: res.ok,
       messageId: String(res.data?.message_id ?? ""),
       error: res.error,
+      definitiveReject: res.definitiveReject,
     };
   }
 
   async sendPrivateSegments(
     userId: string,
     segments: OneBotSegment[],
-  ): Promise<{ ok: boolean; messageId: string; error?: string }> {
+  ): Promise<{ ok: boolean; messageId: string; error?: string; definitiveReject?: boolean }> {
     const res = await this.callApi<{ message_id?: number | string }>(
       "/send_private_msg",
       {
@@ -286,6 +375,7 @@ export class OneBotClient extends EventEmitter {
       ok: res.ok,
       messageId: String(res.data?.message_id ?? ""),
       error: res.error,
+      definitiveReject: res.definitiveReject,
     };
   }
 
@@ -293,11 +383,18 @@ export class OneBotClient extends EventEmitter {
     userId: string;
     localPath: string;
     fileName: string;
-  }): Promise<{ ok: boolean; fileId: string; error?: string }> {
+  }): Promise<{ ok: boolean; fileId: string; error?: string; definitiveReject?: boolean }> {
     const uid = Number(opts.userId);
     if (!Number.isFinite(uid) || uid <= 0) {
-      return { ok: false, fileId: "", error: "无效的私聊目标 QQ 号" };
+      return { ok: false, fileId: "", error: "无效的私聊目标 QQ 号", definitiveReject: true };
     }
+    let sizeBytes = 0;
+    try {
+      sizeBytes = fs.statSync(opts.localPath).size;
+    } catch {
+      sizeBytes = 0;
+    }
+    const dynamicTimeoutMs = Math.min(120_000, 15_000 + Math.ceil(sizeBytes / (1024 * 1024)) * 4_000);
     const safeName = sanitizeSafeFileName(opts.fileName, path.basename(opts.localPath) || "modified_file");
     const fileUri = pathToFileURL(opts.localPath).href;
     const res = await this.callApi<{ file_id?: string }>(
@@ -309,11 +406,13 @@ export class OneBotClient extends EventEmitter {
         upload_file: true,
       },
       true,
+      dynamicTimeoutMs,
     );
     return {
       ok: res.ok,
       fileId: String(res.data?.file_id ?? ""),
       error: res.error,
+      definitiveReject: res.definitiveReject,
     };
   }
 
@@ -433,7 +532,7 @@ export class OneBotClient extends EventEmitter {
   async sendPoke(
     opts: { isGroup: boolean; groupId?: string; userId: string },
     isCancelled?: () => boolean,
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<{ ok: boolean; error?: string; definitiveReject?: boolean }> {
     if (opts.isGroup && opts.groupId) {
       const r = await this.callApi(
         "/group_poke",
@@ -441,19 +540,26 @@ export class OneBotClient extends EventEmitter {
         true,
       );
       if (r.ok) return { ok: true };
+      // 仅在接口明确不支持/被拒绝时才回退 /send_poke；若为超时未明 (definitiveReject === false) 绝不回退，防止重复戳两次
+      if (r.definitiveReject === false) {
+        return { ok: false, error: r.error, definitiveReject: false };
+      }
       if (isCancelled?.()) return { ok: false, error: "当前轮次已取消，停止戳一戳回退" };
       const r2 = await this.callApi(
         "/send_poke",
         { group_id: Number(opts.groupId), user_id: Number(opts.userId) },
         true,
       );
-      return { ok: r2.ok, error: r2.error };
+      return { ok: r2.ok, error: r2.error, definitiveReject: r2.definitiveReject };
     }
     const r = await this.callApi("/friend_poke", { user_id: Number(opts.userId) }, true);
     if (r.ok) return { ok: true };
+    if (r.definitiveReject === false) {
+      return { ok: false, error: r.error, definitiveReject: false };
+    }
     if (isCancelled?.()) return { ok: false, error: "当前轮次已取消，停止戳一戳回退" };
     const r2 = await this.callApi("/send_poke", { user_id: Number(opts.userId) }, true);
-    return { ok: r2.ok, error: r2.error };
+    return { ok: r2.ok, error: r2.error, definitiveReject: r2.definitiveReject };
   }
 
   async handleSocialRequestAction(opts: {
@@ -1188,10 +1294,12 @@ export class OneBotClient extends EventEmitter {
 
     const scopeKey = overrideScope || (isGroup ? `group:${groupId}` : `private:${senderId}`);
     const platformMsgId = String(evt.message_id ?? `${Date.now()}_${Math.random()}`);
-    const senderName =
+    const senderName = sanitizeSenderDisplayName(
       String(senderObj.card ?? "").trim() ||
-      String(senderObj.nickname ?? "").trim() ||
-      senderId;
+        String(senderObj.nickname ?? "").trim() ||
+        senderId,
+      senderId,
+    );
     const tsMs = typeof evt.time === "number" ? evt.time * 1000 : Date.now();
 
     const segments: OneBotSegment[] = Array.isArray(evt.message)

@@ -133,6 +133,7 @@ export class TurnQueue {
   private contextRotationNotifier?: (scopeKey: string, contextTokens: number) => void;
   private readonly steeredByTurnId = new Map<string, SteeredBatchCheckpoint[]>();
   private alarmTimer: NodeJS.Timeout | null = null;
+  private tickingAlarms = false;
   private stopped = false;
 
   constructor(opts: {
@@ -200,6 +201,7 @@ export class TurnQueue {
     }
     if (
       !turn ||
+      !turn.isMainChatTurn ||
       invocationNum < 1 ||
       turn.isHeavyBackgroundWorker ||
       turn.isBrowserBackgroundWorker ||
@@ -553,6 +555,26 @@ export class TurnQueue {
     const cfg = snap.config;
     const quotaMode = schedulingMode(this.driver);
 
+    // 0. 无状态前置快筛（自身消息与黑名单群不落库）
+    if (msg.senderId === cfg.bot.self_qq) return;
+    if (msg.isGroup && cfg.gate.blocked_groups.includes(msg.groupId)) return;
+
+    // 1. 先落库按 (scope_key, platform_msg_id) 唯一约束去重，再进入 HardGuard，防止 WS 重连重放旧事件误刷爆用户直呼熔断计数！
+    const isPeerBot = cfg.gate.peer_bots.includes(msg.senderId) ? 1 : 0;
+    const inserted = this.db.insertMessage({
+      scope_key: msg.scopeKey,
+      platform_msg_id: msg.platformMsgId,
+      sender_id: msg.senderId,
+      sender_name: msg.senderName,
+      is_bot: isPeerBot,
+      is_self: 0,
+      raw_text: msg.rawText,
+      rendered_text: msg.renderedText,
+      media_json: JSON.stringify(msg.mediaIds),
+      ts_ms: msg.tsMs,
+    });
+    if (!inserted) return; // A reconnected OneBot may replay the same event.
+
     const decision = this.hardGuard.evaluate(
       {
         scopeKey: msg.scopeKey,
@@ -572,20 +594,18 @@ export class TurnQueue {
       return;
     }
 
-    const isPeerBot = cfg.gate.peer_bots.includes(msg.senderId) ? 1 : 0;
-    const inserted = this.db.insertMessage({
-      scope_key: msg.scopeKey,
-      platform_msg_id: msg.platformMsgId,
-      sender_id: msg.senderId,
-      sender_name: msg.senderName,
-      is_bot: isPeerBot,
-      is_self: 0,
-      raw_text: msg.rawText,
-      rendered_text: msg.renderedText,
-      media_json: JSON.stringify(msg.mediaIds),
-      ts_ms: msg.tsMs,
-    });
-    if (!inserted) return; // A reconnected OneBot may replay the same event.
+    if (this.lastSelfReplyCache.size > 512) {
+      const firstKey = this.lastSelfReplyCache.keys().next().value;
+      if (firstKey) this.lastSelfReplyCache.delete(firstKey);
+    }
+    if (this.coldLastSpokeMs.size > 512) {
+      const firstKey = this.coldLastSpokeMs.keys().next().value;
+      if (firstKey) this.coldLastSpokeMs.delete(firstKey);
+    }
+    if (this.coldLastSilentPeekMs.size > 512) {
+      const firstKey = this.coldLastSilentPeekMs.keys().next().value;
+      if (firstKey) this.coldLastSilentPeekMs.delete(firstKey);
+    }
 
     const archive = (note: string, tier?: WakeTier) => {
       new TurnTrace(this.db, msg.scopeKey).event("旁听归档", note, {
@@ -1079,6 +1099,7 @@ export class TurnQueue {
 
     const turnId = trace.turnId;
     const turnAuth: ActiveTurnAuth = {
+      isMainChatTurn: true,
       scopeKey,
       turnId,
       trace,
@@ -1374,7 +1395,14 @@ export class TurnQueue {
       const selfTag = m.is_self ? "[你自己]" : "";
       const botTag = !m.is_self && m.is_bot ? "[同群其他Bot]" : "";
       const directTag = pinned.has(m.platform_msg_id) && opts.isGroup ? "[本轮直接呼叫]" : "";
-      const line = `[${t} msg_id=${m.platform_msg_id}] ${m.sender_name}(${m.sender_id})${ownerTag}${selfTag}${botTag}${directTag}: ${m.rendered_text}`;
+      const safeSender = String(m.sender_name ?? m.sender_id)
+        .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+        .replace(/\[/g, "［")
+        .replace(/\]/g, "］")
+        .trim()
+        .slice(0, 48) || m.sender_id;
+      const safeBody = String(m.rendered_text ?? "").replace(/\r?\n/g, "\n  │ ");
+      const line = `[${t} msg_id=${m.platform_msg_id}] ${safeSender}(${m.sender_id})${ownerTag}${selfTag}${botTag}${directTag}: ${safeBody}`;
       if (opts.newMsgIds.has(m.platform_msg_id)) {
         freshLines.push(line);
       } else {
@@ -1707,60 +1735,91 @@ export class TurnQueue {
   }
 
   private async tickAlarms(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.tickingAlarms) return;
     if (this.driver.getCodexStatus?.().available === false) return;
-    const due: AlarmRow[] = this.db.popDueAlarms(Date.now());
-    for (const alarm of due) {
-      if (this.runningScopes.has(alarm.scope_key)) {
-        // 若该 scope 正在执行对话，推迟 15 秒再触发
-        this.db.insertAlarm({
-          ...alarm,
-          alarm_id: `${alarm.alarm_id}_r`,
-          fire_at_ms: Date.now() + 15_000,
-          status: "pending",
-        });
-        continue;
-      }
+    this.tickingAlarms = true;
+    try {
+      while (!this.stopped) {
+        const alarm = this.db.claimNextDueAlarm(Date.now());
+        if (!alarm) break;
 
-      this.runningScopes.add(alarm.scope_key);
-      try {
-        const isGroup = alarm.scope_key.startsWith("group:");
-        const groupId = isGroup ? alarm.scope_key.slice("group:".length) : "";
-        const prompt = this.buildWakePrompt({
-          scopeKey: alarm.scope_key,
-          isGroup,
-          groupId,
-          tier: 1,
-          hasDirect: true,
-          triggeredByHumanAt: false,
-          targetIsPeerBot: false,
-          newMsgIds: new Set(),
-          lastSenderId: "",
-          alarmNote: alarm.note,
-        });
-        const turnId = `almturn_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
-        const turnAuth: ActiveTurnAuth = {
-          scopeKey: alarm.scope_key,
-          turnId,
-          procGen: "",
-          conversationId: "",
-          isGroup,
-          triggerMsgId: "",
-          triggeredByHumanAt: false,
-          targetIsPeerBot: false,
-          webSearchCount: 0,
-          usedBrowserSubagent: false,
-          outboundChars: 0,
-          outboundBubbles: 0,
-          configVersion: this.configMgr.snapshot.version,
-          cancelled: false,
-        };
-        await this.driver.executeTurn(alarm.scope_key, prompt, turnAuth);
-      } finally {
-        this.interruptedByRecall.delete(alarm.scope_key);
-        this.runningScopes.delete(alarm.scope_key);
-        this.scheduleNextPendingWork(alarm.scope_key);
+        if (this.runningScopes.has(alarm.scope_key)) {
+          // 若该 scope 正在执行对话，原地推迟 15 秒再触发（不分裂重复 _r 记录）
+          this.db.deferBusyAlarm(alarm.alarm_id, Date.now() + 15_000);
+          continue;
+        }
+
+        this.runningScopes.add(alarm.scope_key);
+        let turnAuth: ActiveTurnAuth | undefined;
+        try {
+          const isGroup = alarm.scope_key.startsWith("group:");
+          const groupId = isGroup ? alarm.scope_key.slice("group:".length) : "";
+          const prompt = this.buildWakePrompt({
+            scopeKey: alarm.scope_key,
+            isGroup,
+            groupId,
+            tier: 1,
+            hasDirect: true,
+            triggeredByHumanAt: false,
+            targetIsPeerBot: false,
+            newMsgIds: new Set(),
+            lastSenderId: "",
+            alarmNote: alarm.note,
+          });
+          const turnId = `almturn_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+          turnAuth = {
+            scopeKey: alarm.scope_key,
+            turnId,
+            procGen: "",
+            conversationId: "",
+            isGroup,
+            triggerMsgId: "",
+            triggeredByHumanAt: false,
+            targetIsPeerBot: false,
+            webSearchCount: 0,
+            usedBrowserSubagent: false,
+            outboundChars: 0,
+            outboundBubbles: 0,
+            configVersion: this.configMgr.snapshot.version,
+            cancelled: false,
+          };
+          const res = await this.driver.executeTurn(alarm.scope_key, prompt, turnAuth);
+          if (res.error || res.timedOut) {
+            this.handleFailedAlarmTurn(alarm.alarm_id, alarm.scope_key, turnAuth, res.error ?? "timedOut");
+          } else {
+            this.db.completeAlarm(alarm.alarm_id);
+          }
+        } catch (err) {
+          this.handleFailedAlarmTurn(
+            alarm.alarm_id,
+            alarm.scope_key,
+            turnAuth,
+            err instanceof Error ? err.message : String(err),
+          );
+        } finally {
+          this.interruptedByRecall.delete(alarm.scope_key);
+          this.runningScopes.delete(alarm.scope_key);
+          this.scheduleNextPendingWork(alarm.scope_key);
+        }
       }
+    } finally {
+      this.tickingAlarms = false;
     }
+  }
+
+  private handleFailedAlarmTurn(
+    alarmId: string,
+    scopeKey: string,
+    turnAuth: ActiveTurnAuth | undefined,
+    errReason: string,
+  ): void {
+    // 若该轮已经发过提醒气泡或启动了工具动作，绝不重排重试，避免群里连响两遍闹钟
+    if (turnAuth && (turnAuth.outboundBubbles > 0 || turnAuth.outboundChars > 0 || turnAuth.actionStarted)) {
+      this.db.completeAlarm(alarmId);
+      console.warn(`[TurnQueue] Alarm ${alarmId} (${scopeKey}) failed after action (${errReason}); marked fired to prevent duplicate alert.`);
+      return;
+    }
+    const outcome = this.db.rescheduleAlarmRetry(alarmId, Date.now() + 60_000, 2);
+    console.warn(`[TurnQueue] Alarm ${alarmId} (${scopeKey}) execution failed (${errReason}) -> ${outcome}.`);
   }
 }

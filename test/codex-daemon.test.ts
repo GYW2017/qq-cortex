@@ -143,8 +143,13 @@ test("Offline Codex daemon serves health and WebUI, preserves legacy settings an
       codex: { model: "fixture-model", reasoning_effort: "low", sleep_model: "fixture-memory" },
     };
     fs.writeFileSync(path.join(root, "config", "config.toml"), stringify(startup));
+    const nodeMajor = Number(process.versions.node.split(".")[0] ?? 24);
     const child = spawn(process.execPath, [
-      "--permission", "--allow-fs-read=" + root, "--allow-fs-write=" + root, "offline.mjs",
+      "--permission",
+      ...(nodeMajor >= 25 ? ["--allow-net"] : []),
+      "--allow-fs-read=" + root,
+      "--allow-fs-write=" + root,
+      "offline.mjs",
     ], {
       cwd: root, windowsHide: true,
       env: { HOME: root, USERPROFILE: root, PATH: root, TMP: root, TEMP: root, TMPDIR: root, MOCK_URL: mockUrl },

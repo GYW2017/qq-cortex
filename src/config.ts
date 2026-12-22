@@ -42,7 +42,16 @@ const ConfigSchema = z.object({
     snowluma_http: z.string().url(),
     snowluma_config_path: z.string(),
     ntqq_data_dir: z.string(),
-    daemon_ipc_host: z.string().default("127.0.0.1"),
+    daemon_ipc_host: z
+      .string()
+      .default("127.0.0.1")
+      .refine(
+        (h) => {
+          const clean = h.trim().toLowerCase();
+          return clean === "127.0.0.1" || clean === "::1" || clean === "localhost";
+        },
+        { message: "daemon_ipc_host must bind to loopback only (127.0.0.1, ::1, or localhost)" },
+      ),
     daemon_ipc_port: z.number().int().min(1024).max(65535),
     outbound_enabled: z.boolean().default(true),
   }),
@@ -159,6 +168,7 @@ const ConfigSchema = z.object({
   script_sandbox: z
     .object({
       enabled: z.boolean().default(true),
+      access_mode: z.enum(["all", "owner_only"]).default("all"),
       timeout_ms: z.number().int().min(1000).max(60000).default(15000),
       group_cooldown_sec: z.number().int().min(0).max(3600).default(15),
       max_calls_per_turn: z.number().int().min(1).max(8).default(3),

@@ -148,9 +148,13 @@ max_watch_duration_sec = 480
 max_watch_mb = 20
 
 [script_sandbox]
+# 注意：Python 分支基于进程内审计钩子 + 并发/磁盘/内存限额防护，并非 OS 虚拟化容器边界；
+# 若部署在完全不可信的公开大群环境，可将 access_mode 设为 "owner_only" 或 enabled = false
 enabled = true
+access_mode = "all"
 timeout_ms = 15000
 group_cooldown_sec = 15
 max_calls_per_turn = 3
+# 支持绝对路径（如虚拟环境 python.exe / venv/bin/python）或系统 PATH 中的 "python" / "python3"
 python_bin = "python"
 disabled_groups = []

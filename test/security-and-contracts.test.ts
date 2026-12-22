@@ -2169,7 +2169,7 @@ test("12. CardInspector SSRF defense, Bilibili short-link MP4 materialization, P
     assert.ok(okInspect.text.includes("布锅锅"));
     assert.ok(okInspect.text.includes("盾越多，出巨蛇回的血越多"), "Should include UP pinned top comment");
 
-    const mp4PathMatch = okInspect.text.match(/[A-Za-z]:\\[^\r\n]+\.mp4/);
+    const mp4PathMatch = okInspect.text.match(/(?:[A-Za-z]:\\|\/)[^\r\n]+\.mp4/);
     assert.ok(mp4PathMatch, `Expected materialized local .mp4 path in:\n${okInspect.text}`);
     const mp4Path = mp4PathMatch[0]!;
     assert.ok(fs.existsSync(mp4Path));

@@ -45,21 +45,43 @@ function isPidAlive(pid: number): boolean {
 
 function acquireSingleInstanceLock(lockPath: string): () => void {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  if (fs.existsSync(lockPath)) {
+  const myPidText = String(process.pid);
+
+  const tryCreateExclusive = (): boolean => {
     try {
-      const existingPid = Number(fs.readFileSync(lockPath, "utf8").trim());
-      if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
-        throw new Error(
-          `Another BotAgy_Daemon instance is already running (PID=${existingPid}). Refusing duplicate startup.`,
-        );
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(fd, myPidText, "utf8");
+      } finally {
+        fs.closeSync(fd);
       }
+      return true;
     } catch (err) {
-      if (err instanceof Error && err.message.includes("already running")) {
-        throw err;
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        return false;
       }
+      throw err;
     }
+  };
+
+  if (!tryCreateExclusive()) {
+    let existingPid = 0;
+    try {
+      existingPid = Number(fs.readFileSync(lockPath, "utf8").trim());
+    } catch {
+      existingPid = 0;
+    }
+    if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+      throw new Error(
+        `Another BotAgy_Daemon instance is already running (PID=${existingPid}). Refusing duplicate startup.`,
+      );
+    }
+    // Stale lock file from dead process: atomically replace via temp + rename
+    const tmpLock = `${lockPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpLock, myPidText, "utf8");
+    fs.renameSync(tmpLock, lockPath);
   }
-  fs.writeFileSync(lockPath, String(process.pid), "utf8");
+
   return () => {
     try {
       if (fs.existsSync(lockPath)) {
@@ -72,6 +94,14 @@ function acquireSingleInstanceLock(lockPath: string): () => void {
       // ignore
     }
   };
+}
+
+function verifyIpcBearerHeader(authHeader: string | undefined, expectedSecret: string): boolean {
+  if (typeof authHeader !== "string" || !expectedSecret) return false;
+  const expectedBuf = Buffer.from(`Bearer ${expectedSecret}`, "utf8");
+  const actualBuf = Buffer.from(authHeader, "utf8");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -141,6 +171,22 @@ async function main(): Promise<void> {
   const mcpRouter = new DaemonMcpRouter({ qqMcp, memoryMcp, lifeMcp, extensionRegistry });
   const activityBus = new ActivityBus(300);
   qqMcp.setActivityBus(activityBus);
+
+  process.on("unhandledRejection", (reason) => {
+    const msg = reason instanceof Error ? reason.stack || reason.message : String(reason);
+    console.error("[BotAgy_Daemon] Unhandled Promise Rejection:", msg);
+    activityBus.push({
+      kind: "system",
+      summary: `[异常捕获] 未处理的异步异常已被守护兜底拦截：${(reason instanceof Error ? reason.message : String(reason)).slice(0, 160)}`,
+    });
+  });
+  process.on("uncaughtException", (err) => {
+    console.error("[BotAgy_Daemon] Uncaught Exception:", err.stack || err.message);
+    activityBus.push({
+      kind: "system",
+      summary: `[严重异常] 捕获未处理的运行时异常：${err.message.slice(0, 160)}`,
+    });
+  });
   // Select once per daemon lifetime. A turn must never migrate or be replayed across providers.
   const sessionPool = initCfg.models.backend === "codex"
     ? new CodexDriver({
@@ -227,6 +273,7 @@ async function main(): Promise<void> {
     driver: sessionPool,
     memoryRoot,
     agentHomeDir,
+    activityBus,
   });
   turnQueue.setContextRotationNotifier((scopeKey, contextTokens) => {
     sleepRunner.notifyScopeContext(scopeKey, contextTokens);
@@ -257,6 +304,9 @@ async function main(): Promise<void> {
       kind: "system",
       summary: `SnowLuma OneBot WebSocket 已连接 (${configMgr.snapshot.config.network.snowluma_ws})`,
     });
+    void qqMcp.retryPendingSocialNotifications().catch((err) => {
+      console.warn("[OneBot] retryPendingSocialNotifications error:", err instanceof Error ? err.message : String(err));
+    });
   });
   onebot.on("disconnected", () => {
     console.warn("[OneBot] WebSocket disconnected; reconnecting...");
@@ -269,11 +319,27 @@ async function main(): Promise<void> {
     console.warn(`[OneBot] WS error: ${msg}`);
   });
   onebot.on("inboundMessage", (msg) => {
-    turnQueue.handleInbound(msg);
+    try {
+      turnQueue.handleInbound(msg);
+    } catch (err) {
+      console.error(
+        `[OneBot] turnQueue.handleInbound failed for ${msg.scopeKey}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   });
   onebot.on("recall", (evt) => {
-    heavyTasks?.cancelByRecalledMsg(evt.scopeKey, evt.platformMsgId);
-    void turnQueue.handleRecall(evt);
+    try {
+      heavyTasks?.cancelByRecalledMsg(evt.scopeKey, evt.platformMsgId);
+    } catch (err) {
+      console.warn(`[OneBot] cancelByRecalledMsg error:`, err);
+    }
+    void turnQueue.handleRecall(evt).catch((err) => {
+      console.warn(
+        `[OneBot] turnQueue.handleRecall failed for ${evt.scopeKey}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    });
   });
   onebot.on("socialRequest", (evt) => {
     void qqMcp.notifyOwnerSocialRequest(evt).catch((err) => {
@@ -304,197 +370,224 @@ async function main(): Promise<void> {
     startedAtMs,
   });
 
-  const ipcServer = http.createServer(async (req, res) => {
-    try {
-      if (await webUi.handleRequest(req, res)) {
-        return;
-      }
-
-      if (req.method === "GET" && req.url === "/health") {
-        const q = sessionPool.getCurrentQuota();
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            bot: configMgr.snapshot.config.bot.primary_name,
-            selfQq: configMgr.snapshot.config.bot.self_qq,
-            uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
-            configVersion: configMgr.snapshot.version,
-            personaHash: configMgr.snapshot.personaHash,
-            snowlumaWsConnected: onebot.isConnected,
-            outboundEnabled: configMgr.snapshot.config.network.outbound_enabled,
-            backend: sessionPool.backend,
-            configuredBackend: configMgr.snapshot.config.models.backend,
-            codex: sessionPool.backend === "codex" ? sessionPool.getCodexStatus() : undefined,
-            activeChatModel: sessionPool.targetChatModel,
-            quota: q
-              ? {
-                  mode: q.mode,
-                  gemini5h: Number(q.gemini5h.toFixed(4)),
-                  geminiWeekly: Number(q.geminiWeekly.toFixed(4)),
-                  claudeWeekly: Number(q.claudeWeekly.toFixed(4)),
-                  fetchedAtMs: q.fetchedAtMs,
-                }
-              : null,
-            queue: {
-              pendingScopes: turnQueue.pendingScopeCount,
-              pendingCallbacks: turnQueue.pendingCallbackCount,
-              activeScopes: turnQueue.activeScopeCount,
-              tasks: sessionPool.backend === "codex" ? sessionPool.tasks.pool.stats() : undefined,
-            },
-            browserGame: browserTasks ? browserTasks.getPublicSnapshot() : { active: false },
-            heavyTasks: heavyTasks ? heavyTasks.listPublicTasks() : [],
-          }),
-        );
-        return;
-      }
-
-      // 内部钩子与 MCP 路由均需强校验随机进程密钥
-      const auth = req.headers.authorization;
-      if (sessionPool.backend !== "agy" || auth !== `Bearer ${ipcSecret}`) {
-        res.writeHead(401, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ decision: "deny", error: "Unauthorized IPC request" }));
-        return;
-      }
-
-      const scopeHdr = String(req.headers["x-bot-agy-scope"] ?? "");
-      const procGenHdr = String(req.headers["x-bot-agy-proc-gen"] ?? "");
-
-      if (req.method === "POST" && req.url === "/internal/pre-tool") {
-        const body = (await readJsonBody(req)) as PreToolHookInput;
-        if (sessionPool instanceof AgySessionPool) {
-          sessionPool.touchTurnActivity(procGenHdr);
+  const ipcServer = http.createServer((req, res) => {
+    void (async () => {
+      try {
+        if (await webUi.handleRequest(req, res)) {
+          return;
         }
-        const turn =
-          sessionPool.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId) ??
-          heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId) ??
-          browserTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId);
-        const decision = preToolGuard.evaluate(turn, body, configMgr.snapshot.config);
-        if (turn && decision.decision === "allow") {
-          turn.actionStarted = true;
-          const rawToolName = String(body.toolCall?.name ?? "").trim();
-          const isMcpToolCall =
-            rawToolName === "call_mcp_tool" ||
-            rawToolName.startsWith("bot-agy") ||
-            mcpRouter
-              .getTools()
-              .some(
-                (t) =>
-                  rawToolName === t.name ||
-                  rawToolName.endsWith(`_${t.name}`) ||
-                  rawToolName.endsWith(`:${t.name}`),
-              );
-          const rawReadPath = String(
-            body.toolCall?.args?.AbsolutePath ??
-              body.toolCall?.args?.Path ??
-              body.toolCall?.args?.path ??
-              body.toolCall?.args?.file_path ??
-              "",
-          );
-          const isInternalMcpSchemaRead =
-            (rawToolName === "read_file" || rawToolName === "view_file") &&
-            /[\\/]\.gemini[\\/]antigravity-cli[\\/]mcp[\\/]/i.test(rawReadPath);
-          if (turn.isHeavyBackgroundWorker && rawToolName && !isMcpToolCall && !isInternalMcpSchemaRead) {
-            heavyTasks?.noteToolProgress(procGenHdr, rawToolName);
-          }
-        }
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(decision));
-        return;
-      }
 
-      if (req.method === "POST" && req.url === "/internal/pre-invocation") {
-        const body = (await readJsonBody(req)) as {
-          conversationId?: string;
-          invocationNum?: number;
-        };
-        if (sessionPool instanceof AgySessionPool) {
-          sessionPool.touchTurnActivity(procGenHdr);
-        }
-        const turn =
-          sessionPool.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId) ??
-          heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId) ??
-          browserTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId);
-        const steerOut = turnQueue.handlePreInvocation(
-          scopeHdr,
-          turn,
-          Number(body.invocationNum ?? 0),
-        );
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(steerOut));
-        return;
-      }
-
-      if (req.method === "POST" && req.url === "/internal/mcp") {
-        const rpc = (await readJsonBody(req)) as {
-          id?: unknown;
-          method?: string;
-          params?: Record<string, unknown>;
-        };
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-
-        if (rpc.method === "tools/list") {
+        if (req.method === "GET" && req.url === "/health") {
+          const q = sessionPool.getCurrentQuota();
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
           res.end(
             JSON.stringify({
-              jsonrpc: "2.0",
-              id: rpc.id,
-              result: { tools: mcpRouter.getTools() },
+              ok: true,
+              bot: configMgr.snapshot.config.bot.primary_name,
+              selfQq: configMgr.snapshot.config.bot.self_qq,
+              uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
+              configVersion: configMgr.snapshot.version,
+              personaHash: configMgr.snapshot.personaHash,
+              snowlumaWsConnected: onebot.isConnected,
+              outboundEnabled: configMgr.snapshot.config.network.outbound_enabled,
+              backend: sessionPool.backend,
+              configuredBackend: configMgr.snapshot.config.models.backend,
+              codex: sessionPool.backend === "codex" ? sessionPool.getCodexStatus() : undefined,
+              activeChatModel: sessionPool.targetChatModel,
+              quota: q
+                ? {
+                    mode: q.mode,
+                    gemini5h: Number(q.gemini5h.toFixed(4)),
+                    geminiWeekly: Number(q.geminiWeekly.toFixed(4)),
+                    claudeWeekly: Number(q.claudeWeekly.toFixed(4)),
+                    fetchedAtMs: q.fetchedAtMs,
+                  }
+                : null,
+              queue: {
+                pendingScopes: turnQueue.pendingScopeCount,
+                pendingCallbacks: turnQueue.pendingCallbackCount,
+                activeScopes: turnQueue.activeScopeCount,
+                tasks: sessionPool.backend === "codex" ? sessionPool.tasks.pool.stats() : undefined,
+              },
+              browserGame: browserTasks ? browserTasks.getPublicSnapshot() : { active: false },
+              heavyTasks: heavyTasks ? heavyTasks.listPublicTasks() : [],
             }),
           );
           return;
         }
 
-        if (rpc.method === "tools/call") {
-          const meta = (rpc.params?._meta ?? {}) as Record<string, unknown>;
-          const convId = String(meta["antigravity.google/conversation_id"] ?? "");
+        // 内部钩子与 MCP 路由均需恒时强校验随机进程密钥
+        const auth = req.headers.authorization;
+        if (sessionPool.backend !== "agy" || !verifyIpcBearerHeader(auth, ipcSecret)) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ decision: "deny", error: "Unauthorized IPC request" }));
+          return;
+        }
+
+        const scopeHdr = String(req.headers["x-bot-agy-scope"] ?? "");
+        const procGenHdr = String(req.headers["x-bot-agy-proc-gen"] ?? "");
+
+        if (req.method === "POST" && req.url === "/internal/pre-tool") {
+          const body = (await readJsonBody(req)) as PreToolHookInput;
           if (sessionPool instanceof AgySessionPool) {
             sessionPool.touchTurnActivity(procGenHdr);
           }
           const turn =
-            sessionPool.resolveTurnAuth(scopeHdr, procGenHdr, convId) ??
-            heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, convId);
-          const toolName = String(rpc.params?.name ?? "");
-          const toolArgs = ((rpc.params?.arguments ?? {}) as Record<string, unknown>) || {};
-          if (turn && !turn.cancelled) {
+            sessionPool.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId) ??
+            heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId) ??
+            browserTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId);
+          const decision = preToolGuard.evaluate(turn, body, configMgr.snapshot.config);
+          if (turn && decision.decision === "allow") {
             turn.actionStarted = true;
+            const rawToolName = String(body.toolCall?.name ?? "").trim();
+            const isMcpToolCall =
+              rawToolName === "call_mcp_tool" ||
+              rawToolName.startsWith("bot-agy") ||
+              mcpRouter
+                .getTools()
+                .some(
+                  (t) =>
+                    rawToolName === t.name ||
+                    rawToolName.endsWith(`_${t.name}`) ||
+                    rawToolName.endsWith(`:${t.name}`),
+                );
+            const rawReadPath = String(
+              body.toolCall?.args?.AbsolutePath ??
+                body.toolCall?.args?.Path ??
+                body.toolCall?.args?.path ??
+                body.toolCall?.args?.file_path ??
+                "",
+            );
+            const isInternalMcpSchemaRead =
+              (rawToolName === "read_file" || rawToolName === "view_file") &&
+              /[\\/]\.gemini[\\/]antigravity-cli[\\/]mcp[\\/]/i.test(rawReadPath);
+            if (turn.isHeavyBackgroundWorker && rawToolName && !isMcpToolCall && !isInternalMcpSchemaRead) {
+              heavyTasks?.noteToolProgress(procGenHdr, rawToolName);
+            }
           }
-          const out = await mcpRouter.dispatchToolCall(turn, toolName, toolArgs);
-          if (sessionPool instanceof AgySessionPool) {
-            sessionPool.touchTurnActivity(procGenHdr);
-          }
-          heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, convId);
-          if (turn?.trace && mcpRouter.getTools().some(t => t.name === toolName)) {
-            turn.trace.noteToolResult(toolName, out.isError);
-            turn.trace.event("工具", toolName + (out.isError ? " 执行失败" : " 执行完成"));
-          }
-          res.end(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: rpc.id,
-              result: {
-                isError: out.isError,
-                content: [{ type: "text", text: out.text }],
-              },
-            }),
-          );
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify(decision));
           return;
         }
 
-        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {} }));
-        return;
-      }
+        if (req.method === "POST" && req.url === "/internal/pre-invocation") {
+          const body = (await readJsonBody(req)) as {
+            conversationId?: string;
+            invocationNum?: number;
+          };
+          if (sessionPool instanceof AgySessionPool) {
+            sessionPool.touchTurnActivity(procGenHdr);
+          }
+          const turn =
+            sessionPool.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId) ??
+            heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId) ??
+            browserTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId);
+          const steerOut = turnQueue.handlePreInvocation(
+            scopeHdr,
+            turn,
+            Number(body.invocationNum ?? 0),
+          );
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify(steerOut));
+          return;
+        }
 
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Not found" }));
-    } catch (err) {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          decision: "deny",
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
-    }
+        if (req.method === "POST" && req.url === "/internal/mcp") {
+          const rpc = (await readJsonBody(req)) as {
+            id?: unknown;
+            method?: string;
+            params?: Record<string, unknown>;
+          };
+
+          if (rpc.method === "tools/list") {
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { tools: mcpRouter.getTools() },
+              }),
+            );
+            return;
+          }
+
+          if (rpc.method === "tools/call") {
+            const meta = (rpc.params?._meta ?? {}) as Record<string, unknown>;
+            const convId = String(meta["antigravity.google/conversation_id"] ?? "");
+            if (sessionPool instanceof AgySessionPool) {
+              sessionPool.touchTurnActivity(procGenHdr);
+            }
+            const turn =
+              sessionPool.resolveTurnAuth(scopeHdr, procGenHdr, convId) ??
+              heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, convId);
+            const toolName = String(rpc.params?.name ?? "");
+            const toolArgs = ((rpc.params?.arguments ?? {}) as Record<string, unknown>) || {};
+            if (turn && !turn.cancelled) {
+              turn.actionStarted = true;
+            }
+            let out: Awaited<ReturnType<typeof mcpRouter.dispatchToolCall>>;
+            try {
+              out = await mcpRouter.dispatchToolCall(turn, toolName, toolArgs);
+            } catch (toolErr) {
+              console.error(`[MCP] Uncaught exception in tool "${toolName}":`, toolErr);
+              activityBus.push({
+                kind: "system",
+                scopeKey: turn?.scopeKey,
+                summary: `[工具异常] ${toolName} 抛出未捕获错误，已脱敏返回给模型`,
+              });
+              out = {
+                isError: true,
+                text: `工具 ${toolName || "unknown"} 内部执行异常，请换一种方式处理或稍后再试`,
+              };
+            }
+            if (sessionPool instanceof AgySessionPool) {
+              sessionPool.touchTurnActivity(procGenHdr);
+            }
+            heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, convId);
+            if (turn?.trace && mcpRouter.getTools().some((t) => t.name === toolName)) {
+              turn.trace.noteToolResult(toolName, out.isError);
+              turn.trace.event("工具", toolName + (out.isError ? " 执行失败" : " 执行完成"));
+            }
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  isError: out.isError,
+                  content: [{ type: "text", text: out.text }],
+                },
+              }),
+            );
+            return;
+          }
+
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {} }));
+          return;
+        }
+
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Not found" }));
+      } catch (err) {
+        console.error("[IPC] Request handler error:", err instanceof Error ? err.message : String(err));
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              decision: "deny",
+              error: "Internal IPC server error",
+            }),
+          );
+        } else if (!res.writableEnded) {
+          try {
+            res.end();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    })();
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -507,6 +600,10 @@ async function main(): Promise<void> {
   );
 
   db.reviews.markInterrupted();
+  const recoveredAlarms = db.recoverInterruptedAlarms();
+  if (recoveredAlarms > 0) {
+    console.log(`[BotAgy_Daemon] Recovered ${recoveredAlarms} interrupted alarm(s) back to pending.`);
+  }
   const interruptedHeavy = db.markInterruptedHeavyTasks();
   if (interruptedHeavy > 0) {
     console.log(
@@ -521,23 +618,42 @@ async function main(): Promise<void> {
   onebot.start();
 
   let shuttingDown = false;
+  const runSafeCleanup = async (label: string, fn: () => unknown | Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (err) {
+      console.warn(`[BotAgy_Daemon] Shutdown step "${label}" error:`, err instanceof Error ? err.message : String(err));
+    }
+  };
   const shutdown = async (signal: string) => {
-    if (shuttingDown) return;
+    if (shuttingDown) {
+      console.warn(`[BotAgy_Daemon] Received second ${signal} during shutdown; forcing immediate exit.`);
+      releaseLock();
+      process.exit(1);
+    }
     shuttingDown = true;
     console.log(`[BotAgy_Daemon] Caught ${signal}, shutting down cleanly...`);
-    configMgr.stopWatch();
-    extensionRegistry.stopWatch();
-    onebot.stop();
-    turnQueue.stop();
-    grokSync.stop();
-    sleepRunner.stop();
-    await heavyTasks?.shutdown();
-    await browserTasks?.shutdown();
-    await sessionPool.shutdown();
-    ipcServer.close();
-    memoryMcp.close();
-    db.close();
+    const forceTimer = setTimeout(() => {
+      console.warn("[BotAgy_Daemon] Shutdown exceeded 10s deadline; forcing exit.");
+      releaseLock();
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+
+    await runSafeCleanup("configMgr.stopWatch", () => configMgr.stopWatch());
+    await runSafeCleanup("extensionRegistry.stopWatch", () => extensionRegistry.stopWatch());
+    await runSafeCleanup("onebot.stop", () => onebot.stop());
+    await runSafeCleanup("turnQueue.stop", () => turnQueue.stop());
+    await runSafeCleanup("grokSync.stop", () => grokSync.stop());
+    await runSafeCleanup("sleepRunner.stop", () => sleepRunner.stop());
+    await runSafeCleanup("heavyTasks.shutdown", () => heavyTasks?.shutdown());
+    await runSafeCleanup("browserTasks.shutdown", () => browserTasks?.shutdown());
+    await runSafeCleanup("sessionPool.shutdown", () => sessionPool.shutdown());
+    await runSafeCleanup("ipcServer.close", () => ipcServer.close());
+    await runSafeCleanup("memoryMcp.close", () => memoryMcp.close());
+    await runSafeCleanup("db.close", () => db.close());
     releaseLock();
+    clearTimeout(forceTimer);
     process.exit(0);
   };
 

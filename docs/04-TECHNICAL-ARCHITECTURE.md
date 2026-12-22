@@ -1,4 +1,4 @@
-# `qq-cortex`（v2.0）技术架构深度解析与安全白皮书
+# `qq-cortex`（v2.0.1）技术架构深度解析与安全白皮书
 
 > **核心技术栈**：Node.js 24 LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
 
@@ -101,7 +101,7 @@ flowchart TB
   1. **P1 强召唤直通（`p1_merge_ms = 1200ms`，私聊 `800ms`）**：私聊、`@`、引用回复、喊名字/别名或戳一戳直接绕过 4B 门控；若同群此时有挂起的 P2/P3 批次，立即提级为 P1 抢占合并。
   2. **P2 热群跟进窗口（`hot_window_sec = 240s`）**：机器人在某群发言后的 **4 分钟内**自动将该群置为 `hot` 热聊态（首条 `4.5s` 防抖，追发延长 `2.5s`，上限 `10s`）。支持 4B 返回 `defer` 时顺延 `3.5s`（最多 1 次）等群友把半截话或截图发完。
   3. **P3 冷群固定窗口聚合与冷却（`cold_aggregate_ms = 15000ms`、`cold_cooldown_sec = 600s`）**：超过 4 分钟未发言退回冷群观察态，固定聚合 15 秒内的新消息一次性送审。
-- **`PreInvocation` 运行中插话与未消费回退**：当某会话正在跑主轮次（`runningScopes.has(scopeKey)`）时，新到达的同会话消息可在下一步模型调用前由 `PreInvocation` 钩子实时拉取并通过 `injectSteps` 注入当前轮；若模型恰好处在收尾阶段未消费该注入消息，轮次结束时自动退回 `pendingBatches` 重新调度，确保 0 丢消息。
+- **`PreInvocation` 主聊白名单插话与未消费回退**：仅当某会话正在跑**主聊轮次**（`isMainChatTurn === true`，排除闹钟与分身回调轮次）时，新到达的同会话消息可在下一步模型调用前由 `PreInvocation` 钩子实时拉取并通过 `injectSteps` 注入当前轮；若模型恰好处在收尾阶段未消费该注入消息，轮次结束时自动退回 `pendingBatches` 重新调度，确保 0 丢消息。
 
 ### 3.4 L2 本地显卡 4B 门控：冷群 `1-token top_logprobs` 初筛 + 三态 JSON（`Local4BGate`）
 对 P2 / P3 被动群聊批次，调用常驻本机 `127.0.0.1:18791` 的 `llama-server`（`Qwen3.5-4B-Q4_K_M.gguf`）：
@@ -124,8 +124,8 @@ flowchart TB
 | **Layer 1：Agent Schema 源头裁剪** | `agent-home/.agents/agents/<agent_name>/agent.md` | YAML Frontmatter 仅声明受控工具集；`run_command`、`write_file`、`edit_file`、`schedule` 等高危宿主机工具从源头不进入主聊模型可见列表 |
 | **Layer 2：`PreToolUse` 默认拒绝白名单** | `agent-home/.agents/hooks.json` -> `pre-tool-check.mjs` -> `PreToolGuard` | 1. **Fail-Closed**：守护进程未响应、密钥不匹配或轮次已结束一律返回 `deny`<br>2. **Default-Deny 白名单**：除显式放行的工具与 `bot-agy` MCP 命名空间外一律拒绝<br>3. **`read_file` / `view_file` 真实路径牢笼**：经 `fs.realpathSync` 解析软硬链接后，严格限制仅可读取当前会话专属目录 `agent-home/media_cache/<safeScope>/*`<br>4. **子代理与重工具配额锁**：内存原子执行单轮搜索上限、任务前置报信锁与群聊冷却 |
 | **Layer 3：同进程不可伪造世代鉴权** | `daemon-mcp-bridge.mjs` -> `POST /internal/mcp` | 子进程启动时由父进程注入随机 32 字节 `BOT_AGY_IPC_SECRET`、固定 `BOT_AGY_SCOPE_KEY` 与唯一进程世代号 `BOT_AGY_PROC_GEN`；模型参数中**不存在 `scope_key` 字段**，无法伪造跨群或跨私聊调用 |
-| **Layer 4：记忆读写与双缓冲蒸馏物理分桶** | `MemoryMcpService` + `SleepRunner` | 1. 群聊请求访问 `memory/private/**`、`memory/review_pending/**` 或其他群 `public/groups/<other>.md` 时直接拒绝<br>2. 睡眠蒸馏按 `scope_key` 独立执行：私聊仅写 `private/<uid>/notes.md`，群聊仅写 `public/`，实现 **0% 私聊隐私外溢** |
-| **Layer 5：本地 WebUI 防跨站保护** | `WebUiController` (`127.0.0.1:18790`) | 仅绑定本机回环网卡；强制校验 `Host`（防 DNS 重绑定）、`Origin`、`Sec-Fetch-Site`、每次启动随机生成的 `X-BotAgy-Token`（防 CSRF）以及严格 CSP 响应头 |
+| **Layer 4：记忆读写与双缓冲蒸馏物理分桶** | `MemoryMcpService` + `SleepRunner` | 1. 群聊请求访问 `memory/private/**`、`memory/review_pending/**` 或其他群 `public/groups/<other>.md`、`public/diary/<other>/**` 时直接拒绝；非主人私聊禁止访问任何 `public/groups/**`、`public/diary/**` 及他人印象卡<br>2. 睡眠蒸馏按 `scope_key` 独立执行且校验通过+乐观并发锁匹配后才按精确 `batchIds` 推进游标：私聊仅写 `private/<uid>/notes.md`，群聊按群分桶写 `public/groups/<gid>.md` 与 `public/diary/<gid>/<date>.md`，实现 **0% 跨群串台与 0% 私聊隐私外溢** |
+| **Layer 5：本地 WebUI 防跨站保护** | `WebUiController` (`127.0.0.1:18790`) | 强制仅绑定本机回环网卡；强制校验 `Host`（防 DNS 重绑定）、`Origin`、`Sec-Fetch-Site`、首次启动随机生成并按实例持久化于 `data/state/webui_csrf.token` 的 `X-BotAgy-Token`（防 CSRF，兼顾服务重启免刷页）以及严格 CSP 响应头 |
 
 ---
 
@@ -158,5 +158,5 @@ qq-cortex/
 │   └── webui/                            # ActivityBus / TurnReviewStore / WebUiController / 单页前端 UI
 ├── extensions/                           # 自定义扩展工具插件目录
 ├── scripts/                              # 服务启停、后端切换、Codex 授权与零明文隐私扫描脚本
-└── test/                                 # 32 个核心安全边界、门控、分身、沙箱与多模态契约测试套件
+└── test/                                 # 33 个核心安全边界、门控、分身、沙箱与多模态契约测试套件
 ```

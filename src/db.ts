@@ -66,7 +66,8 @@ export interface AlarmRow {
   scope_key: string;
   fire_at_ms: number;
   note: string;
-  status: "pending" | "fired" | "cancelled";
+  status: "pending" | "firing" | "fired" | "failed" | "cancelled";
+  retry_count?: number;
   created_ms: number;
 }
 
@@ -89,6 +90,7 @@ export interface SocialRequestRow {
   group_id: string;
   comment: string;
   status: "pending" | "approved" | "rejected";
+  notified?: number;
   created_ms: number;
   handled_ms: number;
 }
@@ -292,6 +294,22 @@ export class RuntimeDB {
     if (!mediaCols.has("source_forward_id")) {
       this.db.exec(`ALTER TABLE media_items ADD COLUMN source_forward_id TEXT NOT NULL DEFAULT ''`);
     }
+    const alarmCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(alarms)`).all() as Array<{ name?: string }>
+      ).map((c) => String(c.name ?? "")),
+    );
+    if (!alarmCols.has("retry_count")) {
+      this.db.exec(`ALTER TABLE alarms ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`);
+    }
+    const socialCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(social_requests)`).all() as Array<{ name?: string }>
+      ).map((c) => String(c.name ?? "")),
+    );
+    if (!socialCols.has("notified")) {
+      this.db.exec(`ALTER TABLE social_requests ADD COLUMN notified INTEGER NOT NULL DEFAULT 0`);
+    }
     this.reviews = new TurnReviewStore(this.db);
   }
 
@@ -348,6 +366,14 @@ export class RuntimeDB {
       .prepare(`SELECT is_recalled FROM messages WHERE scope_key = ? AND platform_msg_id = ? LIMIT 1`)
       .get(scopeKey, platformMsgId) as { is_recalled: number } | undefined;
     return Number(row?.is_recalled ?? 0) === 1;
+  }
+
+  isMessageIdInAnotherScope(scopeKey: string, platformMsgId: string): boolean {
+    if (!platformMsgId) return false;
+    const row = this.db
+      .prepare(`SELECT 1 AS hit FROM messages WHERE platform_msg_id = ? AND scope_key != ? LIMIT 1`)
+      .get(platformMsgId, scopeKey) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
   }
 
   queryScopedMessages(opts: {
@@ -471,10 +497,26 @@ export class RuntimeDB {
       .all(scopeKey, limit) as unknown as StoredMessage[];
   }
 
+  countUndistilledMessages(scopeKey: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE scope_key = ? AND is_recalled = 0 AND distilled = 0`)
+      .get(scopeKey) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
   markMessagesDistilled(scopeKey: string, upToId: number): void {
     this.db
       .prepare(`UPDATE messages SET distilled = 1 WHERE scope_key = ? AND id <= ?`)
       .run(scopeKey, upToId);
+  }
+
+  markMessagesDistilledByIds(scopeKey: string, ids: number[]): void {
+    const clean = [...new Set(ids.filter((n) => Number.isInteger(n) && n > 0))];
+    if (clean.length === 0) return;
+    const placeholders = clean.map(() => "?").join(",");
+    this.db
+      .prepare(`UPDATE messages SET distilled = 1 WHERE scope_key = ? AND id IN (${placeholders})`)
+      .run(scopeKey, ...clean);
   }
 
   getScopeSession(scopeKey: string): ScopeSessionRow | undefined {
@@ -753,6 +795,60 @@ export class RuntimeDB {
     return due;
   }
 
+  /** 启动时将上次异常退出时卡在 'firing' 状态的提醒恢复为 'pending'，防止提醒丢失 */
+  recoverInterruptedAlarms(): number {
+    const res = this.db
+      .prepare(`UPDATE alarms SET status = 'pending' WHERE status = 'firing'`)
+      .run();
+    return Number(res.changes ?? 0);
+  }
+
+  /** 逐条原子认领到期闹钟（pending -> firing），避免批量预标 fired 后单条失败或重启丢失后续提醒 */
+  claimNextDueAlarm(nowMs: number): AlarmRow | undefined {
+    const candidate = this.db
+      .prepare(`SELECT * FROM alarms WHERE status = 'pending' AND fire_at_ms <= ? ORDER BY fire_at_ms ASC LIMIT 1`)
+      .get(nowMs) as unknown as AlarmRow | undefined;
+    if (!candidate) return undefined;
+    const res = this.db
+      .prepare(`UPDATE alarms SET status = 'firing' WHERE alarm_id = ? AND status = 'pending'`)
+      .run(candidate.alarm_id);
+    if (Number(res.changes ?? 0) === 0) return undefined;
+    return { ...candidate, status: "firing" };
+  }
+
+  deferBusyAlarm(alarmId: string, nextFireAtMs: number): void {
+    this.db
+      .prepare(`UPDATE alarms SET status = 'pending', fire_at_ms = ? WHERE alarm_id = ?`)
+      .run(nextFireAtMs, alarmId);
+  }
+
+  completeAlarm(alarmId: string): void {
+    this.db
+      .prepare(`UPDATE alarms SET status = 'fired' WHERE alarm_id = ?`)
+      .run(alarmId);
+  }
+
+  rescheduleAlarmRetry(
+    alarmId: string,
+    nextFireAtMs: number,
+    maxRetries = 2,
+  ): "retried" | "exhausted" {
+    const row = this.db
+      .prepare(`SELECT retry_count FROM alarms WHERE alarm_id = ? LIMIT 1`)
+      .get(alarmId) as { retry_count?: number } | undefined;
+    const nextCount = Number(row?.retry_count ?? 0) + 1;
+    if (nextCount <= maxRetries) {
+      this.db
+        .prepare(`UPDATE alarms SET status = 'pending', retry_count = ?, fire_at_ms = ? WHERE alarm_id = ?`)
+        .run(nextCount, nextFireAtMs, alarmId);
+      return "retried";
+    }
+    this.db
+      .prepare(`UPDATE alarms SET status = 'failed', retry_count = ? WHERE alarm_id = ?`)
+      .run(nextCount, alarmId);
+    return "exhausted";
+  }
+
   cancelAlarm(alarmId: string, scopeKey: string): boolean {
     const res = this.db
       .prepare(`UPDATE alarms SET status = 'cancelled' WHERE alarm_id = ? AND scope_key = ? AND status = 'pending'`)
@@ -975,6 +1071,37 @@ export class RuntimeDB {
       )
       .run(status, handledMs, reqId);
     return Number(res.changes) > 0;
+  }
+
+  markSocialRequestNotified(reqId: string): void {
+    this.db
+      .prepare(`UPDATE social_requests SET notified = 1 WHERE req_id = ?`)
+      .run(reqId);
+  }
+
+  listUnnotifiedSocialRequests(limit = 20): SocialRequestRow[] {
+    const n = Math.max(1, Math.min(50, Math.floor(limit)));
+    return this.db
+      .prepare(
+        `SELECT * FROM social_requests WHERE status = 'pending' AND notified = 0 ORDER BY created_ms ASC LIMIT ?`,
+      )
+      .all(n) as unknown as SocialRequestRow[];
+  }
+
+  /** 定期清理历史幂等账本、已结束闹钟与陈旧媒体索引记录，防止长稳运行无限膨胀 */
+  pruneExpiredRuntimeData(nowMs = Date.now()): void {
+    const sentLogCutoff = nowMs - 14 * 86_400_000;
+    const alarmCutoff = nowMs - 30 * 86_400_000;
+    const mediaCutoff = nowMs - 30 * 86_400_000;
+    try {
+      this.db.prepare(`DELETE FROM turn_sent_log WHERE created_ms < ?`).run(sentLogCutoff);
+      this.db
+        .prepare(`DELETE FROM alarms WHERE status IN ('fired', 'cancelled', 'failed') AND fire_at_ms < ?`)
+        .run(alarmCutoff);
+      this.db.prepare(`DELETE FROM media_items WHERE created_ms < ?`).run(mediaCutoff);
+    } catch {
+      // ignore transient busy error
+    }
   }
 
   upsertHeavyTaskLedger(row: HeavyTaskLedgerRow): void {

@@ -39,9 +39,17 @@ function killProcessTreeWindows(pid: number | undefined): void {
   if (!pid || pid <= 0) return;
   try {
     if (process.platform === "win32") {
-      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { windowsHide: true, stdio: "ignore" });
+      const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.on("error", () => {});
     } else {
-      process.kill(pid, "SIGKILL");
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        process.kill(pid, "SIGKILL");
+      }
     }
   } catch {
     // Process already exited
@@ -299,6 +307,7 @@ export class AgySessionPool implements AgentDriver {
     const child = spawn(cfg.models.agy_bin, args, {
       cwd: this.agentHomeDir,
       windowsHide: true,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       env: this.buildChildEnv({
         BOT_AGY_SCOPE_KEY: scopeKey,
@@ -325,15 +334,10 @@ export class AgySessionPool implements AgentDriver {
     };
 
     let stderrTail = "";
-    child.stderr.on("data", (chunk) => {
-      stderrTail = (stderrTail + String(chunk)).slice(-800);
-    });
-
-    rl.on("line", (line) => {
-      this.handleWorkerLine(worker, line);
-    });
-
-    child.once("close", (code) => {
+    let workerClosed = false;
+    const finalizeWorkerTermination = (reasonSuffix: string) => {
+      if (workerClosed) return;
+      workerClosed = true;
       if (this.workers.get(scopeKey) === worker) {
         this.workers.delete(scopeKey);
       }
@@ -350,9 +354,31 @@ export class AgySessionPool implements AgentDriver {
           cumulativeInputTokens: 0,
           durationMs: Date.now() - pending.startedMs,
           timedOut: false,
-          error: `agy worker exited unexpectedly (code=${code}): ${stderrTail.trim()}`,
+          error: `agy worker exited unexpectedly (${reasonSuffix}): ${stderrTail.trim()}`,
         });
       }
+    };
+
+    child.on("error", (err) => {
+      stderrTail = `${stderrTail}\n${err.message}`.slice(-800);
+      finalizeWorkerTermination(`error=${err.message}`);
+    });
+    child.stdin.on("error", (err) => {
+      stderrTail = `${stderrTail}\nstdin=${err.message}`.slice(-800);
+    });
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
+
+    child.stderr.on("data", (chunk) => {
+      stderrTail = (stderrTail + String(chunk)).slice(-800);
+    });
+
+    rl.on("line", (line) => {
+      this.handleWorkerLine(worker, line);
+    });
+
+    child.once("close", (code) => {
+      finalizeWorkerTermination(`code=${code}`);
     });
 
     this.workers.set(scopeKey, worker);
@@ -588,7 +614,46 @@ export class AgySessionPool implements AgentDriver {
           event: "user",
           message: { content: promptText },
         });
-        worker!.child.stdin.write(payload + "\n", "utf8");
+        try {
+          if (worker!.child.stdin.destroyed || worker!.child.exitCode !== null) {
+            throw new Error("agy worker stdin already closed");
+          }
+          worker!.child.stdin.write(payload + "\n", "utf8", (writeErr) => {
+            if (writeErr && worker!.pendingTurn === pending) {
+              worker!.pendingTurn = null;
+              turnAuth.cancelled = true;
+              this.activeTurnsByProcGen.delete(worker!.procGen);
+              if (pending.watchdogTimer) clearTimeout(pending.watchdogTimer);
+              this.workers.delete(scopeKey);
+              killProcessTreeWindows(worker!.child.pid);
+              resolve({
+                conversationId: pending.observedConversationId || worker!.conversationId,
+                monologueText: pending.monologueChunks.join("").trim(),
+                lastStepContextTokens: pending.lastStepContextTokens,
+                cumulativeInputTokens: 0,
+                durationMs: Date.now() - pending.startedMs,
+                timedOut: false,
+                error: `agy worker exited unexpectedly (stdin write failed: ${writeErr.message})`,
+              });
+            }
+          });
+        } catch (writeErr) {
+          worker!.pendingTurn = null;
+          turnAuth.cancelled = true;
+          this.activeTurnsByProcGen.delete(worker!.procGen);
+          if (pending.watchdogTimer) clearTimeout(pending.watchdogTimer);
+          this.workers.delete(scopeKey);
+          killProcessTreeWindows(worker!.child.pid);
+          resolve({
+            conversationId: pending.observedConversationId || worker!.conversationId,
+            monologueText: pending.monologueChunks.join("").trim(),
+            lastStepContextTokens: pending.lastStepContextTokens,
+            cumulativeInputTokens: 0,
+            durationMs: Date.now() - pending.startedMs,
+            timedOut: false,
+            error: `agy worker exited unexpectedly (stdin write exception: ${writeErr instanceof Error ? writeErr.message : String(writeErr)})`,
+          });
+        }
       });
     });
   }
@@ -626,6 +691,7 @@ export class AgySessionPool implements AgentDriver {
       const child = spawn(cfg.models.agy_bin, args, {
         cwd: this.agentHomeDir,
         windowsHide: true,
+        detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
         env: this.buildChildEnv({
           BOT_AGY_ROLE_MODE: "sleep_distill",
@@ -710,6 +776,13 @@ export class AgySessionPool implements AgentDriver {
         }
       });
 
+      child.on("error", (err) => {
+        stderr = `${stderr}\n${err.message}`.slice(-800);
+        finishErr(new Error(`agy one-shot spawn error: ${err.message}`));
+      });
+      child.stdin.on("error", () => {});
+      child.stdout.on("error", () => {});
+      child.stderr.on("error", () => {});
       child.stderr.on("data", (d) => {
         stderr = (stderr + String(d)).slice(-800);
       });
@@ -779,23 +852,37 @@ export class AgySessionPool implements AgentDriver {
       const child = spawn(cfg.models.agy_bin, ["usage", "--json"], {
         cwd: this.agentHomeDir,
         windowsHide: true,
+        detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
         env: this.buildChildEnv({ BOT_AGY_ROLE_MODE: "quota_poll" }),
       });
 
       let stdout = "";
+      let quotaSettled = false;
+      const finishQuota = (val: QuotaStatus | null) => {
+        if (quotaSettled) return;
+        quotaSettled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
       const timer = setTimeout(() => {
         killProcessTreeWindows(child.pid);
-        resolve(this.quotaStatus);
+        finishQuota(this.quotaStatus);
       }, 20_000);
 
+      child.on("error", () => {
+        finishQuota(this.quotaStatus);
+      });
+      child.stdout.on("error", () => {});
+      child.stderr.on("error", () => {});
       child.stdout.on("data", (d) => {
         stdout += String(d);
       });
       child.once("close", (code) => {
+        if (quotaSettled) return;
         clearTimeout(timer);
         if (code !== 0) {
-          resolve(this.quotaStatus);
+          finishQuota(this.quotaStatus);
           return;
         }
         try {

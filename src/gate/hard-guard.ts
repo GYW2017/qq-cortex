@@ -29,8 +29,36 @@ export class HardGuard {
   /** key: `${scopeKey}:${userId}` -> muted until timestamp ms */
   private readonly userMutedUntilMs = new Map<string, number>();
 
+  private pruneCounter = 0;
+
+  private pruneStaleEntries(now: number, cfg: AppConfig): void {
+    const peerWindowMs = Math.max(60_000, cfg.gate.peer_bot_cooldown_sec * 2000);
+    for (const [k, ts] of this.peerBotLastWakeMs) {
+      if (now - ts > peerWindowMs) this.peerBotLastWakeMs.delete(k);
+    }
+    const burstWindowMs = Math.max(60_000, cfg.limits.user_burst_window_sec * 2000);
+    for (const [k, arr] of this.userDirectTimestamps) {
+      const kept = arr.filter((t) => now - t <= burstWindowMs);
+      if (kept.length === 0) this.userDirectTimestamps.delete(k);
+      else if (kept.length !== arr.length) this.userDirectTimestamps.set(k, kept);
+    }
+    for (const [k, untilMs] of this.userMutedUntilMs) {
+      if (now > untilMs) this.userMutedUntilMs.delete(k);
+    }
+  }
+
   evaluate(ctx: InboundGateContext, cfg: AppConfig): HardGuardDecision {
     const now = ctx.nowMs ?? Date.now();
+    this.pruneCounter += 1;
+    if (
+      this.pruneCounter >= 200 ||
+      this.userDirectTimestamps.size > 256 ||
+      this.peerBotLastWakeMs.size > 256 ||
+      this.userMutedUntilMs.size > 256
+    ) {
+      this.pruneCounter = 0;
+      this.pruneStaleEntries(now, cfg);
+    }
 
     // 0. 自身消息绝不触发唤醒
     if (ctx.senderId === cfg.bot.self_qq) {
