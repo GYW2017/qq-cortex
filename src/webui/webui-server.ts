@@ -1,0 +1,1766 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { stringify as stringifyToml } from "smol-toml";
+import { CodexConfigSchema, codexTaskSettings, type AppConfig, type ConfigManager } from "../config.ts";
+import type { RuntimeDB, ScopeSessionRow, StickerRow } from "../db.ts";
+import type { DrawingManager } from "../drawing/image-provider.ts";
+import type { AgentDriver } from "../drivers/types.ts";
+import type { ExtensionRegistry } from "../extensions/registry.ts";
+import type { Local4BGate } from "../gate/local-4b-gate.ts";
+import type { QqMcpService } from "../mcp/qq-mcp.ts";
+import type { MediaResolver } from "../qq/media-resolver.ts";
+import type { OneBotClient } from "../qq/onebot-client.ts";
+import { QqMusicService } from "../qq/qq-music.ts";
+import type { GrokFeedSync } from "../scheduler/grok-feed-sync.ts";
+import type { SleepRunner } from "../scheduler/sleep-runner.ts";
+import type { TurnQueue } from "../scheduler/turn-queue.ts";
+import type { ActivityBus, ActivityEvent } from "./activity-bus.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UI_STATIC_DIR = path.join(__dirname, "ui");
+const CONFIG_HEADER =
+  "# qq-cortex 核心运行配置\n# 切换对话后端或修改 Codex 启动命令后需重启守护进程\n\n";
+
+const VERIFIED_GEMINI4_MODELS = [
+  "gemini-4-neon-low",
+  "gemini-4-neon-medium",
+  "gemini-4-neon-high",
+  "gemini-4-neon-xhigh",
+  "gemini-4-hydrogen-low",
+  "gemini-4-hydrogen-medium",
+  "gemini-4-hydrogen-high",
+  "gemini-4-hydrogen-xhigh",
+  "gemini-4-carbon-low",
+  "gemini-4-carbon-medium",
+  "gemini-4-carbon-high",
+];
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(JSON.stringify(payload));
+}
+
+async function readBodyJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const c of req) {
+    const b = Buffer.isBuffer(c) ? c : Buffer.from(String(c));
+    total += b.length;
+    if (total > 2 * 1024 * 1024) {
+      throw new Error("Request body exceeds 2MB limit");
+    }
+    chunks.push(b);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+}
+
+function readFirstMarkdownHeading(filePath: string): string {
+  if (!fs.existsSync(filePath)) return "";
+  try {
+    const head = fs.readFileSync(filePath, "utf8").slice(0, 300);
+    const line = head.split(/\r?\n/).find((l) => l.trim().startsWith("#"));
+    return line ? line.replace(/^#+\s*/, "").trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function guessImageMime(ext: string): string {
+  switch (ext.toLowerCase()) {
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".gif":
+      return "image/gif";
+    case ".webp":
+      return "image/webp";
+    case ".bmp":
+      return "image/bmp";
+    case ".svg":
+      return "image/svg+xml";
+    case ".mp3":
+      return "audio/mpeg";
+    case ".wav":
+      return "audio/wav";
+    case ".ogg":
+      return "audio/ogg";
+    case ".m4a":
+      return "audio/mp4";
+    case ".mp4":
+      return "video/mp4";
+    case ".webm":
+      return "video/webm";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+export class WebUiController {
+  private readonly rootDir: string;
+  private readonly memoryRoot: string;
+  private readonly stickersDir: string;
+  private readonly configMgr: ConfigManager;
+  private readonly db: RuntimeDB;
+  private readonly driver: AgentDriver;
+  private readonly onebot: OneBotClient;
+  private readonly mediaResolver?: MediaResolver;
+  private readonly qqMcp?: QqMcpService;
+  private readonly extensionRegistry?: ExtensionRegistry;
+  private readonly gate4b: Local4BGate;
+  private readonly turnQueue: TurnQueue;
+  private readonly grokSync: GrokFeedSync;
+  private readonly sleepRunner: SleepRunner;
+  private readonly drawingMgr?: DrawingManager;
+  private readonly qqMusic: QqMusicService;
+  private readonly activityBus: ActivityBus;
+  private readonly startedAtMs: number;
+  readonly csrfToken: string;
+  private readonly sseClients = new Set<http.ServerResponse>();
+
+  constructor(opts: {
+    rootDir: string;
+    memoryRoot: string;
+    stickersDir: string;
+    configMgr: ConfigManager;
+    db: RuntimeDB;
+    driver: AgentDriver;
+    onebot: OneBotClient;
+    mediaResolver?: MediaResolver;
+    qqMcp?: QqMcpService;
+    extensionRegistry?: ExtensionRegistry;
+    gate4b: Local4BGate;
+    turnQueue: TurnQueue;
+    grokSync: GrokFeedSync;
+    sleepRunner: SleepRunner;
+    drawingMgr?: DrawingManager;
+    qqMusic?: QqMusicService;
+    activityBus: ActivityBus;
+    startedAtMs: number;
+  }) {
+    this.rootDir = path.resolve(opts.rootDir);
+    this.memoryRoot = path.resolve(opts.memoryRoot);
+    this.stickersDir = path.resolve(opts.stickersDir);
+    this.configMgr = opts.configMgr;
+    this.db = opts.db;
+    this.driver = opts.driver;
+    this.onebot = opts.onebot;
+    this.mediaResolver = opts.mediaResolver;
+    this.qqMcp = opts.qqMcp;
+    this.extensionRegistry = opts.extensionRegistry;
+    this.gate4b = opts.gate4b;
+    this.turnQueue = opts.turnQueue;
+    this.grokSync = opts.grokSync;
+    this.sleepRunner = opts.sleepRunner;
+    this.drawingMgr = opts.drawingMgr;
+    this.qqMusic = opts.qqMusic ?? new QqMusicService(path.join(this.rootDir, "data", "state"));
+    this.activityBus = opts.activityBus;
+    this.startedAtMs = opts.startedAtMs;
+    this.csrfToken = this.loadOrCreatePersistentCsrfToken();
+
+    this.activityBus.on("activity", (evt: ActivityEvent) => {
+      const frame = `data: ${JSON.stringify(evt)}\n\n`;
+      for (const client of this.sseClients) {
+        try {
+          client.write(frame);
+        } catch {
+          this.sseClients.delete(client);
+        }
+      }
+    });
+  }
+
+  private loadOrCreatePersistentCsrfToken(): string {
+    const tokenFile = path.join(this.rootDir, "data", "state", "webui_csrf.token");
+    try {
+      if (fs.existsSync(tokenFile)) {
+        const saved = fs.readFileSync(tokenFile, "utf8").trim();
+        if (/^[a-f0-9]{48}$/.test(saved)) {
+          return saved;
+        }
+      }
+      fs.mkdirSync(path.dirname(tokenFile), { recursive: true });
+      const fresh = crypto.randomBytes(24).toString("hex");
+      fs.writeFileSync(tokenFile, fresh, { encoding: "utf8", mode: 0o600 });
+      return fresh;
+    } catch {
+      return crypto.randomBytes(24).toString("hex");
+    }
+  }
+
+  /** 防 DNS 重绑定与防跨站请求伪造 (CSRF) 校验 */
+  private verifyLocalSecurity(
+    req: http.IncomingMessage,
+    urlObj: URL,
+    requireCsrf: boolean,
+  ): { ok: boolean; reason?: string } {
+    const port = this.configMgr.snapshot.config.network.daemon_ipc_port;
+    const allowedHosts = new Set([
+      `127.0.0.1:${port}`,
+      `localhost:${port}`,
+      "127.0.0.1",
+      "localhost",
+    ]);
+    const host = String(req.headers.host ?? "").toLowerCase();
+    if (!allowedHosts.has(host)) {
+      return { ok: false, reason: `Forbidden Host header: ${host}` };
+    }
+
+    const origin = String(req.headers.origin ?? "").toLowerCase();
+    if (
+      origin &&
+      origin !== `http://127.0.0.1:${port}` &&
+      origin !== `http://localhost:${port}`
+    ) {
+      return { ok: false, reason: `Cross-origin request blocked: ${origin}` };
+    }
+
+    const secSite = String(req.headers["sec-fetch-site"] ?? "").toLowerCase();
+    if (secSite === "cross-site") {
+      return { ok: false, reason: "Cross-site fetch blocked" };
+    }
+
+    if (requireCsrf) {
+      const hdrTok = String(req.headers["x-botagy-token"] ?? "");
+      const queryTok =
+        req.method === "GET" ? String(urlObj.searchParams.get("csrf") ?? "") : "";
+      const provided = hdrTok || queryTok;
+      if (!provided || provided !== this.csrfToken) {
+        return { ok: false, reason: "Invalid or missing WebUI CSRF token" };
+      }
+    }
+
+    return { ok: true };
+  }
+
+  async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> {
+    const rawUrl = req.url ?? "/";
+    const urlObj = new URL(rawUrl, "http://127.0.0.1");
+    const pathname = urlObj.pathname;
+
+    // 仅接管根路径、/dashboard、/ui/* 与 /api/webui/*
+    const isStaticUi =
+      pathname === "/" ||
+      pathname === "/dashboard" ||
+      pathname === "/favicon.ico" ||
+      pathname.startsWith("/ui/");
+    const isApi = pathname.startsWith("/api/webui/");
+
+    if (!isStaticUi && !isApi) {
+      return false;
+    }
+
+    const sec = this.verifyLocalSecurity(req, urlObj, isApi);
+    if (!sec.ok) {
+      sendJson(res, 403, { ok: false, error: sec.reason });
+      return true;
+    }
+
+    if (isStaticUi) {
+      this.serveStaticUi(pathname, res);
+      return true;
+    }
+
+    try {
+      await this.routeApi(req, res, pathname, urlObj);
+    } catch (err) {
+      sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return true;
+  }
+
+  private serveStaticUi(pathname: string, res: http.ServerResponse): void {
+    if (pathname === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (pathname === "/" || pathname === "/dashboard") {
+      const htmlPath = path.join(UI_STATIC_DIR, "index.html");
+      const rawHtml = fs.readFileSync(htmlPath, "utf8");
+      const injected = rawHtml.replace("__BOTAGY_CSRF_TOKEN__", this.csrfToken);
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy":
+          "default-src 'self'; img-src 'self' data: https://q1.qlogo.cn https://p.qlogo.cn https://y.gtimg.cn; media-src 'self' https://*.qqmusic.qq.com https://*.stream.qqmusic.qq.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
+      });
+      res.end(injected);
+      return;
+    }
+
+    const rel = pathname.slice("/ui/".length);
+    if (rel !== "app.css" && rel !== "app.js") {
+      sendJson(res, 404, { ok: false, error: "Asset not found" });
+      return;
+    }
+
+    const assetPath = path.join(UI_STATIC_DIR, rel);
+    if (!fs.existsSync(assetPath)) {
+      sendJson(res, 404, { ok: false, error: "Missing UI asset" });
+      return;
+    }
+    const contentType =
+      rel === "app.css"
+        ? "text/css; charset=utf-8"
+        : "application/javascript; charset=utf-8";
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(fs.readFileSync(assetPath));
+  }
+
+  private async checkExternalHealth(url: string): Promise<{ ok: boolean; detail?: Record<string, unknown> }> {
+    try {
+      const resp = await fetch(url, { signal: AbortSignal.timeout(2000) });
+      if (!resp.ok) return { ok: false };
+      const data = (await resp.json()) as Record<string, unknown>;
+      return { ok: true, detail: data };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  private countMemoryFiles(): Record<string, number> {
+    const counts: Record<string, number> = {
+      groups: 0,
+      jargons: 0,
+      people: 0,
+      private: 0,
+      review_pending: 0,
+      surfing: 0,
+      diary: 0,
+    };
+    const safeCount = (sub: string, filterFn?: (name: string) => boolean): number => {
+      const dir = path.join(this.memoryRoot, sub);
+      if (!fs.existsSync(dir)) return 0;
+      let total = 0;
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.isFile() && ent.name.endsWith(".md")) {
+          if (!filterFn || filterFn(ent.name)) total += 1;
+        } else if (ent.isDirectory()) {
+          total += safeCount(`${sub}/${ent.name}`, filterFn);
+        }
+      }
+      return total;
+    };
+    counts.groups = safeCount("public/groups", (n) => !n.startsWith("jargons_"));
+    counts.jargons = safeCount("public/groups", (n) => n.startsWith("jargons_"));
+    counts.people = safeCount("public/people");
+    counts.surfing = safeCount("public/surfing");
+    counts.diary = safeCount("public/diary");
+    counts.private = safeCount("private");
+    counts.review_pending = safeCount("review_pending");
+    return counts;
+  }
+
+  // 运行中的驱动在启动时确定。保存设置后，配置与实际运行的后端可能暂时不同。
+  private backendInfo(cfg: AppConfig) {
+    const backend = this.driver.backend ?? "agy";
+    const configuredBackend = cfg.models.backend;
+    const codexBin = backend === "codex" ? this.driver.codexBin : undefined;
+    return {
+      backend,
+      configuredBackend,
+      codexBin,
+      restartRequired: backend !== configuredBackend || (codexBin != null && codexBin !== cfg.codex.bin),
+    };
+  }
+
+  private modelStatus(cfg: AppConfig, quota = this.driver.getCurrentQuota()) {
+    const info = this.backendInfo(cfg);
+    const isCodex = info.backend === "codex";
+    return {
+      ...info,
+      activeChatModel: this.driver.targetChatModel || (isCodex
+        ? cfg.codex.model || "CLI 默认模型"
+        : quota?.activeChatModel || cfg.models.primary_model),
+      quota: isCodex ? null : quota,
+      codexStatus: isCodex ? this.driver.getCodexStatus?.() ?? null : null,
+    };
+  }
+
+  private saveConfigAtomically(nextToml: string): { ok: boolean; version: number; error?: string } {
+    const cfgPath = this.configMgr.configPath;
+    const prevRaw = fs.readFileSync(cfgPath, "utf8");
+    const tmpPath = `${cfgPath}.webui.tmp`;
+    fs.writeFileSync(tmpPath, nextToml, "utf8");
+    fs.renameSync(tmpPath, cfgPath);
+
+    const res = this.configMgr.reloadNow();
+    if (!res.ok) {
+      // 校验未通过立即原子回滚磁盘文件
+      const rbTmp = `${cfgPath}.rollback.tmp`;
+      fs.writeFileSync(rbTmp, prevRaw, "utf8");
+      fs.renameSync(rbTmp, cfgPath);
+      return { ok: false, version: res.version, error: res.error };
+    }
+    const { restartRequired } = this.backendInfo(this.configMgr.snapshot.config);
+    this.activityBus.push({
+      kind: "config",
+      summary: `WebUI 已保存配置 (v${res.version})${restartRequired ? "，后端变更待重启生效" : ""}`,
+    });
+    return { ok: true, version: res.version };
+  }
+
+  private enrichChatMessageRow(
+    scopeKey: string,
+    row: Record<string, unknown>,
+    byPlatformId: Map<string, Record<string, unknown>>,
+  ): Record<string, unknown> {
+    let cleanText = String(row.rendered_text ?? "");
+    let quote: { msgId: string; senderName: string; snippet: string } | undefined;
+    let musicCard:
+      | {
+          title: string;
+          content: string;
+          image: string;
+          url: string;
+          audio?: string;
+          mid?: string;
+        }
+      | undefined;
+    let shareCard: { title: string; url: string } | undefined;
+    const media: Array<{
+      kind: "image" | "sticker" | "drawing" | "voice" | "video";
+      id: string;
+      url: string;
+      label?: string;
+      tags?: string;
+      provider?: string;
+      prompt?: string;
+    }> = [];
+
+    let rawTokens: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.media_json ?? "[]"));
+      if (Array.isArray(parsed)) {
+        rawTokens = parsed.map((x) => String(x ?? "").trim()).filter(Boolean);
+      }
+    } catch {
+      rawTokens = [];
+    }
+
+    for (const tok of rawTokens) {
+      if (tok.startsWith("reply:")) {
+        const quoteId = tok.slice("reply:".length).trim();
+        if (quoteId) {
+          const target =
+            byPlatformId.get(quoteId) ??
+            (this.db.getMessageByPlatformId(scopeKey, quoteId) as unknown as Record<string, unknown> | undefined);
+          quote = {
+            msgId: quoteId,
+            senderName: String(target?.sender_name ?? target?.sender_id ?? "引用消息"),
+            snippet: String(target?.rendered_text ?? "")
+              .replace(/^\[(?:引用|回复)[^\]]+\]\s*/, "")
+              .replace(/\s+/g, " ")
+              .slice(0, 90),
+          };
+        }
+        continue;
+      }
+
+      if (tok.startsWith("music:")) {
+        try {
+          const jsonStr = Buffer.from(tok.slice("music:".length), "base64url").toString("utf8");
+          const obj = JSON.parse(jsonStr) as Record<string, unknown>;
+          const url = String(obj.url ?? "").trim();
+          if (/^https?:\/\//i.test(url)) {
+            const rawImg = String(obj.image ?? "").trim();
+            const rawAudio = String(obj.audio ?? "").trim();
+            musicCard = {
+              title: String(obj.title ?? "QQ音乐"),
+              content: String(obj.content ?? ""),
+              image: /^https?:\/\//i.test(rawImg) ? rawImg : "",
+              url,
+              audio: /^https?:\/\//i.test(rawAudio) ? rawAudio : "",
+              mid: String(obj.mid ?? ""),
+            };
+          }
+        } catch {
+          /* ignore malformed music token */
+        }
+        continue;
+      }
+
+      if (/^[a-f0-9]{32}$/i.test(tok)) {
+        const md5 = tok.toLowerCase();
+        const stk = this.db.getStickerByMd5(md5);
+        media.push({
+          kind: "sticker",
+          id: md5,
+          url: `/api/webui/stickers/image/${md5}`,
+          tags: [stk?.emotion_tags, stk?.content_tags].filter(Boolean).join(" · "),
+        });
+        continue;
+      }
+
+      if (tok.startsWith("gen_")) {
+        const gen = this.db.getGeneratedImageById(tok);
+        const isScript = gen?.provider === "script_sandbox";
+        const isBrowserGame = gen?.provider === "browser_game";
+        media.push({
+          kind: "drawing",
+          id: tok,
+          url: `/api/webui/drawings/image/${encodeURIComponent(tok)}`,
+          provider: gen?.provider ?? "",
+          prompt: gen?.prompt ?? "",
+          label: isBrowserGame ? "🎮 网页实况图" : isScript ? "📊 脚本生成图" : "🎨 AI 绘画",
+        });
+        continue;
+      }
+
+      if (/^(?:img|stk|voc|vid|avt)_[a-zA-Z0-9_-]+$/.test(tok)) {
+        const item = this.db.getMediaItem(tok, scopeKey);
+        const itemKind = item?.kind;
+        const kind: "image" | "sticker" | "voice" | "video" =
+          itemKind && itemKind !== "file"
+            ? itemKind
+            : tok.startsWith("stk_")
+              ? "sticker"
+              : tok.startsWith("voc_")
+                ? "voice"
+                : tok.startsWith("vid_")
+                  ? "video"
+                  : "image";
+        const escapedTok = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const tagMatch = cleanText.match(
+          new RegExp(`\\[(?:图片|表情包|动画表情|商城表情|语音|短视频)\\(id=${escapedTok}(?:[，,]\\s*([^\\])]*)?)?\\)\\]`),
+        );
+        media.push({
+          kind,
+          id: tok,
+          url: `/api/webui/chats/media?scope=${encodeURIComponent(scopeKey)}&id=${encodeURIComponent(tok)}`,
+          tags: tagMatch?.[1]?.trim() || "",
+        });
+        cleanText = cleanText.replace(
+          new RegExp(`\\[(?:图片|表情包|动画表情|商城表情|语音|短视频)\\(id=${escapedTok}[^\\]]*\\)\\]`, "g"),
+          "",
+        );
+      }
+    }
+
+    // 解析入站消息头部的引用前缀：[引用 昵称 (msg_id=xxx): "..."] 或 [回复机器人 (msg_id=xxx): "..."]
+    if (!quote) {
+      const qMatch = cleanText.match(
+        /^\[(?:引用\s+([^\](]+?)|回复([^\](]+?))\s*\(msg_id=([^)]+)\)(?::\s*"([\s\S]*?)")?\]\s*/,
+      );
+      if (qMatch) {
+        quote = {
+          msgId: (qMatch[3] ?? "").trim(),
+          senderName: (qMatch[1] ?? qMatch[2] ?? "引用消息").trim(),
+          snippet: (qMatch[4] ?? "").trim(),
+        };
+        cleanText = cleanText.slice(qMatch[0].length);
+      } else {
+        const qSimple = cleanText.match(/^\[引用消息\s*\(msg_id=([^)]+)\)\]\s*/);
+        if (qSimple) {
+          quote = {
+            msgId: (qSimple[1] ?? "").trim(),
+            senderName: "引用消息",
+            snippet: "",
+          };
+          cleanText = cleanText.slice(qSimple[0].length);
+        }
+      }
+    }
+
+    // 清理已可视化渲染的出站占位标签（保留附带配文）
+    if (media.some((m) => m.kind === "sticker") && Number(row.is_self) === 1) {
+      cleanText = cleanText.replace(/^\[发出表情包\([\s\S]*\)\]$/, "");
+    }
+    if (media.some((m) => m.kind === "drawing")) {
+      cleanText = cleanText.replace(/\s*\[发出(?:AI绘画|脚本生成图|网页实况图)\([^)]+\):[\s\S]*\]$/, "");
+    }
+    cleanText = cleanText
+      .replace(
+        /\[私聊文件\(id=fil_[a-zA-Z0-9_-]+,\s*文件名="([^"]+)",\s*大小=([^，\]]+)(?:，[^\]]*)?\)\]/g,
+        '[📁 私聊文件: "$1" ($2)]',
+      )
+      .replace(
+        /^\[发出私聊文件:\s*"([^"]+)"\s*\(([^)]+)\)\]$/,
+        '[📤 发出私聊文件: "$1" ($2)]',
+      );
+
+    // 兼容历史与新版出站 QQ 音乐卡片
+    if (!musicCard) {
+      const mCard = cleanText.match(
+        /^\[发出QQ音乐卡片:\s*《([^》]+)》(?:\s*-\s*([^\n(]+?))?\s*\((https?:\/\/[^)\s]+)\)\]$/,
+      );
+      if (mCard && /^https?:\/\//i.test(mCard[3] ?? "")) {
+        musicCard = {
+          title: (mCard[1] ?? "").trim(),
+          content: (mCard[2] ?? "").trim(),
+          image: "",
+          url: (mCard[3] ?? "").trim(),
+        };
+      }
+    }
+    if (musicCard) {
+      cleanText = cleanText.replace(/^\[发出QQ音乐卡片:[\s\S]*\]$/, "");
+    }
+
+    // 解析入站分享卡片：[分享卡片: 标题 - 描述 (https://...)]
+    const sCard = cleanText.match(/\[分享卡片:\s*([\s\S]+?)\s*\((https?:\/\/[^)\s]+)\)\]/);
+    if (sCard && /^https?:\/\//i.test(sCard[2] ?? "")) {
+      shareCard = {
+        title: (sCard[1] ?? "").trim(),
+        url: (sCard[2] ?? "").trim(),
+      };
+      cleanText = cleanText.replace(sCard[0], "").trim();
+    }
+
+    cleanText = cleanText.trim();
+    if (cleanText === "[空消息]" && (media.length > 0 || musicCard || shareCard)) {
+      cleanText = "";
+    }
+
+    return {
+      ...row,
+      ui: {
+        cleanText,
+        ...(quote ? { quote } : {}),
+        media,
+        ...(musicCard ? { musicCard } : {}),
+        ...(shareCard ? { shareCard } : {}),
+      },
+    };
+  }
+
+  private async routeApi(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+    urlObj: URL,
+  ): Promise<void> {
+    const method = req.method ?? "GET";
+    const snap = this.configMgr.snapshot;
+    const cfg = snap.config;
+
+    if (method === "GET" && pathname === "/api/webui/codex/models") {
+      if (this.driver.backend !== "codex" || !this.driver.listCodexModels) {
+        sendJson(res, 503, {ok:false, error:"请先切换到 Codex 后端并重启守护进程，再刷新列表。"});
+        return;
+      }
+      try {
+        const models = await this.driver.listCodexModels(urlObj.searchParams.get("refresh") === "1");
+        sendJson(res, 200, {ok:true, models});
+      } catch {
+        sendJson(res, 503, {ok:false, error:"请检查机器人专用的 ChatGPT 登录和 Codex 连接后重试。"});
+      }
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 0. 实时 SSE 日志与推理思考流
+    // -----------------------------------------------------------------------
+    if (method === "GET" && pathname === "/api/webui/events") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      });
+      const initEvents = this.activityBus.getRecent(100);
+      res.write(`event: history\ndata: ${JSON.stringify(initEvents)}\n\n`);
+      this.sseClients.add(res);
+      const hb = setInterval(() => {
+        try {
+          res.write(": ping\n\n");
+        } catch {
+          clearInterval(hb);
+          this.sseClients.delete(res);
+        }
+      }, 20_000);
+      req.on("close", () => {
+        clearInterval(hb);
+        this.sseClients.delete(res);
+      });
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. 总览大盘 & 快捷开关
+    // -----------------------------------------------------------------------
+    if (method === "GET" && pathname === "/api/webui/overview") {
+      const [gateHealth, grokHealth] = await Promise.all([
+        this.checkExternalHealth(`${cfg.gate.llama_url}/health`),
+        cfg.grok_sync.enabled
+          ? this.checkExternalHealth(cfg.grok_sync.bridge_health_url)
+          : Promise.resolve({ ok: false, detail: undefined }),
+      ]);
+
+      const now = Date.now();
+      const totalMsgs = Number(
+        (this.db.db.prepare(`SELECT COUNT(*) AS c FROM messages`).get() as { c: number })?.c ?? 0,
+      );
+      const msgs24h = Number(
+        (
+          this.db.db
+            .prepare(`SELECT COUNT(*) AS c FROM messages WHERE ts_ms >= ?`)
+            .get(now - 86_400_000) as { c: number }
+        )?.c ?? 0,
+      );
+      const selfSent24h = Number(
+        (
+          this.db.db
+            .prepare(`SELECT COUNT(*) AS c FROM messages WHERE is_self = 1 AND ts_ms >= ?`)
+            .get(now - 86_400_000) as { c: number }
+        )?.c ?? 0,
+      );
+      const stickerTotal = Number(
+        (this.db.db.prepare(`SELECT COUNT(*) AS c FROM stickers`).get() as { c: number })?.c ?? 0,
+      );
+      const stickerNsfw = Number(
+        (
+          this.db.db.prepare(`SELECT COUNT(*) AS c FROM stickers WHERE is_nsfw != 0`).get() as {
+            c: number;
+          }
+        )?.c ?? 0,
+      );
+      const sessions = this.db.listAllScopeSessions();
+      const alarms = this.db.listPendingAlarms();
+
+      sendJson(res, 200, {
+        ok: true,
+        bot: cfg.bot,
+        uptimeSec: Math.floor((now - this.startedAtMs) / 1000),
+        configVersion: snap.version,
+        personaHash: snap.personaHash,
+        outboundEnabled: cfg.network.outbound_enabled,
+        services: {
+          daemon: true,
+          snowlumaWs: this.onebot.isConnected,
+          gate4b: gateHealth.ok,
+          grokBridge: grokHealth.ok,
+          grokPublicUrl: grokHealth.detail?.public_url
+            ? `${String(grokHealth.detail.public_url)}/mcp`
+            : "",
+        },
+        ...this.modelStatus(cfg),
+        stats: {
+          totalMsgs,
+          msgs24h,
+          selfSent24h,
+          activeSessions: sessions.filter((s) => Boolean(s.conversation_id)).length,
+          stickerTotal,
+          stickerSafe: stickerTotal - stickerNsfw,
+          stickerNsfw,
+          pendingAlarms: alarms.length,
+          memoryCounts: this.countMemoryFiles(),
+        },
+        queue: {
+          pendingScopes: this.turnQueue.pendingScopeCount,
+          activeScopes: this.turnQueue.activeScopeCount,
+          tasks: this.driver.tasks?.pool.stats(),
+        },
+        attention: this.turnQueue.getAttentionSnapshot(now),
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/actions/poll-quota") {
+      const q = await this.driver.pollQuota();
+      sendJson(res, 200, { ok: true, ...this.modelStatus(this.configMgr.snapshot.config, q) });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/actions/toggle-outbound") {
+      const body = await readBodyJson(req);
+      const enabled = Boolean(body.enabled);
+      const nextCfg: AppConfig = structuredClone(cfg);
+      nextCfg.network.outbound_enabled = enabled;
+      const tomlStr = CONFIG_HEADER + stringifyToml(nextCfg);
+      const saved = this.saveConfigAtomically(tomlStr);
+      if (!saved.ok) {
+        sendJson(res, 400, { ok: false, error: saved.error });
+        return;
+      }
+      sendJson(res, 200, { ok: true, outboundEnabled: enabled, version: saved.version });
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. 聊天会话、上下文与思考过程
+    // -----------------------------------------------------------------------
+    if (method === "GET" && pathname === "/api/webui/chats") {
+      const forceRefresh = urlObj.searchParams.get("refresh") === "1";
+      const liveGroupMap = await this.onebot.getGroupNameMap(forceRefresh);
+
+      const msgStats = this.db.db
+        .prepare(
+          `SELECT scope_key, COUNT(*) AS msg_count, SUM(CASE WHEN is_self = 1 THEN 1 ELSE 0 END) AS self_count, MAX(ts_ms) AS last_ts FROM messages GROUP BY scope_key`,
+        )
+        .all() as Array<{ scope_key: string; msg_count: number; self_count: number; last_ts: number }>;
+
+      const sessions = new Map<string, ScopeSessionRow>();
+      for (const s of this.db.listAllScopeSessions()) {
+        sessions.set(s.scope_key, s);
+      }
+
+      const allScopes = new Set<string>();
+      for (const r of msgStats) allScopes.add(r.scope_key);
+      for (const s of sessions.keys()) allScopes.add(s);
+      for (const gid of liveGroupMap.keys()) allScopes.add(`group:${gid}`);
+      for (const gid of Object.keys(cfg.gate.group_thresholds)) allScopes.add(`group:${gid}`);
+      for (const gid of cfg.gate.at_only_groups) allScopes.add(`group:${gid}`);
+      for (const gid of cfg.gate.silent_groups) allScopes.add(`group:${gid}`);
+      for (const gid of cfg.gate.blocked_groups) allScopes.add(`group:${gid}`);
+      allScopes.add(`private:${cfg.bot.owner_qq}`);
+
+      const statMap = new Map(msgStats.map((r) => [r.scope_key, r]));
+      const items = [...allScopes].map((scopeKey) => {
+        const isGroup = scopeKey.startsWith("group:");
+        const id = isGroup ? scopeKey.slice(6) : scopeKey.slice(8);
+        let title = scopeKey;
+        if (isGroup) {
+          const liveName = liveGroupMap.get(id);
+          if (liveName) {
+            title = `${liveName} (群号: ${id})`;
+          } else {
+            const h = readFirstMarkdownHeading(
+              path.join(this.memoryRoot, "public", "groups", `${id}.md`),
+            );
+            title = h ? h.replace(/^群聊近期记忆：?/, "").trim() : `QQ群 ${id}`;
+          }
+        } else {
+          const h = readFirstMarkdownHeading(
+            path.join(this.memoryRoot, "public", "people", `${id}.md`),
+          );
+          title =
+            id === cfg.bot.owner_qq
+              ? `主人私聊 (${id})`
+              : h
+                ? `私聊 ${h}`
+                : `私聊 ${id}`;
+        }
+
+        const st = statMap.get(scopeKey);
+        const sess = sessions.get(scopeKey);
+        const lastMsg = this.db.getRecentMessages(scopeKey, 1)[0];
+
+        let groupPolicy = "private";
+        let threshold = 0;
+        let nsfwBlocked = false;
+        if (isGroup) {
+          threshold = cfg.gate.group_thresholds[id] ?? cfg.gate.default_threshold;
+          nsfwBlocked = cfg.gate.nsfw_sticker_blocked_groups.includes(id);
+          if (cfg.gate.blocked_groups.includes(id)) groupPolicy = "blocked";
+          else if (cfg.gate.silent_groups.includes(id)) groupPolicy = "silent";
+          else if (cfg.gate.at_only_groups.includes(id)) groupPolicy = "at_only";
+          else groupPolicy = "active";
+        }
+
+        const hotStatus = isGroup ? this.turnQueue.getScopeHotStatus(scopeKey) : null;
+
+        return {
+          scopeKey,
+          isGroup,
+          targetId: id,
+          title,
+          msgCount: Number(st?.msg_count ?? 0),
+          selfMsgCount: Number(st?.self_count ?? 0),
+          lastTsMs: Number(st?.last_ts ?? sess?.last_active_ms ?? 0),
+          lastPreview: lastMsg
+            ? `${lastMsg.sender_name}: ${lastMsg.rendered_text.slice(0, 50)}`
+            : "暂无聊天记录",
+          groupPolicy,
+          threshold,
+          nsfwBlocked,
+          hotStatus,
+          session: sess ?? null,
+        };
+      });
+
+      items.sort((a, b) => b.lastTsMs - a.lastTsMs || b.msgCount - a.msgCount);
+      sendJson(res, 200, {
+        ok: true,
+        contextTokenThreshold: cfg.sleep.context_token_threshold,
+        chats: items,
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/webui/reviews") {
+      const param = (key: string) => urlObj.searchParams.get(key)?.trim() || undefined;
+      const result = this.db.reviews.list({
+        scope: param("scope"), status: param("status"), q: param("q"),
+        msgId: param("msgId"), turnId: param("turnId"),
+        tier: param("tier") ? Number(param("tier")) : undefined,
+        limit: Number(param("limit") ?? 20), offset: Number(param("offset") ?? 0),
+      });
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/webui/chats/media") {
+      const scopeKey = String(urlObj.searchParams.get("scope") ?? "").trim();
+      const mediaId = String(urlObj.searchParams.get("id") ?? "").trim();
+      if (
+        (!scopeKey.startsWith("group:") && !scopeKey.startsWith("private:")) ||
+        !/^[a-zA-Z0-9_-]{3,80}$/.test(mediaId)
+      ) {
+        res.writeHead(400);
+        res.end();
+        return;
+      }
+
+      const item = this.db.getMediaItem(mediaId, scopeKey);
+      if (!item) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+
+      const mediaCacheRoot = path.join(this.rootDir, "agent-home", "media_cache");
+      const allowedRoots = [mediaCacheRoot, this.stickersDir];
+      const verifyInsideAllowed = (candidatePath: string): string | null => {
+        if (!candidatePath || !fs.existsSync(candidatePath)) return null;
+        try {
+          const realTarget = fs.realpathSync(candidatePath);
+          const st = fs.statSync(realTarget);
+          if (!st.isFile() || st.size <= 0) return null;
+          for (const root of allowedRoots) {
+            const realRoot = fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
+            const rel = path.relative(realRoot, realTarget);
+            if (rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+              return realTarget;
+            }
+          }
+        } catch {
+          return null;
+        }
+        return null;
+      };
+
+      let resolvedFile = verifyInsideAllowed(item.local_path);
+      if (!resolvedFile && item.md5) {
+        const stk = this.db.getStickerByMd5(item.md5);
+        if (stk) {
+          resolvedFile = verifyInsideAllowed(stk.file_path);
+        }
+      }
+      if (!resolvedFile && this.mediaResolver) {
+        const mat = await this.mediaResolver.materializeMedia(mediaId, scopeKey);
+        if (mat.ok && mat.localPath) {
+          resolvedFile = verifyInsideAllowed(mat.localPath);
+        }
+      }
+
+      if (!resolvedFile) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+
+      const ext = path.extname(resolvedFile);
+      res.writeHead(200, {
+        "Content-Type": guessImageMime(ext),
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(fs.readFileSync(resolvedFile));
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/webui/chats/messages") {
+      const scopeKey = String(urlObj.searchParams.get("scope") ?? "").trim();
+      const limit = Math.min(300, Math.max(10, Number(urlObj.searchParams.get("limit") ?? 120)));
+      const beforeId = Number(urlObj.searchParams.get("beforeId") ?? 0);
+      const selfOnly = urlObj.searchParams.get("selfOnly") === "1";
+      if (!scopeKey) {
+        sendJson(res, 400, { ok: false, error: "缺少 scope 参数" });
+        return;
+      }
+
+      const clauses = ["scope_key = ?"];
+      const params: Array<string | number> = [scopeKey];
+      if (selfOnly) {
+        clauses.push("is_self = 1");
+      }
+      if (Number.isInteger(beforeId) && beforeId > 0) {
+        clauses.push("id < ?");
+        params.push(beforeId);
+      }
+      params.push(limit + 1);
+
+      const fetched = this.db.db
+        .prepare(
+          `SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`,
+        )
+        .all(...params) as Array<Record<string, unknown>>;
+      const hasMore = fetched.length > limit;
+      const rows = (hasMore ? fetched.slice(0, limit) : fetched).reverse();
+
+      const byPlatformId = new Map<string, Record<string, unknown>>();
+      for (const r of rows) {
+        const pid = String(r.platform_msg_id ?? "");
+        if (pid) byPlatformId.set(pid, r);
+      }
+
+      const enrichedMessages = rows.map((r) =>
+        this.enrichChatMessageRow(scopeKey, r, byPlatformId),
+      );
+
+      const scopeActivities = this.activityBus
+        .getRecent(200)
+        .filter((e) => e.scopeKey === scopeKey);
+
+      sendJson(res, 200, {
+        ok: true,
+        scopeKey,
+        hasMore,
+        oldestId: rows.length > 0 ? Number(rows[0]!.id ?? 0) : 0,
+        session: this.db.getScopeSession(scopeKey) ?? null,
+        messages: enrichedMessages,
+        activities: scopeActivities,
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/chats/reset-session") {
+      const body = await readBodyJson(req);
+      const scopeKey = String(body.scopeKey ?? "").trim();
+      if (!scopeKey) {
+        sendJson(res, 400, { ok: false, error: "缺少 scopeKey" });
+        return;
+      }
+      await this.driver.invalidateScopeConversation(scopeKey, "webui_manual_reset");
+      if (scopeKey.startsWith("group:")) this.gate4b.clearGroupTopic?.(scopeKey.slice("group:".length));
+      this.activityBus.push({
+        kind: "system",
+        scopeKey,
+        summary: `已通过控制台手动重置 ${scopeKey} 的会话上下文`,
+      });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/chats/distill-now") {
+      const body = await readBodyJson(req);
+      const scopeKey = String(body.scopeKey ?? "").trim();
+      if (!scopeKey) {
+        sendJson(res, 400, { ok: false, error: "缺少 scopeKey" });
+        return;
+      }
+      const sess = this.db.getScopeSession(scopeKey) ?? {
+        scope_key: scopeKey,
+        conversation_id: "",
+        model_id: this.modelStatus(cfg).activeChatModel,
+        persona_hash: snap.personaHash,
+        last_context_tokens: cfg.sleep.context_token_threshold,
+        cumulative_input_tokens: 0,
+        last_active_ms: Date.now(),
+        last_sleep_ms: 0,
+      };
+      const ok = await this.sleepRunner.distillSingleScope(sess);
+      this.activityBus.push({
+        kind: "sleep",
+        scopeKey,
+        summary: ok ? `手动记忆蒸馏完成 (${scopeKey})` : `手动蒸馏跳过或无可归档新消息 (${scopeKey})`,
+      });
+      sendJson(res, 200, { ok });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/chats/send") {
+      const body = await readBodyJson(req);
+      const scopeKey = String(body.scopeKey ?? "").trim();
+      const text = String(body.text ?? "").trim();
+      if (!scopeKey || !text) {
+        sendJson(res, 400, { ok: false, error: "scopeKey 与消息内容不能为空" });
+        return;
+      }
+      const isGroup = scopeKey.startsWith("group:");
+      const targetId = isGroup ? scopeKey.slice(6) : scopeKey.slice(8);
+      const segs = [{ type: "text", data: { text } }];
+      const sendRes = isGroup
+        ? await this.onebot.sendGroupSegments(targetId, segs)
+        : await this.onebot.sendPrivateSegments(targetId, segs);
+
+      if (!sendRes.ok) {
+        sendJson(res, 400, { ok: false, error: sendRes.error ?? "发送失败" });
+        return;
+      }
+      this.db.insertMessage({
+        scope_key: scopeKey,
+        platform_msg_id: sendRes.messageId || `webui_${Date.now()}`,
+        sender_id: cfg.bot.self_qq,
+        sender_name: cfg.bot.primary_name,
+        is_bot: 1,
+        is_self: 1,
+        raw_text: text,
+        rendered_text: text,
+        media_json: "[]",
+        ts_ms: Date.now(),
+      });
+      this.activityBus.push({
+        kind: "system",
+        scopeKey,
+        summary: `[控制台代发] -> ${scopeKey}: ${text.slice(0, 60)}`,
+      });
+      sendJson(res, 200, { ok: true, messageId: sendRes.messageId });
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. 参数与群聊策略配置（可视化 + TOML 源码双模式）
+    // -----------------------------------------------------------------------
+    if (method === "GET" && pathname === "/api/webui/config") {
+      const forceRefresh = urlObj.searchParams.get("refresh") === "1";
+      const liveGroupMap = await this.onebot.getGroupNameMap(forceRefresh);
+      const rawToml = fs.readFileSync(this.configMgr.configPath, "utf8");
+      const groupNames: Record<string, string> = {};
+      const grpDir = path.join(this.memoryRoot, "public", "groups");
+      if (fs.existsSync(grpDir)) {
+        for (const f of fs.readdirSync(grpDir)) {
+          if (f.endsWith(".md") && !f.startsWith("jargons_")) {
+            const gid = f.slice(0, -3);
+            groupNames[gid] = readFirstMarkdownHeading(path.join(grpDir, f))
+              .replace(/^群聊近期记忆：?/, "")
+              .trim();
+          }
+        }
+      }
+      for (const [gid, gname] of liveGroupMap.entries()) {
+        groupNames[gid] = gname;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        version: snap.version,
+        config: cfg,
+        ...this.backendInfo(cfg),
+        rawToml,
+        availableModels: VERIFIED_GEMINI4_MODELS,
+        groupNames,
+      });
+      return;
+    }
+
+    if (method === "PUT" && pathname === "/api/webui/config/visual") {
+      const body = await readBodyJson(req);
+      const nextConfig = body.config as AppConfig | undefined;
+      if (!nextConfig || typeof nextConfig !== "object") {
+        sendJson(res, 400, { ok: false, error: "无效的配置对象" });
+        return;
+      }
+      // 旧页面缺少的设置沿用当前值，只有显式提交空字符串才恢复跟随。
+      if (nextConfig.models && typeof nextConfig.models === "object" && nextConfig.models.backend === undefined) {
+        nextConfig.models.backend = cfg.models.backend;
+      }
+      if (nextConfig.codex === undefined) nextConfig.codex = cfg.codex;
+      else if (nextConfig.codex && typeof nextConfig.codex === "object" && !Array.isArray(nextConfig.codex)) {
+        nextConfig.codex = { ...cfg.codex, ...nextConfig.codex };
+      }
+      const parsed = CodexConfigSchema.safeParse(nextConfig.codex);
+      if (!parsed.success) {
+        sendJson(res, 400, { ok:false, error:"Codex 配置无效，请检查模型和推理力度。" });
+        return;
+      }
+      const next = parsed.data;
+      nextConfig.codex = next;
+      // Validate each effective pair against the same catalog snapshot. Keep unlisted legacy IDs.
+      const choices = [
+        { label: "主对话", modelKey: "model", effortKey: "reasoning_effort", settings: next },
+        { label: "记忆蒸馏", modelKey: "sleep_model", effortKey: "sleep_reasoning_effort", settings: codexTaskSettings(next, "sleep") },
+        { label: "分身回传", modelKey: "followup_model", effortKey: "followup_reasoning_effort", settings: codexTaskSettings(next, "followup") },
+      ] as const;
+      const changed = choices.some(({ modelKey, effortKey }) =>
+        next[modelKey] !== cfg.codex[modelKey] || next[effortKey] !== cfg.codex[effortKey]);
+      if (this.driver.backend === "codex" && changed) {
+        const models = await this.driver.listCodexModels?.().catch(() => undefined);
+        for (const { label, modelKey, settings } of choices) {
+          const model = models?.find(m => settings.model ? m.id === settings.model : m.isDefault);
+          if (!model && next[modelKey] && next[modelKey] !== cfg.codex[modelKey]) {
+            sendJson(res, 400, { ok: false, error: `请刷新 Codex 模型列表并选择可用的${label}模型。` });
+            return;
+          }
+          if (model && !model.efforts.includes(settings.reasoning_effort)) {
+            sendJson(res, 400, { ok: false, error: `${label}模型不支持当前推理力度，请为${label}选择其他档位。` });
+            return;
+          }
+        }
+      }
+      const nextToml = CONFIG_HEADER + stringifyToml(nextConfig as unknown as Record<string, unknown>);
+      const saved = this.saveConfigAtomically(nextToml);
+      if (!saved.ok) {
+        sendJson(res, 400, { ok: false, error: saved.error });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        version: saved.version,
+        config: this.configMgr.snapshot.config,
+        ...this.backendInfo(this.configMgr.snapshot.config),
+      });
+      return;
+    }
+
+    if (method === "PUT" && pathname === "/api/webui/config/raw") {
+      const body = await readBodyJson(req);
+      const rawToml = String(body.rawToml ?? "");
+      if (rawToml.trim().length < 50) {
+        sendJson(res, 400, { ok: false, error: "TOML 内容为空或过短" });
+        return;
+      }
+      const saved = this.saveConfigAtomically(rawToml.trim() + "\n");
+      if (!saved.ok) {
+        sendJson(res, 400, { ok: false, error: saved.error });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        version: saved.version,
+        config: this.configMgr.snapshot.config,
+        ...this.backendInfo(this.configMgr.snapshot.config),
+      });
+      return;
+    }
+
+    if (pathname === "/api/webui/music/cookie") {
+      if (method === "GET") {
+        sendJson(res, 200, { ok: true, status: this.qqMusic.getCookieStatus() });
+        return;
+      }
+      if (method === "POST") {
+        const body = await readBodyJson(req);
+        const saved = this.qqMusic.saveCookie(String(body.cookie ?? ""));
+        if (!saved.ok) {
+          sendJson(res, 400, { ok: false, error: saved.error });
+          return;
+        }
+        this.activityBus.push({
+          kind: "config",
+          summary: `已更新 QQ 音乐可选 Cookie 凭证 (${saved.status?.maskedUin || "已保存"})`,
+        });
+        sendJson(res, 200, { ok: true, status: saved.status });
+        return;
+      }
+      if (method === "DELETE") {
+        this.qqMusic.clearCookie();
+        this.activityBus.push({
+          kind: "config",
+          summary: "已清除 QQ 音乐可选 Cookie（恢复免登录模式）",
+        });
+        sendJson(res, 200, { ok: true, status: this.qqMusic.getCookieStatus() });
+        return;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. 人设卡、4B 注意力门控规则与动态关注词
+    // -----------------------------------------------------------------------
+    if (method === "GET" && pathname === "/api/webui/persona") {
+      sendJson(res, 200, {
+        ok: true,
+        personaHash: snap.personaHash,
+        personaText: fs.readFileSync(this.configMgr.personaPath, "utf8"),
+        attentionRulesText: fs.readFileSync(this.configMgr.attentionRulesPath, "utf8"),
+        dynamicInterests: this.gate4b.getDynamicInterests(),
+      });
+      return;
+    }
+
+    if (method === "PUT" && pathname === "/api/webui/persona") {
+      const body = await readBodyJson(req);
+      const personaText = String(body.personaText ?? "").trim();
+      const attentionRulesText = String(body.attentionRulesText ?? "").trim();
+      if (personaText.length < 50) {
+        sendJson(res, 400, { ok: false, error: "人设卡内容过短（至少 50 字）" });
+        return;
+      }
+      if (attentionRulesText.length < 20) {
+        sendJson(res, 400, { ok: false, error: "4B 注意力门控规则过短（至少 20 字）" });
+        return;
+      }
+
+      const prevPersona = fs.readFileSync(this.configMgr.personaPath, "utf8");
+      const prevRules = fs.readFileSync(this.configMgr.attentionRulesPath, "utf8");
+
+      const pTmp = `${this.configMgr.personaPath}.webui.tmp`;
+      fs.writeFileSync(pTmp, personaText + "\n", "utf8");
+      fs.renameSync(pTmp, this.configMgr.personaPath);
+
+      const rTmp = `${this.configMgr.attentionRulesPath}.webui.tmp`;
+      fs.writeFileSync(rTmp, attentionRulesText + "\n", "utf8");
+      fs.renameSync(rTmp, this.configMgr.attentionRulesPath);
+
+      const reload = this.configMgr.reloadNow();
+      if (!reload.ok) {
+        fs.writeFileSync(this.configMgr.personaPath, prevPersona, "utf8");
+        fs.writeFileSync(this.configMgr.attentionRulesPath, prevRules, "utf8");
+        sendJson(res, 400, { ok: false, error: reload.error });
+        return;
+      }
+
+      let savedInterests = this.gate4b.getDynamicInterests();
+      if (Array.isArray(body.dynamicInterests)) {
+        savedInterests = this.gate4b.setDynamicInterests(body.dynamicInterests.map(String));
+      }
+
+      this.activityBus.push({
+        kind: "config",
+        summary: `WebUI 更新人设与门控规则成功 (hash=${this.configMgr.snapshot.personaHash})`,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        version: reload.version,
+        personaHash: this.configMgr.snapshot.personaHash,
+        dynamicInterests: savedInterests,
+      });
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. 记忆抽屉中心 & 群黑话词典
+    // -----------------------------------------------------------------------
+    if (method === "GET" && pathname === "/api/webui/memory/list") {
+      const q = String(urlObj.searchParams.get("q") ?? "").trim().toLowerCase();
+      const categoryFilter = String(urlObj.searchParams.get("category") ?? "all");
+
+      const entries: Array<{
+        relPath: string;
+        category: string;
+        title: string;
+        sizeBytes: number;
+        mtimeMs: number;
+        preview: string;
+      }> = [];
+
+      const classify = (rel: string): string => {
+        if (rel.startsWith("public/groups/jargons_")) return "jargons";
+        if (rel.startsWith("public/groups/")) return "groups";
+        if (rel.startsWith("public/people/")) return "people";
+        if (rel.startsWith("public/surfing/")) return "surfing";
+        if (rel.startsWith("public/diary/")) return "diary";
+        if (rel.startsWith("private/")) return "private";
+        if (rel.startsWith("review_pending/")) return "review_pending";
+        return "other";
+      };
+
+      const walk = (subRel: string) => {
+        const absDir = path.join(this.memoryRoot, subRel);
+        if (!fs.existsSync(absDir)) return;
+        for (const ent of fs.readdirSync(absDir, { withFileTypes: true })) {
+          const childRel = subRel ? `${subRel}/${ent.name}` : ent.name;
+          if (ent.isDirectory()) {
+            walk(childRel);
+          } else if (ent.isFile() && ent.name.endsWith(".md")) {
+            const cat = classify(childRel);
+            if (categoryFilter !== "all" && cat !== categoryFilter) continue;
+            const absFile = path.join(this.memoryRoot, childRel);
+            const st = fs.statSync(absFile);
+            const raw = fs.readFileSync(absFile, "utf8");
+            if (q && !childRel.toLowerCase().includes(q) && !raw.toLowerCase().includes(q)) {
+              continue;
+            }
+            const lines = raw.split(/\r?\n/).filter((l) => l.trim());
+            const heading = (lines[0] ?? childRel).replace(/^#+\s*/, "").trim();
+            const preview = lines
+              .slice(1, 4)
+              .join(" ")
+              .replace(/^>\s*/, "")
+              .slice(0, 120);
+            entries.push({
+              relPath: childRel,
+              category: cat,
+              title: heading,
+              sizeBytes: st.size,
+              mtimeMs: st.mtimeMs,
+              preview,
+            });
+          }
+        }
+      };
+      walk("");
+      entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      sendJson(res, 200, {
+        ok: true,
+        counts: this.countMemoryFiles(),
+        files: entries.slice(0, 400),
+      });
+      return;
+    }
+
+    if (pathname === "/api/webui/memory/file") {
+      const resolveSafeMemPath = (rawRel: string): { abs: string; rel: string } => {
+        const cleaned = rawRel.replace(/\\/g, "/").replace(/^\/+/, "").trim();
+        if (!cleaned || !cleaned.endsWith(".md") || cleaned.includes("\0")) {
+          throw new Error("仅允许操作 memory/ 下的 .md 文件");
+        }
+        const abs = path.resolve(this.memoryRoot, cleaned);
+        const rel = path.relative(this.memoryRoot, abs).replace(/\\/g, "/");
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+          throw new Error("非法路径越界");
+        }
+        return { abs, rel };
+      };
+
+      if (method === "GET") {
+        const { abs, rel } = resolveSafeMemPath(String(urlObj.searchParams.get("path") ?? ""));
+        if (!fs.existsSync(abs)) {
+          sendJson(res, 404, { ok: false, error: "文件不存在" });
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          path: rel,
+          content: fs.readFileSync(abs, "utf8"),
+        });
+        return;
+      }
+
+      if (method === "PUT") {
+        const body = await readBodyJson(req);
+        const { abs, rel } = resolveSafeMemPath(String(body.path ?? ""));
+        const content = String(body.content ?? "").trim();
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        const tmp = `${abs}.webui.tmp`;
+        fs.writeFileSync(tmp, content + "\n", "utf8");
+        fs.renameSync(tmp, abs);
+        sendJson(res, 200, { ok: true, path: rel });
+        return;
+      }
+
+      if (method === "DELETE") {
+        const { abs, rel } = resolveSafeMemPath(String(urlObj.searchParams.get("path") ?? ""));
+        if (fs.existsSync(abs)) {
+          fs.rmSync(abs, { force: true });
+        }
+        sendJson(res, 200, { ok: true, deleted: rel });
+        return;
+      }
+    }
+
+    if (method === "POST" && pathname === "/api/webui/memory/promote-pending") {
+      const body = await readBodyJson(req);
+      const qq = String(body.qq ?? "").replace(/\D/g, "");
+      const target = body.target === "public" ? "public" : "private";
+      if (!qq) {
+        sendJson(res, 400, { ok: false, error: "无效的 QQ 号" });
+        return;
+      }
+      const src = path.join(this.memoryRoot, "review_pending", `${qq}.md`);
+      if (!fs.existsSync(src)) {
+        sendJson(res, 404, { ok: false, error: "待审画像文件不存在" });
+        return;
+      }
+      const raw = fs.readFileSync(src, "utf8").trim();
+      const dest =
+        target === "public"
+          ? path.join(this.memoryRoot, "public", "people", `${qq}.md`)
+          : path.join(this.memoryRoot, "private", qq, "notes.md");
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const existing = fs.existsSync(dest) ? fs.readFileSync(dest, "utf8").trimEnd() + "\n\n" : "";
+      const tmp = `${dest}.webui.tmp`;
+      fs.writeFileSync(tmp, `${existing}${raw}\n`, "utf8");
+      fs.renameSync(tmp, dest);
+      fs.rmSync(src, { force: true });
+      sendJson(res, 200, { ok: true, promotedTo: path.relative(this.memoryRoot, dest) });
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. 表情包可视化图库 (1501 张)
+    // -----------------------------------------------------------------------
+    if (method === "GET" && pathname.startsWith("/api/webui/stickers/image/")) {
+      const md5 = pathname.slice("/api/webui/stickers/image/".length).trim().toLowerCase();
+      const row = this.db.getStickerByMd5(md5);
+      if (!row || !fs.existsSync(row.file_path)) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const ext = path.extname(row.file_path);
+      res.writeHead(200, {
+        "Content-Type": guessImageMime(ext),
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(fs.readFileSync(row.file_path));
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/webui/stickers") {
+      const q = String(urlObj.searchParams.get("q") ?? "").trim().toLowerCase();
+      const filter = String(urlObj.searchParams.get("filter") ?? "all");
+      const sort = String(urlObj.searchParams.get("sort") ?? "popular");
+      const page = Math.max(1, Number(urlObj.searchParams.get("page") ?? 1));
+      const pageSize = Math.min(96, Math.max(12, Number(urlObj.searchParams.get("pageSize") ?? 48)));
+
+      let all = this.db.db.prepare(`SELECT * FROM stickers`).all() as unknown as StickerRow[];
+      const totalAll = all.length;
+      const totalNsfw = all.filter((s) => s.is_nsfw !== 0).length;
+
+      if (filter === "safe") {
+        all = all.filter((s) => s.is_nsfw === 0);
+      } else if (filter === "nsfw") {
+        all = all.filter((s) => s.is_nsfw !== 0);
+      }
+
+      if (q) {
+        const terms = q.split(/[\s,，、/]+/).filter(Boolean);
+        all = all.filter((s) => {
+          const hay = `${s.md5} ${s.emotion_tags} ${s.content_tags}`.toLowerCase();
+          return terms.every((t) => hay.includes(t));
+        });
+      }
+
+      if (sort === "recent") {
+        all.sort((a, b) => b.added_ms - a.added_ms || a.md5.localeCompare(b.md5));
+      } else {
+        all.sort((a, b) => b.use_count - a.use_count || a.md5.localeCompare(b.md5));
+      }
+
+      const filteredTotal = all.length;
+      const start = (page - 1) * pageSize;
+      const slice = all.slice(start, start + pageSize).map((s) => ({
+        md5: s.md5,
+        emotion_tags: s.emotion_tags,
+        content_tags: s.content_tags,
+        is_nsfw: s.is_nsfw,
+        use_count: s.use_count,
+        added_ms: s.added_ms,
+      }));
+
+      sendJson(res, 200, {
+        ok: true,
+        summary: {
+          totalAll,
+          totalSafe: totalAll - totalNsfw,
+          totalNsfw,
+        },
+        filteredTotal,
+        page,
+        pageSize,
+        items: slice,
+      });
+      return;
+    }
+
+    if (pathname.startsWith("/api/webui/stickers/") && !pathname.includes("/image/")) {
+      const md5 = pathname.slice("/api/webui/stickers/".length).trim().toLowerCase();
+      const existing = this.db.getStickerByMd5(md5);
+      if (!existing) {
+        sendJson(res, 404, { ok: false, error: "表情包不存在" });
+        return;
+      }
+
+      if (method === "PUT") {
+        const body = await readBodyJson(req);
+        this.db.upsertSticker({
+          ...existing,
+          emotion_tags: String(body.emotion_tags ?? existing.emotion_tags).trim().slice(0, 160),
+          content_tags: String(body.content_tags ?? existing.content_tags).trim().slice(0, 260),
+          is_nsfw: body.is_nsfw ? 1 : 0,
+        });
+        sendJson(res, 200, { ok: true, sticker: this.db.getStickerByMd5(md5) });
+        return;
+      }
+
+      if (method === "DELETE") {
+        this.db.db.prepare(`DELETE FROM stickers WHERE md5 = ?`).run(md5);
+        const fp = path.resolve(existing.file_path);
+        const rel = path.relative(this.stickersDir, fp);
+        if (!rel.startsWith("..") && !path.isAbsolute(rel) && fs.existsSync(fp)) {
+          fs.rmSync(fp, { force: true });
+        }
+        sendJson(res, 200, { ok: true, deleted: md5 });
+        return;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6B. AI 绘画作品画廊与双引擎状态
+    // -----------------------------------------------------------------------
+    if (method === "GET" && pathname.startsWith("/api/webui/drawings/image/")) {
+      const genId = pathname.slice("/api/webui/drawings/image/".length).trim();
+      const row = this.db.getGeneratedImageById(genId);
+      if (!row || !fs.existsSync(row.file_path)) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const ext = path.extname(row.file_path);
+      res.writeHead(200, {
+        "Content-Type": guessImageMime(ext),
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(fs.readFileSync(row.file_path));
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/webui/drawings") {
+      const backendHealth = this.drawingMgr
+        ? await this.drawingMgr.checkLocalBackendHealth(cfg)
+        : { provider: cfg.drawing.provider, isLocal: false, healthy: true };
+      const fallbacks = this.drawingMgr ? this.drawingMgr.getPublicFallbacks() : [];
+      const items = this.db.listGeneratedImages(60).map((g) => ({
+        gen_id: g.gen_id,
+        scope_key: g.scope_key,
+        sender_id: g.sender_id,
+        provider: g.provider,
+        prompt: g.prompt,
+        created_ms: g.created_ms,
+      }));
+      sendJson(res, 200, {
+        ok: true,
+        backend: this.driver.backend ?? "agy",
+        drawingConfig: cfg.drawing,
+        backendStatus: backendHealth,
+        fallbacks,
+        items,
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/webui/drawings/fallbacks") {
+      sendJson(res, 200, {
+        ok: true,
+        fallbacks: this.drawingMgr ? this.drawingMgr.getPublicFallbacks() : [],
+      });
+      return;
+    }
+
+    if (method === "PUT" && pathname === "/api/webui/drawings/fallbacks") {
+      if (!this.drawingMgr) {
+        sendJson(res, 500, { ok: false, error: "绘画管理器未初始化" });
+        return;
+      }
+      const body = await readBodyJson(req);
+      if (!Array.isArray(body.entries)) {
+        sendJson(res, 400, { ok: false, error: "参数错误：entries 必须为数组" });
+        return;
+      }
+      const saved = this.drawingMgr.saveFallbacksFromWebUi(
+        body.entries as Parameters<typeof this.drawingMgr.saveFallbacksFromWebUi>[0],
+      );
+      sendJson(res, 200, { ok: true, fallbacks: saved });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/drawings/fallbacks/test") {
+      if (!this.drawingMgr) {
+        sendJson(res, 500, { ok: false, error: "绘画管理器未初始化" });
+        return;
+      }
+      const body = await readBodyJson(req);
+      const id = String(body.id ?? "").trim();
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: "缺少通道 id" });
+        return;
+      }
+      const testRes = await this.drawingMgr.testFallbackConnectivity(id);
+      sendJson(res, 200, testRes);
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Grok 隧道热讯、定时闹钟与系统日志
+    // -----------------------------------------------------------------------
+    if (method === "GET" && pathname === "/api/webui/ops") {
+      const grokHealth = cfg.grok_sync.enabled
+        ? await this.checkExternalHealth(cfg.grok_sync.bridge_health_url)
+        : { ok: false, detail: undefined };
+
+      const todayStr = new Date().toLocaleDateString("sv-SE");
+      const todayNewsPath = path.join(this.memoryRoot, "public", "surfing", `${todayStr}.md`);
+      const indexPath = path.join(this.memoryRoot, "public", "surfing", "today_index.md");
+
+      const daemonLogPath = path.join(this.rootDir, "logs", "daemon.log");
+      let logTail = "";
+      if (fs.existsSync(daemonLogPath)) {
+        const raw = fs.readFileSync(daemonLogPath, "utf8");
+        logTail = raw.split(/\r?\n/).slice(-80).join("\n");
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        grok: {
+          enabled: cfg.grok_sync.enabled,
+          healthy: grokHealth.ok,
+          detail: grokHealth.detail ?? null,
+          mcpUrl: grokHealth.detail?.public_url
+            ? `${String(grokHealth.detail.public_url)}/mcp`
+            : "",
+          dashboardEditUrl: "https://grok.com/dashboard/plugins/mcp?mcp=17313359&from=plugins",
+          todayIndex: fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8") : "",
+          todayDigest: fs.existsSync(todayNewsPath) ? fs.readFileSync(todayNewsPath, "utf8") : "",
+        },
+        alarms: this.db.listPendingAlarms(),
+        socialRequests: this.db.listSocialRequests("pending", 30),
+        extensions: this.extensionRegistry ? this.extensionRegistry.listExtensions() : [],
+        logTail,
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/ops/social-requests/handle") {
+      if (!this.qqMcp) {
+        sendJson(res, 500, { ok: false, error: "QQ MCP 服务未挂载" });
+        return;
+      }
+      const body = await readBodyJson(req);
+      const reqId = String(body.reqId ?? "").trim();
+      if (!reqId || typeof body.approve !== "boolean") {
+        sendJson(res, 400, { ok: false, error: "缺少 reqId 或布尔值 approve" });
+        return;
+      }
+      const result = await this.qqMcp.executeSocialRequestDecision({
+        reqId,
+        approve: body.approve,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+      });
+      sendJson(res, result.ok ? 200 : 400, {
+        ok: result.ok,
+        message: result.text,
+        ...(result.ok ? {} : { error: result.text }),
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/ops/extensions/reload") {
+      const list = this.extensionRegistry ? this.extensionRegistry.reload() : [];
+      this.activityBus.push({
+        kind: "config",
+        summary: `已热重载 extensions/ 扩展目录（共 ${list.length} 个扩展）`,
+      });
+      sendJson(res, 200, { ok: true, extensions: list });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/ops/sync-grok") {
+      await this.grokSync.forceSyncNow();
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (method === "DELETE" && pathname.startsWith("/api/webui/ops/alarms/")) {
+      const alarmId = pathname.slice("/api/webui/ops/alarms/".length).trim();
+      const resDel = this.db.db
+        .prepare(`UPDATE alarms SET status = 'cancelled' WHERE alarm_id = ? AND status = 'pending'`)
+        .run(alarmId);
+      sendJson(res, 200, { ok: Number(resDel.changes) > 0 });
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, error: `Unknown WebUI route: ${method} ${pathname}` });
+  }
+}

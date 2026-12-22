@@ -1,0 +1,968 @@
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { scopeToSafeDir } from "../config.ts";
+import { detectValidImageBufferExt } from "../drawing/image-provider.ts";
+
+export type SandboxLanguage = "javascript" | "typescript" | "python";
+
+export interface SandboxInputMedia {
+  mediaId: string;
+  localPath: string;
+}
+
+export interface RunSandboxScriptOptions {
+  scopeKey: string;
+  language: SandboxLanguage;
+  code: string;
+  timeoutMs: number;
+  maxMediaBytes: number;
+  inputMedia?: SandboxInputMedia[];
+  extraReadRoots?: string[];
+  extraEnv?: Record<string, string>;
+  pythonBin?: string;
+  nodeBin?: string;
+  signal?: AbortSignal;
+  isCancelled?: () => boolean;
+}
+
+export interface SandboxGeneratedFile {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  ext?: string;
+}
+
+export interface RunSandboxScriptResult {
+  ok: boolean;
+  timedOut: boolean;
+  cancelled: boolean;
+  exitCode: number | null;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  runDir: string;
+  generatedImages: SandboxGeneratedFile[];
+  otherFiles: SandboxGeneratedFile[];
+  error?: string;
+}
+
+const MAX_OUTPUT_BYTES = 16 * 1024;
+const MAX_CODE_CHARS = 48 * 1024;
+const RUN_DIR_TTL_MS = 2 * 60 * 60 * 1000;
+const GC_MIN_INTERVAL_MS = 5 * 60 * 1000;
+
+const INTERNAL_RUN_FILES = new Set([
+  "_user_script.js",
+  "_user_script.ts",
+  "_user_script.py",
+  "package.json",
+]);
+
+const NODE_LOCKDOWN_CJS = `"use strict";
+// 1. Eagerly initialize stdio pipes before locking down net.Socket
+void process.stdout;
+void process.stderr;
+void process.stdin;
+
+const Module = require("node:module");
+const fs = require("node:fs");
+const net = require("node:net");
+const tls = require("node:tls");
+const http = require("node:http");
+const https = require("node:https");
+const http2 = require("node:http2");
+const dgram = require("node:dgram");
+const dns = require("node:dns");
+const dnsPromises = require("node:dns/promises");
+
+const denyNet = () => {
+  throw new Error("Sandbox security policy: network access is disabled");
+};
+const denyLink = () => {
+  throw new Error("Sandbox security policy: symlink/hardlink creation is disabled");
+};
+
+// 2. Disable all socket / HTTP / DNS / TLS primitives at prototype & export level
+net.Socket.prototype.connect = denyNet;
+net.Server.prototype.listen = denyNet;
+net.connect = denyNet;
+net.createConnection = denyNet;
+net.createServer = denyNet;
+tls.connect = denyNet;
+tls.createServer = denyNet;
+tls.TLSSocket.prototype.connect = denyNet;
+http.request = denyNet;
+http.get = denyNet;
+http.createServer = denyNet;
+https.request = denyNet;
+https.get = denyNet;
+https.createServer = denyNet;
+http2.connect = denyNet;
+http2.createServer = denyNet;
+http2.createSecureServer = denyNet;
+dgram.createSocket = denyNet;
+for (const mod of [dns, dnsPromises]) {
+  for (const k of Object.getOwnPropertyNames(mod)) {
+    if (typeof mod[k] === "function") {
+      try { mod[k] = denyNet; } catch {}
+    }
+  }
+}
+
+// 3. Disable symlink & hardlink creation inside sandbox
+for (const fn of ["symlink", "symlinkSync", "link", "linkSync"]) {
+  try { fs[fn] = denyLink; } catch {}
+}
+if (fs.promises) {
+  for (const fn of ["symlink", "link"]) {
+    try { fs.promises[fn] = async () => denyLink(); } catch {}
+  }
+}
+
+try { Module.syncBuiltinESMExports(); } catch {}
+
+// 4. Block CJS require & ESM import of networking / process / inspector modules
+const BLOCKED_MODULES = new Set([
+  "net", "node:net",
+  "http", "node:http",
+  "https", "node:https",
+  "http2", "node:http2",
+  "tls", "node:tls",
+  "dgram", "node:dgram",
+  "dns", "node:dns",
+  "dns/promises", "node:dns/promises",
+  "inspector", "node:inspector",
+  "inspector/promises", "node:inspector/promises",
+  "child_process", "node:child_process",
+  "worker_threads", "node:worker_threads",
+  "cluster", "node:cluster",
+  "repl", "node:repl",
+  "wasi", "node:wasi",
+]);
+
+if (typeof Module.registerHooks === "function") {
+  Module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (BLOCKED_MODULES.has(String(specifier || ""))) {
+        throw new Error("Sandbox security policy: module '" + specifier + "' is disabled");
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
+
+const origLoad = Module._load;
+Object.defineProperty(Module, "_load", {
+  value: function patchedLoad(request, parent, isMain) {
+    const req = String(request || "");
+    if (BLOCKED_MODULES.has(req)) {
+      throw new Error("Sandbox security policy: module '" + req + "' is disabled");
+    }
+    return origLoad.call(this, request, parent, isMain);
+  },
+  writable: false,
+  configurable: false,
+});
+
+// 5. Disable global Web networking APIs
+for (const k of ["fetch", "WebSocket", "XMLHttpRequest", "EventSource"]) {
+  try {
+    Object.defineProperty(globalThis, k, {
+      value: denyNet,
+      writable: false,
+      configurable: false,
+    });
+  } catch {}
+}
+`;
+
+const PYTHON_BOOTSTRAP_PY = `import builtins
+import nt
+import os
+import sys
+
+def _main():
+    if len(sys.argv) < 2:
+        sys.stderr.write("Missing user script path\\n")
+        sys.exit(2)
+    user_script = os.path.realpath(sys.argv[1])
+    write_root = os.path.realpath(os.environ["SANDBOX_WRITE_DIR"])
+    media_root_raw = os.environ.get("SANDBOX_MEDIA_DIR", "").strip()
+    media_root = os.path.realpath(media_root_raw) if media_root_raw and os.path.exists(media_root_raw) else ""
+    extra_roots_raw = os.environ.get("SANDBOX_EXTRA_READ_DIRS", "").strip()
+    extra_roots = tuple(
+        os.path.realpath(p)
+        for p in (extra_roots_raw.split(os.pathsep) if extra_roots_raw else [])
+        if p and os.path.exists(p)
+    )
+    fonts_root = os.path.realpath(os.path.join(os.environ.get("WINDIR", r"C:\\Windows"), "Fonts"))
+    py_prefix = os.path.realpath(sys.prefix)
+    py_base_prefix = os.path.realpath(sys.base_prefix)
+
+    # Pre-import safe stdlib, MIME table, Pillow image codecs, and numpy before activating lockdown
+    try:
+        import math, random, statistics, json, re, datetime, collections, itertools, functools
+        import decimal, fractions, csv, io, base64, hashlib, logging, traceback, pathlib, zipfile, shutil, tempfile
+        import mimetypes, uuid, xml.etree.ElementTree
+        mimetypes._mimetypes_read_windows_registry = None
+        mimetypes.init(files=[])
+        uuid._iphlpapi = None
+        uuid._netbios = None
+        shutil.which = lambda *a, **kw: None
+        _tmp_sub = os.path.join(write_root, "_tmp")
+        os.makedirs(_tmp_sub, exist_ok=True)
+        tempfile.tempdir = _tmp_sub
+        import PIL.Image, PIL.ImageDraw, PIL.ImageFont, PIL.ImageFilter, PIL.ImageOps, PIL.ImageSequence
+        PIL.Image.init()
+        import numpy
+    except Exception:
+        pass
+
+    for k in ("SANDBOX_WRITE_DIR", "SANDBOX_MEDIA_DIR", "SANDBOX_EXTRA_READ_DIRS"):
+        os.environ.pop(k, None)
+
+    BLOCKED_MODS = (
+        "ctypes", "_ctypes", "cffi", "_cffi_backend",
+        "socket", "_socket", "ssl", "_ssl", "_overlapped",
+        "subprocess", "_winapi", "msvcrt", "winreg", "mmap",
+        "multiprocessing", "_multiprocessing", "concurrent.futures.process",
+        "urllib.request", "http.client", "http.server", "ftplib", "smtplib",
+        "poplib", "imaplib", "telnetlib", "xmlrpc", "webbrowser",
+        "sqlite3", "_sqlite3", "pty", "tty", "pdb", "bdb",
+        "_testcapi", "_testinternalcapi", "_tkinter", "tkinter", "winsound", "_msi",
+    )
+    for m in BLOCKED_MODS:
+        existing = sys.modules.get(m)
+        if existing is not None:
+            try:
+                existing.__dict__.clear()
+            except Exception:
+                pass
+        sys.modules[m] = None
+
+    BLOCKED_IMPORT_SET = frozenset(BLOCKED_MODS)
+    BLOCKED_BIN_PREFIXES = (
+        "_ctypes", "_socket", "_ssl", "_sqlite3", "_overlapped",
+        "_multiprocessing", "_msi", "winsound", "_tkinter", "_testcapi", "_testinternalcapi",
+    )
+
+    def _norm_prefix(p):
+        rp = os.path.normcase(os.path.realpath(p))
+        return rp if rp.endswith(os.sep) else rp + os.sep
+
+    WRITE_PREFIX = _norm_prefix(write_root)
+    WRITE_EXACT = os.path.normcase(write_root)
+    READ_PREFIXES = tuple(
+        _norm_prefix(p)
+        for p in (write_root, media_root, fonts_root, py_prefix, py_base_prefix, *extra_roots)
+        if p
+    )
+    READ_EXACTS = tuple(
+        os.path.normcase(p)
+        for p in (write_root, media_root, fonts_root, py_prefix, py_base_prefix, user_script, *extra_roots)
+        if p
+    )
+
+    REALPATH = os.path.realpath
+    ABSPATH = os.path.abspath
+    NORMCASE = os.path.normcase
+    BASENAME = os.path.basename
+    FSDECODE = os.fsdecode
+    ISINSTANCE = isinstance
+    INT_TYPE = int
+    STR_BYTES = (str, bytes, os.PathLike)
+    IMPORT_ERR = builtins.ImportError
+
+    def _is_read_allowed(raw_path):
+        if ISINSTANCE(raw_path, INT_TYPE) or not ISINSTANCE(raw_path, STR_BYTES):
+            return False
+        s = FSDECODE(raw_path)
+        if not s or s.startswith("\\\\\\\\"):
+            return False
+        rp = NORMCASE(REALPATH(ABSPATH(s)))
+        base = BASENAME(rp)
+        if base.endswith((".pyd", ".dll")) and base.startswith(BLOCKED_BIN_PREFIXES):
+            return False
+        if rp in READ_EXACTS:
+            return True
+        for pref in READ_PREFIXES:
+            if rp.startswith(pref):
+                return True
+        return False
+
+    def _is_write_allowed(raw_path):
+        if ISINSTANCE(raw_path, INT_TYPE) or not ISINSTANCE(raw_path, STR_BYTES):
+            return False
+        s = FSDECODE(raw_path)
+        if not s or s.startswith("\\\\\\\\"):
+            return False
+        rp = NORMCASE(REALPATH(ABSPATH(s)))
+        return rp == WRITE_EXACT or rp.startswith(WRITE_PREFIX)
+
+    WRITE_FLAGS = (
+        getattr(os, "O_WRONLY", 1)
+        | getattr(os, "O_RDWR", 2)
+        | getattr(os, "O_APPEND", 8)
+        | getattr(os, "O_CREAT", 256)
+        | getattr(os, "O_TRUNC", 512)
+    )
+
+    _orig_stat = nt.stat
+    _orig_lstat = nt.lstat
+    _orig_access = nt.access
+    _orig_open = nt.open
+
+    def _safe_stat(p, *a, **kw):
+        if kw.get("dir_fd") is not None or not _is_read_allowed(p):
+            raise PermissionError("Sandbox security policy: stat denied")
+        return _orig_stat(p)
+
+    def _safe_lstat(p, *a, **kw):
+        if kw.get("dir_fd") is not None or not _is_read_allowed(p):
+            raise PermissionError("Sandbox security policy: lstat denied")
+        return _orig_lstat(p)
+
+    def _safe_access(p, mode, *a, **kw):
+        if kw.get("dir_fd") is not None or not _is_read_allowed(p):
+            return False
+        return _orig_access(p, mode)
+
+    def _safe_open(p, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None or not ISINSTANCE(flags, INT_TYPE):
+            raise PermissionError("Sandbox security policy: open denied")
+        if flags & WRITE_FLAGS:
+            if not _is_write_allowed(p):
+                raise PermissionError("Sandbox security policy: write denied")
+        else:
+            if not _is_read_allowed(p):
+                raise PermissionError("Sandbox security policy: read denied")
+        return _orig_open(p, flags, mode)
+
+    def _denied_fn(*a, **kw):
+        raise PermissionError("Sandbox security policy: operation disabled")
+
+    for mod in (os, nt):
+        try:
+            mod.stat = _safe_stat
+            mod.lstat = _safe_lstat
+            mod.access = _safe_access
+            mod.open = _safe_open
+        except Exception:
+            pass
+        for fn_name in (
+            "system", "popen", "startfile", "kill", "link", "symlink", "chown", "chmod",
+            "spawnl", "spawnle", "spawnv", "spawnve", "execl", "execle", "execlp", "execv", "execve", "execvp",
+            "_isdir", "_path_exists", "_path_isfile", "_path_isdir", "_path_islink",
+        ):
+            if hasattr(mod, fn_name):
+                if fn_name.startswith("_path_") or fn_name == "_isdir":
+                    orig_helper = getattr(mod, fn_name)
+                    def _make_safe_helper(fn):
+                        def _wrapped(p):
+                            if not _is_read_allowed(p):
+                                return False
+                            return fn(p)
+                        return _wrapped
+                    try:
+                        setattr(mod, fn_name, _make_safe_helper(orig_helper))
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        setattr(mod, fn_name, _denied_fn)
+                    except Exception:
+                        pass
+    BLOCKED_EVENT_PREFIXES = (
+        "socket.", "urllib.", "http.", "ftplib.", "smtplib.", "poplib.", "imaplib.", "telnetlib.",
+        "subprocess.", "ctypes.", "winreg.", "msvcrt.", "sqlite3.", "webbrowser.", "pdb.", "mmap.",
+        "os.system", "os.popen", "os.spawn", "os.exec", "os.startfile", "os.kill",
+        "os.link", "os.symlink", "os.chmod", "os.chown", "os.putenv", "os.unsetenv",
+        "gc.get_objects", "gc.get_referrers", "gc.get_referents", "sys._current_frames",
+        "cpython.PyEval_SetProfile", "cpython.PyEval_SetTrace", "sys.settrace", "sys.setprofile",
+        "cpython._PyImport_LoadDynamicModuleWithSpec", "imp.load_dynamic",
+    )
+
+    def _audit_hook(event, args):
+        if event == "import":
+            mod_name = str(args[0] or "")
+            root_mod = mod_name.split(".", 1)[0]
+            if mod_name in BLOCKED_IMPORT_SET or root_mod in BLOCKED_IMPORT_SET:
+                raise IMPORT_ERR(f"Sandbox security policy: import of '{mod_name}' is disabled")
+            return
+        if event == "open":
+            path_arg, mode_arg, flags_arg = args[0], args[1], args[2]
+            is_write = False
+            if ISINSTANCE(mode_arg, str) and any(c in mode_arg for c in ("w", "a", "x", "+")):
+                is_write = True
+            if ISINSTANCE(flags_arg, INT_TYPE) and (flags_arg & WRITE_FLAGS):
+                is_write = True
+            if is_write:
+                if not _is_write_allowed(path_arg):
+                    raise PermissionError("Sandbox security policy: write denied")
+            else:
+                if not _is_read_allowed(path_arg):
+                    raise PermissionError("Sandbox security policy: read denied")
+            return
+        if event in ("os.listdir", "os.scandir"):
+            p = args[0] if args else "."
+            if p is None:
+                p = "."
+            if not _is_read_allowed(p):
+                raise PermissionError("Sandbox security policy: directory listing denied")
+            return
+        if event in ("os.mkdir", "os.remove", "os.rmdir", "os.truncate", "shutil.rmtree"):
+            p = args[0] if args else ""
+            if not _is_write_allowed(p):
+                raise PermissionError("Sandbox security policy: mutation outside sandbox denied")
+            return
+        if event == "os.rename":
+            if not _is_write_allowed(args[0]) or not _is_write_allowed(args[1]):
+                raise PermissionError("Sandbox security policy: rename outside sandbox denied")
+            return
+        if event == "os.chdir":
+            p = args[0] if args else ""
+            if not _is_write_allowed(p):
+                raise PermissionError("Sandbox security policy: chdir outside sandbox denied")
+            return
+        for pref in BLOCKED_EVENT_PREFIXES:
+            if event == pref or event.startswith(pref):
+                raise PermissionError(f"Sandbox security policy: '{event}' is disabled")
+
+    os.chdir(write_root)
+    sys.argv = [user_script] + sys.argv[2:]
+    with builtins.open(user_script, "rb") as f:
+        code_bytes = f.read()
+    compiled = compile(code_bytes, user_script, "exec")
+
+    # Install unremovable CPython audit hook right before executing user code
+    sys.addaudithook(_audit_hook)
+
+    g = {"__name__": "__main__", "__file__": user_script, "__builtins__": builtins}
+    exec(compiled, g, g)
+
+_main()
+`;
+
+export function normalizeSandboxLanguage(raw: unknown): SandboxLanguage | null {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "javascript" || s === "js" || s === "node") return "javascript";
+  if (s === "typescript" || s === "ts") return "typescript";
+  if (s === "python" || s === "py" || s === "python3") return "python";
+  return null;
+}
+
+function killProcessTree(pid: number | undefined): void {
+  if (!pid || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.unref();
+    } catch {
+      /* ignore */
+    }
+  } else {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function ensureFileWithContent(filePath: string, content: string): string {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  let needsWrite = true;
+  if (fs.existsSync(filePath)) {
+    try {
+      const cur = fs.readFileSync(filePath, "utf8");
+      if (cur === content) needsWrite = false;
+    } catch {
+      needsWrite = true;
+    }
+  }
+  if (needsWrite) {
+    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, content, "utf8");
+    fs.renameSync(tmp, filePath);
+  }
+  return fs.realpathSync(filePath);
+}
+
+export class ScriptSandboxRunner {
+  readonly rootDir: string;
+  readonly agentHomeDir: string;
+  readonly sandboxRootDir: string;
+  readonly runtimeHelpersDir: string;
+  private lastGcMs = 0;
+
+  constructor(opts: { rootDir: string; agentHomeDir?: string; stateDir?: string }) {
+    this.rootDir = path.resolve(opts.rootDir);
+    this.agentHomeDir = opts.agentHomeDir
+      ? path.resolve(opts.agentHomeDir)
+      : path.join(this.rootDir, "agent-home");
+    this.sandboxRootDir = path.join(this.agentHomeDir, "script_sandbox");
+    const baseStateDir = opts.stateDir
+      ? path.resolve(opts.stateDir)
+      : path.join(this.rootDir, "data", "state");
+    this.runtimeHelpersDir = path.join(baseStateDir, "sandbox_runtime");
+    fs.mkdirSync(this.sandboxRootDir, { recursive: true });
+    fs.mkdirSync(this.runtimeHelpersDir, { recursive: true });
+  }
+
+  getScopeSandboxRoot(scopeKey: string): string {
+    return path.join(this.sandboxRootDir, scopeToSafeDir(scopeKey));
+  }
+
+  private resolveNodeBin(override?: string): string {
+    if (override && fs.existsSync(override)) return fs.realpathSync(override);
+    if (path.basename(process.execPath).toLowerCase().startsWith("node")) {
+      return process.execPath;
+    }
+    const bundled = path.join(this.rootDir, "runtime", "node", "node.exe");
+    if (fs.existsSync(bundled)) return fs.realpathSync(bundled);
+    return process.execPath;
+  }
+
+  private maybeCleanupExpiredRuns(): void {
+    const now = Date.now();
+    if (now - this.lastGcMs < GC_MIN_INTERVAL_MS) return;
+    this.lastGcMs = now;
+    try {
+      if (!fs.existsSync(this.sandboxRootDir)) return;
+      for (const scopeEntry of fs.readdirSync(this.sandboxRootDir, { withFileTypes: true })) {
+        if (!scopeEntry.isDirectory()) continue;
+        const scopePath = path.join(this.sandboxRootDir, scopeEntry.name);
+        for (const runEntry of fs.readdirSync(scopePath, { withFileTypes: true })) {
+          if (!runEntry.isDirectory() || !runEntry.name.startsWith("run_")) continue;
+          const runPath = path.join(scopePath, runEntry.name);
+          try {
+            const st = fs.statSync(runPath);
+            if (now - st.mtimeMs > RUN_DIR_TTL_MS) {
+              fs.rmSync(runPath, { recursive: true, force: true });
+            }
+          } catch {
+            /* ignore concurrent delete */
+          }
+        }
+      }
+    } catch {
+      /* ignore GC errors */
+    }
+  }
+
+  async run(opts: RunSandboxScriptOptions): Promise<RunSandboxScriptResult> {
+    const startedMs = Date.now();
+    const code = String(opts.code ?? "");
+    if (!code.trim()) {
+      return {
+        ok: false,
+        timedOut: false,
+        cancelled: false,
+        exitCode: null,
+        durationMs: 0,
+        stdout: "",
+        stderr: "",
+        runDir: "",
+        generatedImages: [],
+        otherFiles: [],
+        error: "脚本代码 code 不能为空",
+      };
+    }
+    if (code.length > MAX_CODE_CHARS) {
+      return {
+        ok: false,
+        timedOut: false,
+        cancelled: false,
+        exitCode: null,
+        durationMs: 0,
+        stdout: "",
+        stderr: "",
+        runDir: "",
+        generatedImages: [],
+        otherFiles: [],
+        error: `脚本代码过长（上限 ${MAX_CODE_CHARS} 字符）`,
+      };
+    }
+
+    this.maybeCleanupExpiredRuns();
+
+    const safeScope = scopeToSafeDir(opts.scopeKey);
+    const scopeRoot = path.join(this.sandboxRootDir, safeScope);
+    const runId = `run_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+    const runDir = path.join(scopeRoot, runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const realRunDir = fs.realpathSync(runDir);
+
+    const scopeMediaDir = path.join(this.agentHomeDir, "media_cache", safeScope);
+    const realScopeMediaDir = fs.existsSync(scopeMediaDir) ? fs.realpathSync(scopeMediaDir) : "";
+
+    const inputMap: Record<string, string> = {};
+    const inputPaths: string[] = [];
+    for (const item of opts.inputMedia ?? []) {
+      if (!item.localPath || !fs.existsSync(item.localPath)) continue;
+      const rp = fs.realpathSync(item.localPath);
+      // 物理隔离二次复核：输入媒体文件必须真实归属当前会话 media_cache/<safeScope> 或当前 script_sandbox/<safeScope>
+      const allowedInputRoots = [realScopeMediaDir, fs.realpathSync(scopeRoot)].filter(Boolean);
+      const inside = allowedInputRoots.some((root) => {
+        const rel = path.relative(root, rp);
+        return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+      });
+      if (inside) {
+        inputMap[item.mediaId] = rp;
+        inputPaths.push(rp);
+      }
+    }
+
+    const realExtraReadRoots: string[] = [];
+    for (const r of opts.extraReadRoots ?? []) {
+      if (r && fs.existsSync(r)) {
+        try {
+          realExtraReadRoots.push(fs.realpathSync(r));
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    const cleanEnv: Record<string, string> = {
+      ...(opts.extraEnv ?? {}),
+      SystemRoot: sysRoot,
+      WINDIR: process.env.WINDIR || sysRoot,
+      SYSTEMDRIVE: process.env.SYSTEMDRIVE || "C:",
+      COMSPEC: process.env.COMSPEC || path.join(sysRoot, "System32", "cmd.exe"),
+      PATH: path.join(sysRoot, "System32"),
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      HOMEDRIVE: "C:",
+      HOMEPATH: "\\sandbox",
+      HOME: realRunDir,
+      USERPROFILE: realRunDir,
+      APPDATA: realRunDir,
+      LOCALAPPDATA: realRunDir,
+      USERNAME: "sandbox",
+      USERDOMAIN: "SANDBOX",
+      COMPUTERNAME: "SANDBOX",
+      LOGONSERVER: "\\\\SANDBOX",
+      TEMP: realRunDir,
+      TMP: realRunDir,
+      OUTPUT_DIR: realRunDir,
+      INPUT_FILES_JSON: JSON.stringify(inputMap),
+      INPUT_FILE_PATHS_JSON: JSON.stringify(inputPaths),
+      NO_COLOR: "1",
+      PYTHONUTF8: "1",
+      PYTHONIOENCODING: "utf-8",
+      PYTHONDONTWRITEBYTECODE: "1",
+    };
+
+    let cmd: string;
+    let cmdArgs: string[];
+
+    if (opts.language === "javascript" || opts.language === "typescript") {
+      const nodeBin = this.resolveNodeBin(opts.nodeBin);
+      const lockdownPath = ensureFileWithContent(
+        path.join(this.runtimeHelpersDir, "node_lockdown.cjs"),
+        NODE_LOCKDOWN_CJS,
+      );
+      // 写入局部空 package.json，阻止 Node 向上遍历宿主工程 package.json
+      fs.writeFileSync(path.join(realRunDir, "package.json"), "{}", "utf8");
+      const ext = opts.language === "typescript" ? "ts" : "js";
+      const scriptFile = path.join(realRunDir, `_user_script.${ext}`);
+      fs.writeFileSync(scriptFile, code, "utf8");
+
+      cmd = nodeBin;
+      cmdArgs = [
+        "--permission",
+        "--no-warnings",
+        "--no-addons",
+        "--max-old-space-size=256",
+        `--allow-fs-read=${realRunDir}`,
+        `--allow-fs-read=${lockdownPath}`,
+        ...(realScopeMediaDir ? [`--allow-fs-read=${realScopeMediaDir}`] : []),
+        ...realExtraReadRoots.map((r) => `--allow-fs-read=${r}`),
+        `--allow-fs-write=${realRunDir}`,
+        `--require=${lockdownPath}`,
+        scriptFile,
+      ];
+    } else {
+      const pyBinRaw = String(opts.pythonBin ?? "").trim();
+      if (!pyBinRaw || !fs.existsSync(pyBinRaw)) {
+        return {
+          ok: false,
+          timedOut: false,
+          cancelled: false,
+          exitCode: null,
+          durationMs: Date.now() - startedMs,
+          stdout: "",
+          stderr: "",
+          runDir: realRunDir,
+          generatedImages: [],
+          otherFiles: [],
+          error: `Python 解释器未找到（配置路径: "${pyBinRaw || "未配置"}"），可改用 javascript 或 typescript 语言执行`,
+        };
+      }
+      const pyBin = fs.realpathSync(pyBinRaw);
+      const bootstrapPath = ensureFileWithContent(
+        path.join(this.runtimeHelpersDir, "python_bootstrap.py"),
+        PYTHON_BOOTSTRAP_PY,
+      );
+      const scriptFile = path.join(realRunDir, "_user_script.py");
+      fs.writeFileSync(scriptFile, code, "utf8");
+
+      cleanEnv.SANDBOX_WRITE_DIR = realRunDir;
+      if (realScopeMediaDir) {
+        cleanEnv.SANDBOX_MEDIA_DIR = realScopeMediaDir;
+      }
+      if (realExtraReadRoots.length > 0) {
+        cleanEnv.SANDBOX_EXTRA_READ_DIRS = realExtraReadRoots.join(path.delimiter);
+      }
+
+      cmd = pyBin;
+      cmdArgs = ["-I", "-B", "-X", "utf8", bootstrapPath, scriptFile];
+    }
+
+    const timeoutMs = Math.max(1000, Math.min(60_000, Math.floor(opts.timeoutMs || 15_000)));
+
+    const execOutcome = await new Promise<{
+      exitCode: number | null;
+      stdout: string;
+      stderr: string;
+      timedOut: boolean;
+      cancelled: boolean;
+      spawnError?: string;
+    }>((resolve) => {
+      let stdoutBuf = Buffer.alloc(0);
+      let stderrBuf = Buffer.alloc(0);
+      let stdoutTruncated = false;
+      let stderrTruncated = false;
+      let timedOut = false;
+      let cancelled = false;
+      let settled = false;
+
+      const child = spawn(cmd, cmdArgs, {
+        cwd: realRunDir,
+        env: cleanEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      const finish = (exitCode: number | null, spawnError?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (cancelPoll) clearInterval(cancelPoll);
+        opts.signal?.removeEventListener("abort", onAbort);
+
+        let stdout = stdoutBuf.toString("utf8");
+        let stderr = stderrBuf.toString("utf8");
+        if (stdoutTruncated) stdout += "\n...[stdout 已截断，超过 16KB 上限]";
+        if (stderrTruncated) stderr += "\n...[stderr 已截断，超过 16KB 上限]";
+        resolve({ exitCode, stdout, stderr, timedOut, cancelled, spawnError });
+      };
+
+      const terminateNow = (reason: "timeout" | "cancel") => {
+        if (settled) return;
+        if (reason === "timeout") timedOut = true;
+        else cancelled = true;
+        killProcessTree(child.pid);
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
+        // 保底 400ms 后强制收尾，防止句柄残留阻塞事件循环
+        setTimeout(() => finish(null), 400).unref();
+      };
+
+      const onAbort = () => terminateNow("cancel");
+      if (opts.signal?.aborted || opts.isCancelled?.()) {
+        terminateNow("cancel");
+        return;
+      }
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+      const timer = setTimeout(() => terminateNow("timeout"), timeoutMs);
+      timer.unref();
+
+      const cancelPoll = opts.isCancelled
+        ? setInterval(() => {
+            if (opts.isCancelled?.()) terminateNow("cancel");
+          }, 200)
+        : null;
+      cancelPoll?.unref();
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (stdoutBuf.length >= MAX_OUTPUT_BYTES) {
+          stdoutTruncated = true;
+          return;
+        }
+        const remain = MAX_OUTPUT_BYTES - stdoutBuf.length;
+        if (chunk.length > remain) {
+          stdoutBuf = Buffer.concat([stdoutBuf, chunk.subarray(0, remain)]);
+          stdoutTruncated = true;
+        } else {
+          stdoutBuf = Buffer.concat([stdoutBuf, chunk]);
+        }
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderrBuf.length >= MAX_OUTPUT_BYTES) {
+          stderrTruncated = true;
+          return;
+        }
+        const remain = MAX_OUTPUT_BYTES - stderrBuf.length;
+        if (chunk.length > remain) {
+          stderrBuf = Buffer.concat([stderrBuf, chunk.subarray(0, remain)]);
+          stderrTruncated = true;
+        } else {
+          stderrBuf = Buffer.concat([stderrBuf, chunk]);
+        }
+      });
+
+      child.on("error", (err) => {
+        finish(null, err.message);
+      });
+
+      child.on("close", (code) => {
+        finish(code);
+      });
+    });
+
+    const durationMs = Date.now() - startedMs;
+    const { generatedImages, otherFiles } = this.collectGeneratedArtifacts(
+      realRunDir,
+      opts.maxMediaBytes,
+    );
+
+    if (execOutcome.cancelled) {
+      return {
+        ok: false,
+        timedOut: false,
+        cancelled: true,
+        exitCode: execOutcome.exitCode,
+        durationMs,
+        stdout: execOutcome.stdout,
+        stderr: execOutcome.stderr,
+        runDir: realRunDir,
+        generatedImages: [],
+        otherFiles: [],
+        error: "当前轮次已取消，脚本已终止",
+      };
+    }
+
+    if (execOutcome.timedOut) {
+      return {
+        ok: false,
+        timedOut: true,
+        cancelled: false,
+        exitCode: execOutcome.exitCode,
+        durationMs,
+        stdout: execOutcome.stdout,
+        stderr: execOutcome.stderr,
+        runDir: realRunDir,
+        generatedImages,
+        otherFiles,
+        error: `脚本执行超时（超过 ${Math.round(timeoutMs / 1000)} 秒上限），已被沙箱强制终止`,
+      };
+    }
+
+    if (execOutcome.spawnError) {
+      return {
+        ok: false,
+        timedOut: false,
+        cancelled: false,
+        exitCode: null,
+        durationMs,
+        stdout: execOutcome.stdout,
+        stderr: execOutcome.stderr,
+        runDir: realRunDir,
+        generatedImages: [],
+        otherFiles: [],
+        error: `沙箱进程启动失败：${execOutcome.spawnError}`,
+      };
+    }
+
+    const ok = execOutcome.exitCode === 0;
+    return {
+      ok,
+      timedOut: false,
+      cancelled: false,
+      exitCode: execOutcome.exitCode,
+      durationMs,
+      stdout: execOutcome.stdout,
+      stderr: execOutcome.stderr,
+      runDir: realRunDir,
+      generatedImages,
+      otherFiles,
+      ...(ok ? {} : { error: `脚本退出码非零 (exitCode=${execOutcome.exitCode ?? "null"})` }),
+    };
+  }
+
+  private collectGeneratedArtifacts(
+    realRunDir: string,
+    maxMediaBytes: number,
+  ): { generatedImages: SandboxGeneratedFile[]; otherFiles: SandboxGeneratedFile[] } {
+    const generatedImages: SandboxGeneratedFile[] = [];
+    const otherFiles: SandboxGeneratedFile[] = [];
+    try {
+      const walk = (dir: string, depth: number) => {
+        if (depth > 1) return;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) continue;
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            if (entry.name !== "__pycache__") walk(full, depth + 1);
+            continue;
+          }
+          if (!entry.isFile()) continue;
+          if (depth === 0 && INTERNAL_RUN_FILES.has(entry.name)) continue;
+
+          const realFile = fs.realpathSync(full);
+          const rel = path.relative(realRunDir, realFile);
+          if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+
+          const st = fs.statSync(realFile);
+          if (st.size <= 0 || st.size > maxMediaBytes) continue;
+
+          // 仅读取头部 16 字节做快速图像魔数校验，避免大文本文件浪费内存
+          let header = Buffer.alloc(16);
+          let bytesRead = 0;
+          const fd = fs.openSync(realFile, "r");
+          try {
+            bytesRead = fs.readSync(fd, header, 0, 16, 0);
+          } finally {
+            fs.closeSync(fd);
+          }
+          header = header.subarray(0, bytesRead);
+          const imgExt = st.size > 16 ? detectValidImageBufferExt(header) : null;
+          if (imgExt && generatedImages.length < 6) {
+            generatedImages.push({
+              name: rel.replace(/\\/g, "/"),
+              path: realFile,
+              sizeBytes: st.size,
+              ext: imgExt,
+            });
+          } else if (!imgExt && otherFiles.length < 10) {
+            otherFiles.push({
+              name: rel.replace(/\\/g, "/"),
+              path: realFile,
+              sizeBytes: st.size,
+            });
+          }
+        }
+      };
+      walk(realRunDir, 0);
+    } catch {
+      /* ignore scan error */
+    }
+    return { generatedImages, otherFiles };
+  }
+}

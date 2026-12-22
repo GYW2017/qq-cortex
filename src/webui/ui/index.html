@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="botagy-csrf" content="__BOTAGY_CSRF_TOKEN__" />
+  <title>qq-cortex WebUI · 本地控制面板</title>
+  <link rel="stylesheet" href="/ui/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧导航栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">QC</div>
+        <div class="brand-meta">
+          <div class="brand-title" id="sidebarBotName">qq-cortex</div>
+          <div class="brand-sub">qq-cortex · Local</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="mainNav">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-icon">◈</span>
+          <span>总览与配额大盘</span>
+        </button>
+        <button class="nav-item" data-tab="chats">
+          <span class="nav-icon">💬</span>
+          <span>会话与轮次记录</span>
+        </button>
+        <button class="nav-item" data-tab="reviews">
+          <span class="nav-icon">◷</span>
+          <span>对话复盘</span>
+        </button>
+        <button class="nav-item" data-tab="config">
+          <span class="nav-icon">⚙</span>
+          <span>群聊策略与配置</span>
+          <span class="dirty-dot hidden" id="cfgDirtyDot"></span>
+        </button>
+        <button class="nav-item" data-tab="persona">
+          <span class="nav-icon">✦</span>
+          <span>人设与门控规则</span>
+        </button>
+        <button class="nav-item" data-tab="memory">
+          <span class="nav-icon">🗂</span>
+          <span>记忆与黑话中心</span>
+        </button>
+        <button class="nav-item" data-tab="stickers">
+          <span class="nav-icon">🖼</span>
+          <span>表情包图库</span>
+        </button>
+        <button class="nav-item" data-tab="drawings">
+          <span class="nav-icon">🎨</span>
+          <span>AI 绘画画廊</span>
+        </button>
+        <button class="nav-item" data-tab="ops">
+          <span class="nav-icon">📡</span>
+          <span>热讯、隧道与闹钟</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sse-status">
+          <span class="pulse-dot" id="sseDot"></span>
+          <span id="sseStatusText">实时流连接中...</span>
+        </div>
+        <div class="theme-row">
+          <button class="btn btn-ghost btn-sm" id="btnToggleTheme" title="切换明暗主题">切换明/暗主题</button>
+          <button class="btn btn-ghost btn-sm" id="btnGlobalRefresh" title="刷新当前页">刷新</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 主内容区 -->
+    <main class="main-area">
+      <!-- 顶部状态条 -->
+      <header class="topbar">
+        <div class="topbar-pills wrap" id="servicePills">
+          <span class="status-pill ok">Daemon :18790</span>
+          <span class="status-pill" id="pillSnowluma">SnowLuma WS</span>
+          <span class="status-pill" id="pillGate4b">4B 门控 :18791</span>
+          <span class="status-pill" id="pillGrok">Grok 桥接 :8766</span>
+        </div>
+        <div class="topbar-actions wrap">
+          <span class="model-badge" id="topActiveModel">正在读取模型…</span>
+          <span class="tag hidden" id="topCodexAvailability" role="status"></span>
+          <span class="tag tag-warn hidden" id="topRestartNotice" role="status"></span>
+          <label class="switch-wrap" title="关闭后机器人仅旁听归档，不向任何群或私聊发出消息">
+            <input type="checkbox" id="chkGlobalOutbound" checked />
+            <span class="switch-label" id="lblGlobalOutbound">全局发言已开启</span>
+          </label>
+        </div>
+      </header>
+
+      <!-- TAB 1: 总览大盘 -->
+      <section class="tab-panel active" id="tab-overview">
+        <template id="quotaWindowTemplate">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"></span>
+              <span class="tag hidden"></span>
+            </div>
+            <div class="big-num"></div>
+            <div class="progress-bar"><div class="progress-fill"></div></div>
+            <div class="card-foot"></div>
+          </div>
+        </template>
+        <div class="quota-grid">
+          <div id="ovQuotaWindows"></div>
+          <div class="card">
+            <div class="card-head wrap">
+              <span class="card-title" id="ovAccountTitle">后端状态</span>
+              <button class="btn btn-ghost btn-xs" id="btnPollQuota">刷新额度</button>
+            </div>
+            <div class="big-num" id="ovAccountValue">--</div>
+            <div class="text-sm" id="ovAccountDetail"></div>
+            <div class="card-foot" id="ovUptimeInfo"></div>
+          </div>
+        </div>
+
+        <div class="grid-4 mt-16">
+          <div class="stat-box">
+            <div class="stat-label">24h 消息 / 历史归档</div>
+            <div class="stat-val" id="stMsgs">0 / 0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">24h 自身发言条数</div>
+            <div class="stat-val" id="stSelfSent">0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">活跃会话 / 记忆文件</div>
+            <div class="stat-val" id="stSessionsMem">0 / 0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">表情包库 (安全 / 限制级)</div>
+            <div class="stat-val" id="stStickers">0 (0 / 0)</div>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <span class="card-title">实时动态、4B 门控打分与轮次记录 (SSE Live)</span>
+            <div class="row-gap-8">
+              <select id="selLiveFilter" class="input input-sm">
+                <option value="all">全部事件</option>
+                <option value="outbound">仅看自身发言</option>
+                <option value="turn_done">仅看对话轮次</option>
+                <option value="gate4b">仅看 4B 注意力门控打分</option>
+                <option value="inbound">仅看入站消息</option>
+              </select>
+              <button class="btn btn-ghost btn-xs" id="btnClearLive">清空视图</button>
+            </div>
+          </div>
+          <div class="live-feed" id="overviewLiveFeed"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: 会话与轮次记录 -->
+      <section class="tab-panel" id="tab-chats">
+        <div class="chats-layout">
+          <div class="card chats-list-pane">
+            <div class="card-head wrap">
+              <span class="card-title">会话列表</span>
+              <input type="text" id="inpChatSearch" class="input input-sm" placeholder="搜群号/群名/QQ..." />
+            </div>
+            <div class="chat-filter-tabs" id="chatScopeFilterTabs">
+              <button type="button" class="pill active" data-scope-filter="all">全部</button>
+              <button type="button" class="pill" data-scope-filter="group">群聊</button>
+              <button type="button" class="pill" data-scope-filter="private">私聊</button>
+            </div>
+            <div class="chat-scope-list" id="chatScopeList"></div>
+          </div>
+
+          <div class="card chat-center-pane">
+            <div class="card-head wrap">
+              <div>
+                <div class="card-title" id="chatActiveTitle">请选择左侧会话</div>
+                <div class="text-muted text-xs" id="chatActiveMeta">--</div>
+              </div>
+              <div class="row-gap-8 wrap">
+                <label class="switch-wrap text-xs" title="仅筛选显示机器人自己发出的所有文字、图片、表情包与音乐卡片">
+                  <input type="checkbox" id="chkChatSelfOnly" />
+                  <span>仅看自身发言</span>
+                </label>
+                <button class="btn btn-ghost btn-sm" id="btnResetSession" disabled>重置上下文</button>
+                <button class="btn btn-ghost btn-sm" id="btnDistillNow" disabled>立即记忆蒸馏</button>
+              </div>
+            </div>
+            <div class="chat-messages-box" id="chatMessagesBox"></div>
+            <form class="chat-send-bar" id="formChatSend">
+              <input type="text" id="inpManualSend" class="input" placeholder="以机器人身份向当前会话直接发送消息..." disabled />
+              <button type="submit" class="btn btn-primary" id="btnManualSend" disabled>发送</button>
+            </form>
+          </div>
+
+          <div class="card chat-reasoning-pane">
+            <div class="card-head">
+              <span class="card-title">本会话轮次与门控记录</span>
+            </div>
+            <div class="reasoning-list" id="scopedReasoningList"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 对话复盘 -->
+      <section class="tab-panel" id="tab-reviews">
+        <div class="card">
+          <div class="card-head wrap">
+            <span class="card-title">对话复盘</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnReviewRefresh">刷新记录</button>
+          </div>
+          <form id="reviewFilters">
+            <select class="input" aria-label="处理结果" id="selReviewStatus">
+              <option value="">全部处理结果</option>
+              <option value="unanswered">强唤醒未回复</option>
+              <option value="silent">模型主动沉默</option>
+              <option value="stale">出现自主结果过期</option>
+              <option value="task_failed">出现分身执行失败</option>
+              <option value="compose_failed">出现回传整理失败</option>
+              <option value="timeout">出现超时</option>
+              <option value="send_failed">出现发送失败</option>
+              <option value="blocked">出现拦截</option>
+              <option value="tool_failed">出现工具未恢复失败</option>
+              <option value="format_error">出现 JSON 解析失败</option>
+              <option value="unknown">结果未确认</option>
+              <option value="error">处理失败</option>
+              <option value="pending">等待分身</option>
+              <option value="running">处理中</option>
+              <option value="sent">已发送</option>
+              <option value="skipped">已跳过</option>
+              <option value="canceled">已取消</option>
+            </select>
+            <select class="input" aria-label="唤醒级别" id="selReviewTier">
+              <option value="">全部唤醒级别</option>
+              <option value="1">P1 强唤醒</option>
+              <option value="2">P2 热群跟进</option>
+              <option value="3">P3 冷群观察</option>
+            </select>
+            <input class="input" type="search" id="inpReviewScope" aria-label="群号或私聊 QQ" placeholder="群号或私聊 QQ" title="群聊填群号，私聊填「私聊 123456」" />
+            <input class="input" type="search" id="inpReviewId" aria-label="消息或轮次 ID" placeholder="消息 ID 或轮次 ID" />
+            <div class="row-gap-8">
+              <button class="btn btn-primary btn-sm" type="submit">查询</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="btnReviewClear">重置</button>
+            </div>
+          </form>
+          <div class="text-muted text-xs mt-8">群聊填群号，私聊填「私聊 123456」。可查近 30 天的记录，按最近更新时间排序。以「出现」开头的筛选项会匹配整条时间线，包括后来已发送提示或回传结果的轮次。</div>
+        </div>
+        <div class="row-gap-8 wrap mt-12" id="reviewModels"></div>
+        <div class="review-layout mt-12">
+          <div class="card">
+            <div class="card-head wrap">
+              <span class="card-title" role="status" id="reviewCount">轮次列表</span>
+              <div class="row-gap-8">
+                <button class="btn btn-ghost btn-xs" id="btnReviewPrev" disabled>上一页</button>
+                <button class="btn btn-ghost btn-xs" id="btnReviewNext" disabled>下一页</button>
+              </div>
+            </div>
+            <div id="reviewList"></div>
+          </div>
+          <div class="card" id="reviewDetail" aria-label="轮次详情" tabindex="-1"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: 群聊策略与参数配置 -->
+      <section class="tab-panel" id="tab-config">
+        <div class="toolbar-card">
+          <div class="row-gap-8">
+            <button class="btn btn-sm active" id="btnCfgModeVisual">可视化表单模式</button>
+            <button class="btn btn-sm btn-ghost" id="btnCfgModeRaw">TOML 源码模式</button>
+            <span class="tag hidden" id="cfgUnsavedBadge">有未保存修改</span>
+          </div>
+          <div class="row-gap-8">
+            <button class="btn btn-ghost btn-sm" id="btnCfgReset">放弃修改</button>
+            <button class="btn btn-primary btn-sm" id="btnCfgSave">保存配置</button>
+          </div>
+        </div>
+
+        <!-- 可视化配置区 -->
+        <div id="cfgVisualPane" class="mt-16">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><span class="card-title">机器人身份与唤醒词</span></div>
+              <div class="form-grid">
+                <label>主名称 <input type="text" id="cfPrimaryName" class="input" /></label>
+                <label>唤醒别称（逗号分隔） <input type="text" id="cfAliases" class="input" /></label>
+                <label>机器人 QQ <input type="text" id="cfSelfQq" class="input" /></label>
+                <label>主人 QQ <input type="text" id="cfOwnerQq" class="input" /></label>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head wrap">
+                <label class="card-title" for="cfBackend">对话后端</label>
+                <span class="tag" id="cfgRunningBackend"></span>
+              </div>
+              <select id="cfBackend" class="input" aria-describedby="cfgBackendNote">
+                <option value="agy">Antigravity CLI · Gemini 4</option>
+                <option value="codex">Codex CLI · ChatGPT 订阅</option>
+              </select>
+              <div class="text-xs text-muted mt-8" id="cfgBackendNote" role="status"></div>
+              <div class="form-grid mt-16" id="cfgAgyModels">
+                <label>日常主对话模型 <select id="cfPrimaryModel" class="input"></select></label>
+                <label>低配额降级模型 <select id="cfStepdownModel" class="input"></select></label>
+                <label>睡眠记忆蒸馏模型 <select id="cfSleepModel" class="input"></select></label>
+                <label>温热驻留进程槽位 (1~8) <input type="number" id="cfWarmPool" min="1" max="8" class="input" /></label>
+                <label>5h 降级阈值 (0~1) <input type="number" id="cfStepdownThr" step="0.01" min="0" max="1" class="input" /></label>
+                <label>5h 恢复阈值 (0~1) <input type="number" id="cfRecoverThr" step="0.01" min="0" max="1" class="input" /></label>
+              </div>
+              <div class="hidden mt-16" id="cfgCodexModels">
+                <div class="form-grid">
+                  <label>OpenAI 主对话模型
+                    <select id="cfCodexModel" class="input" aria-describedby="cfgCodexModelNote">
+                      <option value="">跟随 Codex 默认模型</option>
+                    </select>
+                  </label>
+                  <label>主对话推理力度
+                    <select id="cfCodexEffort" class="input" aria-describedby="cfgCodexModelNote">
+                      <option value="low">低 · low</option>
+                      <option value="medium">中 · medium</option>
+                      <option value="high">高 · high</option>
+                      <option value="xhigh">极高 · xhigh</option>
+                    </select>
+                  </label>
+                  <label>记忆蒸馏模型
+                    <select id="cfCodexSleepModel" class="input" aria-describedby="cfgCodexModelNote">
+                      <option value="">跟随主对话模型</option>
+                    </select>
+                  </label>
+                  <label>记忆蒸馏推理力度
+                    <select id="cfCodexSleepEffort" class="input" aria-describedby="cfgCodexModelNote">
+                      <option value="">跟随主对话推理力度</option>
+                      <option value="low">低 · low</option>
+                      <option value="medium">中 · medium</option>
+                      <option value="high">高 · high</option>
+                      <option value="xhigh">极高 · xhigh</option>
+                    </select>
+                  </label>
+                  <label>分身回传模型
+                    <select id="cfCodexFollowupModel" class="input" aria-describedby="cfgCodexModelNote">
+                      <option value="">跟随主对话模型</option>
+                    </select>
+                  </label>
+                  <label>分身回传推理力度
+                    <select id="cfCodexFollowupEffort" class="input" aria-describedby="cfgCodexModelNote">
+                      <option value="">跟随主对话推理力度</option>
+                      <option value="low">低 · low</option>
+                      <option value="medium">中 · medium</option>
+                      <option value="high">高 · high</option>
+                      <option value="xhigh">极高 · xhigh</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="row-gap-8 mt-12">
+                  <div class="text-xs text-muted" id="cfgCodexModelNote" role="status"></div>
+                  <button type="button" id="btnRefreshCodexModels" class="btn btn-ghost btn-sm" aria-controls="cfCodexModel cfCodexEffort cfCodexSleepModel cfCodexSleepEffort cfCodexFollowupModel cfCodexFollowupEffort" aria-label="刷新 OpenAI 模型列表">刷新列表</button>
+                </div>
+                <div class="card-foot">
+                  机器人使用独立的 ChatGPT 登录。首次使用时在项目目录运行
+                  <code class="login-command">.\runtime\node\node.exe scripts\codex-account.ts --login</code>
+                  切换后可在总览查看登录状态和剩余额度。
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head">
+              <span class="card-title">群聊精细策略与 4B 注意力唤醒阈值矩阵</span>
+              <div class="row-gap-8">
+                <input type="text" id="inpAddGroupId" class="input input-sm" placeholder="输入新增群号..." />
+                <button class="btn btn-ghost btn-sm" id="btnAddGroupRow">+ 添加群策略</button>
+              </div>
+            </div>
+            <div class="text-muted text-xs mb-8">
+              提示：已启用 P1(@/点名直通) · P2(发言后热群跟进) · P3(冷群聚合观察) 三档调度与三态反向门控（wake / defer / ignore）。滑块 0.55 为均衡推荐（仅在 4B 把握 ≥ 0.78 判定无关水群时才拦截）；调低（如 0.35）更活跃，调高（≥ 0.75）则冷群仅在高把握求助时冒泡、但热群 4 分钟内依然顺畅接话。
+            </div>
+            <table class="data-table" id="tblGroupPolicies">
+              <thead>
+                <tr>
+                  <th>群号 / 群名称</th>
+                  <th>群聊参与模式</th>
+                  <th>4B 唤醒阈值</th>
+                  <th>禁发限制级表情</th>
+                  <th>允许 AI 绘画</th>
+                </tr>
+              </thead>
+              <tbody id="tbodyGroupPolicies"></tbody>
+            </table>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head">
+              <span class="card-title">AI 绘画引擎与限流配置</span>
+            </div>
+            <div class="text-muted text-xs mb-8 hidden" id="cfCodexDrawingNote">Codex 仅支持 Grok CLI 或本地绘图，不使用 Antigravity 内置生图和外部备用 Key。</div>
+            <div class="form-grid-4">
+              <label class="checkbox-row" style="margin-top:20px">
+                <input type="checkbox" id="cfDrawEnabled" />
+                <span>开启全局 AI 绘画</span>
+              </label>
+              <label>当前生图引擎与优先级
+                <select id="cfDrawProvider" class="input">
+                  <option value="grok_first">推荐: grok_first (Grok 套餐优先 → 反重力内置 → 外部 Key)</option>
+                  <option value="agy_builtin">路线 A: agy_builtin (反重力内置优先 → Grok 套餐 → 外部 Key)</option>
+                  <option value="local_sdwebui">路线 B: local_sdwebui (本地 Forge / A1111)</option>
+                  <option value="local_openai">路线 B: local_openai (OpenAI 兼容生图 API)</option>
+                  <option value="local_comfyui">路线 B: local_comfyui (本地 ComfyUI 工作流)</option>
+                </select>
+              </label>
+              <label>群聊画图冷却 (秒，主人豁免)
+                <input type="number" id="cfDrawCooldown" min="0" class="input" />
+              </label>
+              <label class="checkbox-row" style="margin-top:20px">
+                <input type="checkbox" id="cfDrawPauseStepdown" />
+                <span>低配额 (&lt;20%) 暂停群友画图</span>
+              </label>
+              <label>路线 B 本地接口地址
+                <input type="text" id="cfDrawLocalUrl" class="input" placeholder="http://127.0.0.1:7860" />
+              </label>
+              <label>路线 B 模型名 (可选)
+                <input type="text" id="cfDrawLocalModel" class="input" placeholder="留空使用服务端默认" />
+              </label>
+              <label>路线 B 默认宽高 (px)
+                <input type="number" id="cfDrawLocalSize" min="256" max="2048" step="64" class="input" />
+              </label>
+              <label>路线 B 采样步数
+                <input type="number" id="cfDrawLocalSteps" min="1" max="100" class="input" />
+              </label>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head">
+              <span class="card-title">QQ 音乐搜歌发卡 · 分享卡片/B站视频多模态直看配置</span>
+              <span class="tag" id="musicCookieStatusTag">免登录模式</span>
+            </div>
+            <div class="form-grid-4">
+              <label class="checkbox-row" style="margin-top:20px">
+                <input type="checkbox" id="cfMusicEnabled" />
+                <span>开启 QQ 音乐点歌发卡</span>
+              </label>
+              <label>群聊点歌冷却 (秒，主人豁免)
+                <input type="number" id="cfMusicCooldown" min="0" max="3600" class="input" />
+              </label>
+              <label style="grid-column: span 2">可选：网页版 y.qq.com Cookie（仅用于解锁 VIP 歌曲窗内 ▶ 直接播放，不填亦可正常搜歌发卡，独立加密落盘不入 TOML）
+                <div class="row-gap-8">
+                  <input type="password" id="inpMusicCookie" class="input" placeholder="可选粘贴 y.qq.com Cookie (含 uin 与 qm_keyst / qqmusic_key)..." />
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnSaveMusicCookie">保存凭证</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnClearMusicCookie">清除</button>
+                </div>
+              </label>
+              <label class="checkbox-row" style="margin-top:16px">
+                <input type="checkbox" id="cfVideoCardEnabled" />
+                <span>开启卡片/B站视频点开看片</span>
+              </label>
+              <label>B站全片多模态直看时长上限 (秒)
+                <input type="number" id="cfVideoMaxSec" min="30" max="1800" class="input" />
+              </label>
+              <label>单视频直看体积上限 (MB, ≤24)
+                <input type="number" id="cfVideoMaxMb" min="2" max="24" step="1" class="input" />
+              </label>
+              <div class="text-muted text-xs" style="margin-top:18px">
+                时长内自动拉 360p MP4 看画面听配音；超长自动切简介+字幕+热评省流模式。
+              </div>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head">
+              <span class="card-title">P1 / P2 热群跟进 / P3 冷群观察与三态门控 (wake · defer · ignore)</span>
+            </div>
+            <div class="form-grid-4">
+              <label>P1 强召唤合并防抖 (ms)
+                <input type="number" id="cfP1MergeMs" min="200" max="10000" class="input" />
+              </label>
+              <label>P2 热群跟进窗口 (秒)
+                <input type="number" id="cfHotWindowSec" min="15" max="1800" class="input" />
+              </label>
+              <label>P2 热群首条防抖 (ms)
+                <input type="number" id="cfHotDebounceMs" min="500" max="30000" class="input" />
+              </label>
+              <label>话未说完 defer 顺延 (ms)
+                <input type="number" id="cfDeferHoldMs" min="1000" max="20000" class="input" />
+              </label>
+              <label>P2 无人点名连回软上限 (轮)
+                <input type="number" id="cfHotMaxStreak" min="1" max="10" class="input" />
+              </label>
+              <label>P3 冷群聚合窗口 (ms)
+                <input type="number" id="cfColdAggregateMs" min="1000" max="300000" class="input" />
+              </label>
+              <label>P3 冷群冒泡冷却 (秒)
+                <input type="number" id="cfColdCooldownSec" min="0" max="7200" class="input" />
+              </label>
+              <label>反向拦截置信度基准 (0.4~0.98)
+                <input type="number" id="cfIgnoreConf" step="0.01" min="0.4" max="0.98" class="input" />
+              </label>
+              <label class="checkbox-row" style="margin-top:12px">
+                <input type="checkbox" id="cfColdEnabled" />
+                <span>开启 P3 冷群观察主动冒泡</span>
+              </label>
+              <label class="checkbox-row" style="margin-top:12px">
+                <input type="checkbox" id="cfLoneStickerFast" />
+                <span>冷群单张表情包 0ms 快筛忽略</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head"><span class="card-title">防抖、出站篇幅与同群其他 Bot 冷却护栏</span></div>
+            <div class="form-grid-4">
+              <label>私聊防抖 (ms) <input type="number" id="cfPrivDebounce" class="input" /></label>
+              <label>群聊防抖 (ms) <input type="number" id="cfGrpDebounce" class="input" /></label>
+              <label>群单轮最大字数 <input type="number" id="cfGrpMaxChars" class="input" /></label>
+              <label>群单轮最大气泡数 <input type="number" id="cfGrpMaxBubbles" min="1" max="6" class="input" /></label>
+              <label>群单轮联网搜索上限 <input type="number" id="cfGrpMaxSearch" min="0" max="5" class="input" aria-describedby="cfGrpMaxSearchHint" /></label>
+              <label>重工具冷却 (秒) <input type="number" id="cfHeavyCooldown" class="input" /></label>
+              <label>默认群门控阈值 <input type="number" id="cfDefaultGateThr" step="0.01" min="0.2" max="0.95" class="input" /></label>
+              <label>同群其他 Bot 冷却 (秒) <input type="number" id="cfPeerCooldown" class="input" /></label>
+            </div>
+            <div class="card-foot" id="cfGrpMaxSearchHint">Codex 通过 Grok CLI 搜索网页，使用 Grok 额度。搜图通过 Openverse 查找现有图片。两者共用群聊单轮次数上限，设为 0 可禁用群聊搜索和搜图，私聊不受此限。</div>
+            <div class="mt-12">
+              <label class="block-label">同群其他机器人 QQ 列表（防互相 @ 死循环，逗号分隔）
+                <input type="text" id="cfPeerBots" class="input mt-4" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Raw TOML 模式 -->
+        <div id="cfgRawPane" class="card mt-16 hidden">
+          <div class="card-head">
+            <span class="card-title">config/config.toml 源码编辑（保存时自动执行 Zod Schema 与模型池硬锁校验）</span>
+          </div>
+          <div class="text-muted text-xs mb-8">更改 <code>models.backend</code> 或 <code>codex.bin</code> 后需重启守护进程。ChatGPT 登录凭据请勿写入配置文件。</div>
+          <textarea id="txtRawToml" class="code-editor tall-editor" spellcheck="false"></textarea>
+        </div>
+      </section>
+
+      <!-- TAB 4: 人设与门控规则 -->
+      <section class="tab-panel" id="tab-persona">
+        <div class="toolbar-card">
+          <div>
+            <span class="card-title">人设卡与本地 4B 注意力门控提示词</span>
+            <span class="tag ml-8" id="lblPersonaHash">hash: --</span>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btnSavePersona">保存人设与门控规则（实时生效）</button>
+        </div>
+
+        <div class="grid-2 mt-16">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">核心角色定位与行为提示词 (furry_dragon_agent.md)</span>
+              <span class="text-muted text-xs" id="lblPersonaLen">0 字</span>
+            </div>
+            <textarea id="txtPersonaMd" class="code-editor tall-editor" spellcheck="false"></textarea>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">本地 Qwen3.5-4B 注意力门控规则 (attention_rules.md)</span>
+            </div>
+            <textarea id="txtAttentionMd" class="code-editor mid-editor" spellcheck="false"></textarea>
+
+            <div class="mt-16">
+              <div class="card-title mb-8">近期动态额外关注话题词（逗号分隔，优先触发 4B 拍醒）</div>
+              <input type="text" id="inpDynamicInterests" class="input" placeholder="例如：Gemini, 显卡, 怪猎荒野, 明日方舟" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: 记忆与黑话中心 -->
+      <section class="tab-panel" id="tab-memory">
+        <div class="memory-layout">
+          <div class="card memory-list-pane">
+            <div class="card-head">
+              <span class="card-title">记忆抽屉与黑话索引</span>
+              <button class="btn btn-ghost btn-xs" id="btnNewMemFile">+ 新建</button>
+            </div>
+            <div class="pill-bar" id="memCategoryBar">
+              <button class="pill active" data-cat="all">全部</button>
+              <button class="pill" data-cat="groups">群记忆</button>
+              <button class="pill" data-cat="jargons">群黑话</button>
+              <button class="pill" data-cat="people">人物卡</button>
+              <button class="pill" data-cat="private">私聊</button>
+              <button class="pill" data-cat="review_pending">待审</button>
+              <button class="pill" data-cat="surfing">热讯</button>
+            </div>
+            <input type="text" id="inpMemSearch" class="input input-sm mt-8" placeholder="全文检索文件名、QQ号、记忆内容..." />
+            <div class="mem-file-list mt-8" id="memFileList"></div>
+          </div>
+
+          <div class="card memory-editor-pane">
+            <div class="card-head">
+              <div>
+                <div class="card-title" id="memEditorPath">未选择文件</div>
+                <div class="text-muted text-xs" id="memEditorHint">选择左侧 Markdown 抽屉查看或在线编辑</div>
+              </div>
+              <div class="row-gap-8">
+                <button class="btn btn-ghost btn-sm hidden" id="btnPromotePublic">归入公开人物卡</button>
+                <button class="btn btn-ghost btn-sm hidden" id="btnPromotePrivate">归入私聊抽屉</button>
+                <button class="btn btn-danger btn-sm" id="btnDeleteMem" disabled>删除</button>
+                <button class="btn btn-primary btn-sm" id="btnSaveMem" disabled>保存修改</button>
+              </div>
+            </div>
+            <textarea id="txtMemContent" class="code-editor tall-editor" spellcheck="false" disabled></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: 表情包可视化图库 -->
+      <section class="tab-panel" id="tab-stickers">
+        <div class="toolbar-card">
+          <div class="row-gap-8 wrap">
+            <input type="text" id="inpStickerSearch" class="input input-sm" style="width:220px" placeholder="搜情绪 / 画面描述 / MD5..." />
+            <select id="selStickerFilter" class="input input-sm">
+              <option value="all">全部表情包</option>
+              <option value="safe">全年龄安全 (is_nsfw=0)</option>
+              <option value="nsfw">限制级/未审 (禁黄群自动过滤)</option>
+            </select>
+            <select id="selStickerSort" class="input input-sm">
+              <option value="popular">按使用次数排序</option>
+              <option value="recent">按入库时间排序</option>
+            </select>
+            <button class="btn btn-ghost btn-sm" id="btnStickerSearch">查询</button>
+          </div>
+          <div class="row-gap-8">
+            <span class="text-muted text-sm" id="lblStickerSummary">共 0 张</span>
+            <button class="btn btn-ghost btn-xs" id="btnStickerPrev">上一页</button>
+            <span class="text-sm" id="lblStickerPage">1 / 1</span>
+            <button class="btn btn-ghost btn-xs" id="btnStickerNext">下一页</button>
+          </div>
+        </div>
+
+        <div class="stickers-workspace mt-16">
+          <div class="sticker-grid" id="stickerGrid"></div>
+
+          <div class="card sticker-inspector" id="stickerInspector">
+            <div class="card-head"><span class="card-title">表情包详情与标签编辑</span></div>
+            <div id="stickerInspectorEmpty" class="text-muted text-sm">点击左侧任意表情包查看原图与修改标签</div>
+            <div id="stickerInspectorBody" class="hidden">
+              <div class="sticker-preview-lg">
+                <img id="imgStickerLarge" src="" alt="sticker" />
+              </div>
+              <div class="text-xs text-muted mt-8" id="lblStickerMd5">MD5: --</div>
+              <label class="block-label mt-12">情绪标签
+                <input type="text" id="inpStkEmotion" class="input mt-4" />
+              </label>
+              <label class="block-label mt-12">画面内容描述
+                <textarea id="txtStkContent" class="input mt-4" rows="3"></textarea>
+              </label>
+              <label class="checkbox-row mt-12">
+                <input type="checkbox" id="chkStkNsfw" />
+                <span>标记为限制级 (`is_nsfw=1`，在禁 NSFW 群自动过滤)</span>
+              </label>
+              <div class="row-gap-8 mt-16">
+                <button class="btn btn-primary btn-sm" id="btnSaveSticker">保存标签</button>
+                <button class="btn btn-danger btn-sm" id="btnDeleteSticker">删除表情</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6B: AI 绘画作品画廊与多级兜底链配置 -->
+      <section class="tab-panel" id="tab-drawings">
+        <div class="toolbar-card">
+          <div class="row-gap-8">
+            <span class="card-title">AI 绘画作品画廊与自动兜底链</span>
+            <span class="tag tag-ok" id="lblDrawEngineBadge">引擎读取中...</span>
+          </div>
+          <span class="text-muted text-xs" id="drawingRouteNote"></span>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <div class="row-gap-8">
+              <span class="card-title">多级生图通道池（Grok 套餐 CLI 直连 + 备用外部 API Key 池）</span>
+              <span class="tag" id="lblFallbackCountBadge">0 个启用通道</span>
+            </div>
+            <div class="row-gap-8">
+              <button type="button" class="btn btn-ghost btn-sm" id="btnAddFallbackRow">+ 新增备用 Key</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btnSaveFallbacks">保存兜底链</button>
+            </div>
+          </div>
+          <div class="text-muted text-xs mb-8">
+            安全说明：所有 API Key 独立加密/隔离保存在本地 <code>data/state/drawing_fallbacks.secret.json</code>，绝不写入明文 TOML 或暴露到前端与日志；已保存过密钥的行留空即保持原密钥不变。修改顺序或字段后请点击右上角「保存兜底链」。
+          </div>
+          <div style="overflow-x:auto">
+            <table class="data-table" id="tblDrawingFallbacks">
+              <thead>
+                <tr>
+                  <th style="width:52px">顺位</th>
+                  <th style="width:54px">启用</th>
+                  <th>通道名称</th>
+                  <th style="width:185px">接口协议</th>
+                  <th>Base URL</th>
+                  <th>模型 ID</th>
+                  <th>API Key（留空保持不变）</th>
+                  <th style="width:68px">支持改图</th>
+                  <th style="width:170px">操作</th>
+                </tr>
+              </thead>
+              <tbody id="tbodyDrawingFallbacks"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="sticker-grid mt-16" id="drawingGalleryGrid"></div>
+      </section>
+
+      <!-- TAB 7: 热讯、隧道与闹钟 -->
+      <section class="tab-panel" id="tab-ops">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">Grok MCP 桥接与 Cloudflare 隧道</span>
+              <button class="btn btn-ghost btn-xs" id="btnForceSyncGrok">立即同步 feed.json</button>
+            </div>
+            <div class="text-sm mb-8">当前活动 MCP 隧道地址（重启隧道变化时复制到 Grok 面板保存）：</div>
+            <div class="row-gap-8">
+              <input type="text" id="inpTunnelMcpUrl" class="input" readonly value="读取中..." />
+              <button class="btn btn-primary btn-sm" id="btnCopyTunnelUrl">复制地址</button>
+              <a class="btn btn-ghost btn-sm" id="lnkOpenGrokDash" href="https://grok.com/dashboard/plugins/mcp?mcp=17313359&from=plugins" target="_blank" rel="noopener noreferrer">打开 Grok 面板</a>
+            </div>
+            <div class="mt-16">
+              <div class="card-title mb-8">今日热讯与冲浪索引预览</div>
+              <pre class="log-box" id="preTodayDigest">暂无今日热讯内容</pre>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><span class="card-title">待审批好友申请与入群邀请</span></div>
+            <div id="socialRequestsBox" class="alarms-box"></div>
+
+            <div class="card-head mt-16">
+              <span class="card-title">受控热插拔扩展 (extensions/)</span>
+              <button class="btn btn-ghost btn-xs" id="btnReloadExtensions">热重载扩展</button>
+            </div>
+            <div id="extensionsListBox" class="alarms-box"></div>
+
+            <div class="card-head mt-16"><span class="card-title">待触发定时闹钟 (Alarms)</span></div>
+            <div id="alarmsListBox" class="alarms-box"></div>
+
+            <div class="card-head mt-16"><span class="card-title">守护进程近期运行日志 (logs/daemon.log)</span></div>
+            <pre class="log-box" id="preDaemonLog"></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="imgLightboxModal" class="img-lightbox hidden" role="dialog" aria-modal="true" aria-label="图片大图预览">
+    <div class="img-lightbox-inner">
+      <button type="button" class="img-lightbox-close" id="btnCloseLightbox" title="关闭预览 (Esc)">✕</button>
+      <img id="imgLightboxTarget" src="" alt="大图预览" />
+      <div id="imgLightboxCaption" class="img-lightbox-caption"></div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

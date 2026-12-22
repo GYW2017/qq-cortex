@@ -1,0 +1,34 @@
+# Runtime databases, credentials, media caches, and OAuth sessions (including Codex / Grok state)
+/data/
+/logs/
+/memory/
+/agent-home/
+/runtime/
+/node_modules/
+/node-compile-cache/
+/.bot-agy-*/
+/.qq-cortex-*/
+
+# User-specific configuration & private persona files (keep *.example.* tracked)
+/config/config.toml
+/config/persona/*
+!/config/persona/*.example.md
+
+# Local-only migration scripts and private operational logs / changelogs
+/scripts/local/
+/docs/internal/
+/docs/00-ARCHITECTURE-PLAN.md
+/docs/01-ARCHITECTURE-ISSUES.md
+/docs/02-IMPROVEMENT-PLAN.md
+/docs/05-HANDOFF-CHANGELOG-20261212.md
+/docs/07-CHANGELOG.md
+
+# Defensive secret & database file patterns anywhere in tree
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.secret.json
+*.pem
+*.key
+.env
+.env.*

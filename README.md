@@ -1,0 +1,117 @@
+# qq-cortex
+
+> **Agentic OneBot v11 QQ Assistant Daemon** — powered by Antigravity CLI (`agy`) / Codex CLI (`codex app-server`), a local `Qwen3.5-4B` attention gatekeeper, `PreInvocation` mid-turn steering, non-blocking background subagents, Markdown memory drawers, and an embedded localhost WebUI.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node.js](https://img.shields.io/badge/Node.js-24%20LTS%20(Native%20TS%20%2B%20SQLite)-339933)](https://nodejs.org/)
+
+---
+
+## 核心特性 (Highlights)
+
+1. **内心思考与开口动作彻底解耦（拥有沉默自由）**
+   - 主模型直接输出的文本仅作为本地内心独白（可在本地 WebUI 实时旁观，群友完全不可见），唯有显式调用 `qq_send_message`、`qq_send_image`、`qq_send_sticker` 或 `qq_poke` 时才会向 QQ 发出消息。
+2. **三级注意力漏斗 + 本地 4B 小模型前置守门员**
+   - **L1 确定性硬门控 (`HardGuard`)**：$O(1)$ 反抢话铁律（群友 `@` 他人或同群友商 Bot 时绝不插嘴）、同群 Bot `300s` 防乒乓冷却、非主人高频刷屏熔断、按群分级参与策略。
+   - **P1 / P2 / P3 三档调度 (`TurnQueue`)**：P1 直呼快响应（`1.2s` 合并）、P2 发言后 `240s` 热聊跟进窗口（支持 `defer` 顺延等待群友把半截话或截图发完）、P3 冷群 `15s` 聚合观察。
+   - **L2 本地 GPU 守门员 (`Local4BGate`)**：基于 `llama-server` (`Qwen3.5-4B-Q4_K_M`)，结合冷群 `1-token top_logprobs` 毫秒级二元初筛与三态 JSON (`wake | defer | ignore`) 评估，零云端成本挡住 90%+ 日常水群噪音。
+3. **`PreInvocation` 运行中实时插话引导与撤回急停**
+   - 无需 PTY 伪终端，借助工作区 `PreInvocation` 钩子在每次模型推理步前拉取同会话新消息并以 `injectSteps` 动态注入当前轮（未消费消息自动退回调度队列防丢），遇触发消息被撤回立即优雅停轮。
+4. **主聊零阻塞的后台重活分身与网页游戏子代理**
+   - **重活分身 (`HeavyTaskManager`)**：遇到 GIF 逐帧拆解重绘合成、高清长图细读、多轮搜 X + 搜网页深查、长时段漫游历史汇总或私聊文件修改时，`qq_dispatch_task(ack_text=...)` 一步报信派单，SQLite 账本持久化排队执行，主对话继续畅聊不卡顿。
+   - **网页游戏分身 (`BrowserTaskManager`)**：支持群友合作指挥在线打牌/网页小游戏，后台标签页跨步保活并自动截图引用回传战况。
+5. **热聊零停顿双缓冲睡眠记忆蒸馏 (`SleepRunner`)**
+   - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing}` 与 `memory/private/<qq>/notes.md`），群聊与私聊在代码层 100% 物理隔离。上下文达阈值时后台无锁并发蒸馏，切新会话自动桥接过渡期新消息。
+6. **五层纵深安全防御 (Defense-in-Depth)**
+   - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、受控无网/限权 Python 脚本沙箱、以及仅监听 `127.0.0.1` 的 Host/Origin/CSRF/CSP 防护 WebUI。
+
+---
+
+## 系统架构概览
+
+```mermaid
+flowchart LR
+    OB["OneBot v11 客户端<br/>(SnowLuma / NapCat / LLOneBot)"] <-->|WS 事件 / HTTP 动作| D["qq-cortex 守护进程<br/>(Node.js 24 Native TS · :18790)"]
+    D <-->|L2 top_logprobs + 三态 JSON| G["本地 4B 门控<br/>(llama-server :18791)"]
+    D <-->|stream-json 温热池 / JSON-RPC| A["Agent CLI 驱动层<br/>(Antigravity CLI / Codex CLI)"]
+    A -->|PreInvocation / PreToolUse / MCP| D
+    D <--> M[("runtime.sqlite +<br/>memory/*.md")]
+    UI["本地可视化 WebUI<br/>(http://127.0.0.1:18790/)"] <-->|REST + SSE| D
+```
+
+---
+
+## 快速开始 (Quick Start)
+
+### 1. 环境准备
+- **Node.js `>= 24.0.0`**（利用原生 TypeScript 直跑与内置 `node:sqlite`，无需额外构建编译步骤；也可将便携版 Node 放入 `runtime/node/node.exe`）
+- **OneBot v11 协议端**（如 SnowLuma / LLOneBot / NapCat，开启正向 WebSocket `:3002` 与 HTTP `:3003`）
+- **对话后端 CLI（二选一）**：
+  - [Antigravity CLI (`agy`)](https://antigravity.google/)（默认 `backend = "agy"`，已完成本机账号登录）
+  - 或 Codex CLI（`backend = "codex"`，通过 `node scripts/codex-account.ts --login` 在隔离 `data/codex-home` 下登录）
+- **可选组件**：
+  - 本地注意力门控：`llama-server` + `Qwen3.5-4B-Q4_K_M.gguf`（监听 `127.0.0.1:18791`）
+  - Python 3（带 Pillow 等库，供 `sandbox_run_script` 图像处理与 GIF 合成使用）
+
+### 2. 安装依赖与初始化本地配置
+
+```powershell
+# 1. 安装轻量运行时依赖 (@modelcontextprotocol/sdk, smol-toml, ws, zod)
+npm install
+
+# 2. 复制配置模板与通用人设模板（本地真实配置已被 .gitignore 自动忽略，不会上传）
+Copy-Item config\config.example.toml config\config.toml
+Copy-Item config\persona\agent.example.md config\persona\agent.md
+Copy-Item config\persona\attention_rules.example.md config\persona\attention_rules.md
+```
+
+编辑 `config/config.toml`：
+- 修改 `[bot]` 下的 `self_qq`（机器人 QQ 号）、`owner_qq`（你的主人 QQ 号）、`primary_name`（机器人名字）与 `aliases`（唤醒别称）。
+- 按需调整 `[network]` 中的 OneBot 地址（`snowluma_ws` / `snowluma_http`）与代理 `proxy_url`（直连环境留空 `""`）。
+- 按需在 `[models]` 中指定 `agy_bin` 路径或切换 `backend = "codex"`。
+
+### 3. 启动守护进程与打开 WebUI
+
+```powershell
+# 直接前台启动守护进程（启动时会自动在 agent-home/ 下生成受控钩子与 MCP 桥接配置）
+npm start
+
+# 或在 Windows 下通过后台服务脚本一键启动 Gate4B + Daemon 并打开控制台
+powershell -ExecutionPolicy Bypass -File .\scripts\start-bot-agy.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\open-webui.ps1
+```
+
+浏览器打开 **`http://127.0.0.1:18790/`**，即可实时查看消息分档与内心独白流、拖拽滑块调整各群积极度、在线编辑人设与 Markdown 记忆抽屉、管理表情包图库及配置备用生图通道。
+
+---
+
+## 测试与隐私安全门禁
+
+本项目内置了 **零明文隐私扫描门禁**（`scripts/check-privacy.ts`）：动态读取当前系统用户名、本地 `config/config.toml` 中的真实 QQ 号/群号/机器人私有人设名及常见密钥特征（`sk-`、`xai-`、`AIza`、`ghp_`、JWT、SQLite/Secret 文件等），确保向开源仓库提交补丁时零隐私泄露。
+
+```powershell
+# 运行 TypeScript 类型检查
+npm run typecheck
+
+# 运行全量单元测试套件
+npm test
+
+# 运行工作区隐私与密钥扫描检查
+npm run check:privacy
+```
+
+---
+
+## 详细文档导航
+
+- [完整功能说明书与使用手册](./docs/03-FEATURES-GUIDE.md)
+- [技术架构深度解析与安全白皮书](./docs/04-TECHNICAL-ARCHITECTURE.md)
+- [双后端（Antigravity CLI / Codex CLI）配置与运维手册](./docs/06-CODEX.md)
+- [自定义扩展插件开发指南](./extensions/README.md)
+- [版本变更日志 (CHANGELOG)](./CHANGELOG.md)
+
+---
+
+## 开源协议 (License)
+
+本项目基于 [MIT License](./LICENSE) 开源。你可以自由地使用、修改、分发或基于本项目构建属于你自己的个性化 QQ AI 伙伴。

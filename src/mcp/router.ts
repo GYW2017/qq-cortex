@@ -1,0 +1,1050 @@
+import { checkAndNoteUpfrontTaskAck, type ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import type { OutboundLengthExceeded } from "../guard/outbound-guard.ts";
+import type { ExtensionRegistry } from "../extensions/registry.ts";
+import { HEAVY_WORKER_BLOCKED_MCP_TOOLS } from "../scheduler/heavy-task-manager.ts";
+import type { LifeMcpService } from "./life-mcp.ts";
+import type { MemoryMcpService } from "./memory-mcp.ts";
+import type { QqMcpService } from "./qq-mcp.ts";
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const TOOL_DEFINITIONS: McpToolDefinition[] = [
+  {
+    name: "qq_send_message",
+    description:
+      "向当前 QQ 聊天窗口发送消息。只有调用此工具对方才看得到你说话（普通文本输出仅作本地思考）。日常闲聊或无需调耗时工具即可秒答的对话请使用 text 参数单条气泡发完，不要拆条；但当收到需要调用搜索/搜X/生图/脚本/视频卡片/翻漫游记录/点歌等干活工具的任务时，就算不派分身，也请先发一条简短接单消息告诉对方收到任务去处理啦（可与干活工具同轮并行调用），处理完后再发一条成果气泡交卷（系统会自动为成果气泡再次挂载引用）。群聊用自然口语段落表达，不要列 Markdown 清单或用 **加粗**。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: {
+          type: "string",
+          description: "推荐：单条完整消息文本（把本轮回复合并在一个气泡内发完，闲聊一两句，答疑用自然段落讲透）",
+        },
+        segments: {
+          type: "array",
+          items: { type: "string" },
+          description: "兼容字段：仅在特殊需要时使用的多气泡数组（常规回复请统一用 text 单气泡发送，勿拆条）",
+        },
+        quote_msg_id: {
+          type: "string",
+          description: "可选：需要显式引用回复的目标 msg_id（人类群友 @ 你时系统已自动挂载引用，通常无需手填）",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_send_sticker",
+    description: "从本地表情包库检索并发送一张契合当下气氛的表情包。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "按情绪或画面关键词检索，如 '得意 毛龙'、'无语'、'贴贴'、'大笑'",
+        },
+        md5: {
+          type: "string",
+          description: "可选：已知表情包的精确 md5",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_send_image",
+    description:
+      "将你本轮通过内置 generate_image 或沙箱脚本 sandbox_run_script 生成的图片文件（PNG/JPG/GIF/WEBP）真正发送到当前 QQ 聊天窗口（只生成不调此工具时对方看不见图片；改图场景若内置生图偷懒退回原图，本工具会自动拦截并切换备用 Grok 套餐/外部 Key 重画后发出）。可附带一句简短配文。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        image_path: {
+          type: "string",
+          description: "generate_image 或 sandbox_run_script 返回的完整本地图片保存路径",
+        },
+        caption: {
+          type: "string",
+          description: "可选：随图片一起发出的简短说明或互动配文",
+        },
+        prompt_summary: {
+          type: "string",
+          description: "可选：本次生图/改图所使用的提示词（便于检测到原图退回时自动用备用通道精准重画）",
+        },
+      },
+      required: ["image_path"],
+    },
+  },
+  {
+    name: "qq_draw_fallback",
+    description:
+      "【首选 Grok 套餐生图/改图与多级兜底工具（支持 save_only 草稿素材模式）】当前生图顺序默认「Grok 套餐优先 → 反重力内置 generate_image → 其他外部 API Key」：收到画图或看图改图请求时，请优先直接调用本工具（默认 save_only=false 一键走官方 Grok CLI 生图/改图并自动发至当前 QQ 窗口，调用成功后无需再调 qq_send_image）！若正在制作多帧 GIF 动图（需先画 2x2/3x2 多格表情/动作精灵图再用 sandbox_run_script 切帧对齐合成 .gif），请务必传 save_only=true，此时图片仅保存至当前会话本地缓存并返回 img_draft_xxx 媒体 ID 与路径，不会将未切开的网格原图发到聊天或塞入分身回送队列。若第 1 顺位 Grok 套餐失败，本工具会自动为你解锁第 2 顺位内置 generate_image；若内置生图也失败或退回原图，自动顺延第 3 顺位外部备用 Key 兜底。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "详细清晰的生图或改图提示词（英文或中文均可）",
+        },
+        reference_media_id: {
+          type: "string",
+          description: "可选：图生图/改图的参考图媒体 ID（支持聊天图片 img_xxx、表情 stk_xxx、头像 avt_u_xxx、本会话历史自绘图 gen_xxx 或草稿图 img_draft_xxx）",
+        },
+        reference_media_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：多张参考图媒体 ID 列表（支持 img_xxx / stk_xxx / avt_u_xxx / gen_xxx / img_draft_xxx）",
+        },
+        reference_image_path: {
+          type: "string",
+          description: "可选：当前会话 media_cache、script_sandbox（如脚本拼出的关键帧参考表）或本会话已生成图片的本地路径",
+        },
+        caption: {
+          type: "string",
+          description: "可选：随生成图片合并在同一气泡发出的简短配文（save_only=true 时忽略；常规直发填了此项后无需再额外调 qq_send_message）",
+        },
+        save_only: {
+          type: "boolean",
+          description: "可选：设为 true 时开启「草稿素材模式」——仅将生成图保存到当前会话本地缓存并返回 img_draft_xxx 编号与本地路径，不直接发到 QQ 且不进入分身自动回送队列（专门用于生成待 sandbox_run_script 切帧合成 GIF 的多格精灵图或中间素材；默认 false 直接发送）",
+        },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "qq_draw_local",
+    description:
+      "【路线 B 本地显卡生图接口】仅当系统配置切换至本地生图引擎 (local_sdwebui / local_openai / local_comfyui) 时调用：传入英文/精细提示词由本机 RTX 4090 生成图片并自动发送到当前 QQ 窗口。默认路线 A 下请用 generate_image + qq_send_image。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "详细生图提示词（推荐清晰英文或结构化画面描述）",
+        },
+        negative_prompt: {
+          type: "string",
+          description: "可选：负向提示词",
+        },
+        reference_media_id: {
+          type: "string",
+          description: "可选：图生图参考图 media_id（如 img_xxx）",
+        },
+        caption: {
+          type: "string",
+          description: "可选：随图发送的简短配文",
+        },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "qq_poke",
+    description: "在当前会话轻轻戳一戳指定 QQ 用户（双击头像互动）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        user_id: { type: "string", description: "目标用户的 QQ 号" },
+      },
+      required: ["user_id"],
+    },
+  },
+  {
+    name: "qq_prepare_media",
+    description:
+      "按需将当前会话中的 [图片(id=...)] / [语音(id=...)] / [短视频(id=...)] 或本会话之前发出的 AI 绘画 (gen_xxx) / 草稿图 (img_draft_xxx) 物化到本地缓存目录，返回可供 read_file 读取的绝对路径。看过/听过之前严禁瞎猜画面或语音内容（注：私聊收到的 [私聊文件(id=fil_xxx)] 请调用 qq_prepare_file）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        media_id: { type: "string", description: "消息占位符或历史记录中标注的 id，如 img_xxx、voc_xxx、vid_xxx、gen_xxx 或 img_draft_xxx" },
+      },
+      required: ["media_id"],
+    },
+  },
+  {
+    name: "qq_prepare_file",
+    description:
+      "【仅限私聊】按需拉取并解析私聊用户发来的 [私聊文件(id=fil_xxx)] 到当前私聊专属隔离缓存目录。文本/代码/Markdown/JSON/CSV 文件会直接返回内容预览与本地路径；Excel (.xlsx)、Word (.docx)、PDF 等二进制文档会返回本地路径与沙箱处理指引。若用户只发了文件但尚未说明要怎么改，请先查看结构后简短确认收到文件并询问具体修改要求；若修改需求已明确，改完后调用 qq_send_private_file 发还给用户。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file_id: {
+          type: "string",
+          description: "私聊文件占位符中标注的编号，如 'fil_xxx'",
+        },
+      },
+      required: ["file_id"],
+    },
+  },
+  {
+    name: "qq_send_private_file",
+    description:
+      "【仅限私聊】将按用户需求修改完成的文件作为 QQ 文件消息发还给当前私聊用户。支持两种传参方式：① 传 file_path（由 sandbox_run_script 在当前会话输出目录生成的任意格式文件，如 .xlsx、.docx、.pdf、.csv、.zip、.txt 等）；② 直接传 file_name + content（适用于中小型文本/Markdown/JSON/CSV/代码直接写盘并发回）。可同时传 caption 附带一句修改完成说明（填了 caption 后无需再重复调 qq_send_message）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file_path: {
+          type: "string",
+          description: "可选：sandbox_run_script 输出目录中已生成的完整本地文件路径（与 content 二选一）",
+        },
+        content: {
+          type: "string",
+          description: "可选：直接写入并发回的 UTF-8 完整文本内容（适用于 .txt/.md/.json/.csv/.py/.ts/.html 等纯文本文件，需配合 file_name）",
+        },
+        file_name: {
+          type: "string",
+          description: "发还给用户时展示的文件名（含扩展名，如 '报告_已修改.docx' 或 '汇总表.xlsx'）",
+        },
+        caption: {
+          type: "string",
+          description: "可选：发回文件后紧接着告知用户的简短修改说明",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_prepare_avatar",
+    description:
+      "按需拉取 QQ 用户头像（或当前群的群头像）到当前会话沙箱目录，返回可供 read_file 查看真实画面的本地路径及会话媒体 ID（同时可直接传给 generate_image 作为照头像画图/改图的参考图，或作为 qq_send_music 的 cover_media_id 设为点歌卡片封面）。评价他人头像前必须先调此工具再调 read_file 查看，严禁盲猜。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        user_id: {
+          type: "string",
+          description: "可选：目标成员的纯数字 QQ 号（不填且未传 nickname 时默认读取当前说话人的头像）",
+        },
+        nickname: {
+          type: "string",
+          description: "可选：按群名片或昵称查找本群成员头像（当不知道对方数字 QQ 号时传入）",
+        },
+        target_type: {
+          type: "string",
+          enum: ["user", "group"],
+          description: "可选：'user' 读取个人头像（默认），'group' 读取当前群的群头像",
+        },
+        group_id: {
+          type: "string",
+          description: "可选：仅当 target_type='group' 且处于主人私聊时指定群号（群聊内自动锁定为当前群）",
+        },
+        hd: {
+          type: "boolean",
+          description: "可选：是否拉取无压缩原图/GIF动图原件（默认 false 拉取 640x640 高清图；照头像画图或看动图细节时可设 true）",
+        },
+        refresh: {
+          type: "boolean",
+          description: "可选：当对方刚换新头像时设为 true 跳过 5 分钟短缓存强制拉取最新头像（默认 false）",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_collect_sticker",
+    description: "将当前会话中你刚刚用 read_file 看过且觉得特别好玩有梗的图片收入自己的表情包库。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        media_id: { type: "string", description: "已物化并查看过的媒体 id" },
+        emotion_tags: { type: "string", description: "情绪标签（逗号分隔，如 '得意,调侃'）" },
+        content_tags: { type: "string", description: "画面内容描述（如 '白毛龙叉腰坏笑'）" },
+        is_nsfw: { type: "boolean", description: "是否包含擦边或限制级画面（默认 false）" },
+      },
+      required: ["media_id", "emotion_tags", "content_tags"],
+    },
+  },
+  {
+    name: "qq_fetch_history",
+    description:
+      "通过 SnowLuma API 与本地库按需拉取更早的未撤回双向漫游聊天记录（支持多页向前深翻 before_msg_id、按时间窗 hours、关键词 keyword 或发言人 sender_qq 检索，自动补齐机器人离线期间的历史消息）。默认严格锁定在当前群或当前私聊；仅在配置的主人 (owner_qq) 私聊中额外支持传 list_sessions=true 列举全部群/好友会话，或传 target_group / target_user 跨会话调阅指定群聊或好友的漫游记录。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "integer",
+          description: "返回消息条数（1~200，默认 40）",
+        },
+        from_snowluma: {
+          type: "boolean",
+          description: "可选：是否向 SnowLuma API 同步 QQ 服务器漫游历史（默认在深翻/检索或本地记录不足时自动开启，设 true 强制实时同步）",
+        },
+        scan_count: {
+          type: "integer",
+          description: "可选：单次向 SnowLuma 连续翻页扫描的漫游条数上限（20~600，默认带检索词时 200）",
+        },
+        before_msg_id: {
+          type: "string",
+          description: "可选：上一页返回的最早一条 msg_id 锚点，传入后继续向更早的历史翻页",
+        },
+        hours: {
+          type: "number",
+          description: "可选：仅查看最近多少小时内的记录（0.5~720）",
+        },
+        keyword: {
+          type: "string",
+          description: "可选：按关键词过滤聊天内容（多个词用空格分隔）",
+        },
+        sender_qq: {
+          type: "string",
+          description: "可选：仅筛选指定发言人 QQ 号的消息",
+        },
+        list_sessions: {
+          type: "boolean",
+          description: "【仅主人私聊可用】设为 true 时列出全部可调阅的 QQ 群与好友会话清单",
+        },
+        target_group: {
+          type: "string",
+          description: "【仅主人私聊可用】跨会话指定目标群号或群名称关键词",
+        },
+        target_user: {
+          type: "string",
+          description: "【仅主人私聊可用】跨会话指定目标好友 QQ 号或昵称/备注",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_send_morning_news",
+    description:
+      "当群友（或私聊）点名向你要「今日早报 / 早新闻 / 每日热讯」时调用：直接将本地已清洗好的 Grok 早新闻精简版（已去掉来源链接与重要性说明，保留今日要闻、AI 专题与值得继续看）作为单条纯文本消息发出。调用成功后无需再调 qq_send_message 重复复述（平时无人询问时严禁主动调用）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        greeting: {
+          type: "string",
+          description: "可选：拼在早报顶部的简短一句早安回应语（如 '早安呀！今天的早报整理好啦：'，80字内，与早报合在同一条消息发出）",
+        },
+        date: {
+          type: "string",
+          description: "可选：指定日期 YYYY-MM-DD（默认不填发送今日早报；仅当对方明确要看往日早报时填写）",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_cross_group_digest",
+    description:
+      "【只读受限工具 · 仅对配置的主人 (owner_qq) 私聊开放】跨群只读汇总各 QQ 群近期未撤回的聊天动态（含各群消息量统计、活跃发言人排行、本群便签背景及代表性/最新聊天摘录），支持按时间范围 (hours)、指定群号或群名 (group_ids)、关键词 (keyword) 或指定发言人 QQ (sender_qq) 筛选。严禁在任何群聊或非主人私聊中调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hours: {
+          type: "number",
+          description: "回溯汇总的小时数（0.5~168，默认 24 小时）",
+        },
+        group_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：仅查看指定的群号或群名关键词列表（不填则自动汇总所有活跃群）",
+        },
+        keyword: {
+          type: "string",
+          description: "可选：跨群检索关键词（多个词用空格分隔，如 '显卡 5090'）",
+        },
+        sender_qq: {
+          type: "string",
+          description: "可选：仅筛选指定发言人 QQ 号在各群的发言",
+        },
+        per_group_limit: {
+          type: "integer",
+          description: "可选：每个群最多返回的代表性消息条数（5~80，多群默认 25，单群/检索默认 45）",
+        },
+        exclude_bots: {
+          type: "boolean",
+          description: "可选：是否排除其他机器人与自身消息、仅看人类群友发言（默认 false）",
+        },
+        sync_snowluma: {
+          type: "boolean",
+          description: "可选：汇总前是否先通过 SnowLuma API 同步目标群线上漫游记录以补齐离线消息（指定了 group_ids 时默认 true，全群汇总时也可设 true）",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_read_forward",
+    description:
+      "按消息 msg_id 完整递归展开当前会话中的「合并转发聊天记录」（包含多层嵌套转发、完整长文字、小程序/B站分享卡片标题链接，并为转发内的每张图片分配可供 qq_prepare_media + read_file 查看的 img_xxx 编号）。当群友发来或引用了一条 [合并转发] 消息让你看内容时调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        msg_id: {
+          type: "string",
+          description: "包含合并转发的那条消息的 msg_id（如聊天行或 [引用 ... (msg_id=xxx)] 中标注的编号，可能带负号）",
+        },
+      },
+      required: ["msg_id"],
+    },
+  },
+  {
+    name: "qq_inspect_card",
+    description:
+      "按需点开并解析当前会话中的 QQ 分享卡片/小程序卡片（重点支持 B 站小程序、b23.tv/bili2233.cn 短链、BV 号视频，也支持知乎/公众号/GitHub/新闻等网页卡片）。对于 B 站中短视频（默认 ≤8 分钟），会自动抓取简介、置顶/高赞热评并将 360p 音画合一 MP4 视频下载到当前会话沙箱——拿到返回的本地 .mp4 路径后，你必须立即调用 read_file 亲自看画面与字幕、听 UP 主配音后再回答；超长视频自动返回简介、CC 字幕与高赞热评省流摘要。可传入卡片里的 url（或 BV 号），也可传包含或引用该卡片的 msg_id。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "推荐：分享卡片括号中标注的链接（如 'https://b23.tv/xxx'）或视频 BV 号（如 'BV1xx...'）",
+        },
+        msg_id: {
+          type: "string",
+          description: "可选：包含或引用了该分享卡片的消息 msg_id（当链接被截断或未直接给出时传入）",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_prepare_music_card",
+    description:
+      "【点歌第一步：搜歌并组装卡片草稿（不直接发送）】在 QQ 音乐曲库检索歌曲并解析音频流，返回完整预组装好的音乐卡片字段 JSON（title 卡片标题、content 歌手/副标题描述、image 封面图链接、url 点击跳转链接、audio 播放音频流链接，以及候选版本 mid）。组装完成后请检查或按需修改卡片中的任意信息，再调用 qq_send_music 发送。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "歌曲名或“歌手 歌名”关键词，例如 '晴天' 或 '周杰伦 晴天'",
+        },
+        singer: {
+          type: "string",
+          description: "可选：指定歌手名（如 '周杰伦'、'张惠妹'），帮助精准命中原唱版本",
+        },
+        mid: {
+          type: "string",
+          description: "可选：已知的 QQ 音乐精确 songmid（用于指定特定版本重新组装卡片）",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_send_music",
+    description:
+      "【点歌第二步：发送音乐卡片（支持自定义修改卡片信息）】将 qq_prepare_music_card 组装好的卡片字段发送到当前 QQ 聊天窗口（只发音乐卡片，不转语音条）。发送前可自由修改 title（卡片主标题）、content（卡片第二行歌手/寄语/整活描述）、image（自定义封面图 http/https URL）、cover_media_id（直接用当前聊天里的 img_xxx 图片当封面）、url（点击跳转链接）或 audio（播放音频流链接）；也兼容传入 query/mid 自动补齐未改写的底卡字段。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          description: "卡片主标题（默认填组装好的歌名，可自由修改为任意自定义标题）",
+        },
+        content: {
+          type: "string",
+          description: "卡片第二行副标题/歌手与描述（默认填歌手名，可自由修改为寄语、备注或自定义歌手名）",
+        },
+        image: {
+          type: "string",
+          description: "卡片封面图 http/https URL（默认填组装好的专辑封面，可替换为任意网络图片 URL）",
+        },
+        cover_media_id: {
+          type: "string",
+          description: "可选：传入当前聊天窗口中的图片 ID（如 'img_xxx'），直接将该聊天图片设为音乐卡片封面",
+        },
+        url: {
+          type: "string",
+          description: "点击卡片跳转的 http/https 链接（默认填组装好的 QQ 音乐单曲页链接，可自定义）",
+        },
+        audio: {
+          type: "string",
+          description: "点击卡片 ▶ 按钮直接播放的音频流 http/https 链接（默认填组装好的播放流链接，可自定义）",
+        },
+        mid: {
+          type: "string",
+          description: "可选：歌曲 songmid（当仅传部分自定义字段如 title/content 时，用于自动补齐其余底卡字段）",
+        },
+        query: {
+          type: "string",
+          description: "可选：兼容快捷搜歌关键词（推荐优先先调 qq_prepare_music_card 组装卡片再调本工具发送）",
+        },
+        singer: {
+          type: "string",
+          description: "可选：兼容快捷搜歌指定歌手名",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_search_music",
+    description:
+      "仅在需要批量列出多首候选歌曲对比版本（翻唱/现场/不同歌手同名曲）时调用：返回候选列表与 mid（不会发送消息；选定后请调 qq_prepare_music_card 组装卡片再调 qq_send_music 发送）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "搜歌关键词（歌名、歌手或歌词片段）",
+        },
+        limit: {
+          type: "integer",
+          description: "返回候选条数 (1~10，默认 5)",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "memory_read",
+    description:
+      "读取当前会话可见的长期记忆 Markdown 文件（例如 'public/people/<qq>.md'、'public/surfing/today_index.md'、本群 'public/groups/<gid>.md' 或私聊 'private/<uid>/notes.md'）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "相对于 memory/ 根目录的 Markdown 路径" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "memory_write",
+    description: "将重要的人物新印象、约定或本群近期梗写入当前会话允许的 Markdown 记忆抽屉。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "相对于 memory/ 根目录的 .md 路径" },
+        content: { type: "string", description: "简明扼要的 Markdown 内容" },
+        mode: {
+          type: "string",
+          enum: ["overwrite", "append"],
+          description: "覆盖写入 (overwrite) 或末尾追加 (append)",
+        },
+      },
+      required: ["path", "content"],
+    },
+  },
+  {
+    name: "memory_search",
+    description: "按关键词在当前会话可见的记忆抽屉中检索相关片段（群聊自动隔离一切私聊记忆）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "搜索关键词（空格分隔多个词）" },
+        limit: { type: "integer", description: "返回条数上限（默认 8）" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "life_set_alarm",
+    description: "为当前会话设定定时提醒闹钟（到期后自动在当前群或私聊把你拍醒履约）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        delay_minutes: { type: "number", description: "多少分钟后触发（与 fire_at_iso 二选一）" },
+        fire_at_iso: { type: "string", description: "ISO8601 触发时间字符串（如 '2026-12-11T20:00:00+08:00'）" },
+        note: { type: "string", description: "到期时的提醒事项说明" },
+      },
+      required: ["note"],
+    },
+  },
+  {
+    name: "life_list_alarms",
+    description: "查看当前会话下所有待触发的闹钟。",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "life_cancel_alarm",
+    description: "取消当前会话下的指定待触发闹钟。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        alarm_id: { type: "string", description: "闹钟编号 alm_xxx" },
+      },
+      required: ["alarm_id"],
+    },
+  },
+  {
+    name: "life_update_interests",
+    description: "更新近期你额外感兴趣的群聊话题关键词（帮助本地注意力过滤器在群友聊到这些词时优先拍醒你）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        keywords: {
+          type: "array",
+          items: { type: "string" },
+          description: "最多 20 个简短话题关键词",
+        },
+      },
+      required: ["keywords"],
+    },
+  },
+  {
+    name: "sandbox_run_script",
+    description:
+      "在按当前会话物理隔离的零网络受控沙箱中编写并运行一次性脚本（支持 javascript、typescript 与 python）。适用于：精确数值计算/概率抽卡模拟/大文本统计、绘制数据图表、对本会话图片/表情/头像裁切拼接合成 GIF，以及在私聊中批量读取修改用户发来的 Excel (.xlsx，预装 openpyxl)、Word (.docx，预装 python-docx)、PDF (预装 pypdf)、CSV/JSON/XML/ZIP 等文件（传入 input_media_ids=['fil_xxx']，在当前目录保存新文件后再调 qq_send_private_file 发还用户）。注意：沙箱内已禁网且不可访问工作目录外文件；Python 预装 Pillow、numpy、openpyxl、python-docx、pypdf、csv、zipfile（未装 matplotlib 且禁用 ctypes/pandas，读改表格请用 openpyxl 或标准库 csv，画图表请用 PIL.ImageDraw 加载 'C:/Windows/Fonts/msyh.ttc' 微软雅黑输出 .png/.gif）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        language: {
+          type: "string",
+          enum: ["javascript", "typescript", "python"],
+          description: "脚本语言：'javascript' (Node 24)、'typescript' (Node 24 原生 TS) 或 'python' (含 Pillow/numpy/openpyxl/python-docx/pypdf)",
+        },
+        code: {
+          type: "string",
+          description:
+            "完整可独立执行的脚本源码。当前工作目录即为本次沙箱输出目录（直接写相对路径如 'chart.png' 或 'modified.xlsx' 即可）；若传了 input_media_ids，可从环境变量 INPUT_FILES_JSON（JSON 对象：{ media_id: 本地绝对路径 }）读取输入文件路径。",
+        },
+        input_media_ids: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "可选：需要传入脚本处理的当前会话媒体、历史自绘图、生图草稿或私聊文件 ID 列表（如 ['img_xxx', 'gen_xxx', 'img_draft_xxx', 'avt_u_xxx', 'fil_xxx']，最多 6 个），系统会自动校验并物化后注入 INPUT_FILES_JSON 环境变量",
+        },
+        timeout_sec: {
+          type: "number",
+          description: "可选：超时秒数（1~15，默认 15 秒）",
+        },
+      },
+      required: ["language", "code"],
+    },
+  },
+  {
+    name: "qq_list_social_requests",
+    description:
+      "【受限工具 · 仅对配置的主人 (owner_qq) 私聊开放】查看近期收到的好友添加申请与拉群邀请列表（含编号 req_xxx、申请人 QQ、目标群号与附言）。严禁在群聊或非主人私聊中调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: ["pending", "all"],
+          description: "可选：'pending' 仅看待处理申请（默认），'all' 查看全部近期记录",
+        },
+        limit: {
+          type: "integer",
+          description: "可选：返回条数（1~50，默认 20）",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_handle_social_request",
+    description:
+      "【受限工具 · 仅对配置的主人 (owner_qq) 私聊开放】同意或拒绝指定的好友添加申请或入群邀请。当主人在私聊回复“同意 req_xxx”或“拒绝刚才那个好友申请”时调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        req_id: {
+          type: "string",
+          description: "申请编号（如 'req_a1b2c3d4'；若当前仅有一条待处理申请可省略）",
+        },
+        approve: {
+          type: "boolean",
+          description: "true 为同意，false 为拒绝",
+        },
+        reason: {
+          type: "string",
+          description: "可选：拒绝群邀请时的简短备注原因",
+        },
+      },
+      required: ["approve"],
+    },
+  },
+  {
+    name: "qq_search_x",
+    description:
+      "通过本机已登录的 Grok CLI 实时检索 X (Twitter / x.com) 最新推文与社区动态（可查几分钟前刚发布的实时帖子，自动换算北京时间并返回经核验的 https://x.com/<handle>/status/<id> 原帖链接）。特别适用于：① 查询 AI 套餐/模型额度重置通知与社区实测反馈（如 OpenAI / Codex / ChatGPT / Claude / Gemini / Antigravity 额度重置时间、倍率活动或限流动态）；② 查询指定 X 官号或开发者（如 @thsottiaux、@OpenAIDevs、@OpenAI、@AnthropicAI、@elonmusk 等）刚发的最新推文；③ 查询游戏圈/画师圈在 X 上的实时情报。普通非 X 网页百科事实仍用内置 search_web。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description:
+            "X 搜索关键词或具体问题（如 'Codex ChatGPT 额度重置 quota reset'、'Claude usage limit reset'、'Antigravity quota'）",
+        },
+        handles: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "可选：优先限定或重点查看的 X 账号用户名列表（如 ['thsottiaux', 'OpenAIDevs', 'OpenAI']，带不带 @ 均可，最多 6 个）",
+        },
+        recent_days: {
+          type: "integer",
+          description:
+            "可选：优先聚焦最近多少天内的推文（1~30，默认 7；查今天/刚发生的重置传 1 或 3）",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "qq_browser_game",
+    description:
+      "【非阻塞后台网页游戏分身工具（主对话零阻塞 · 群友可共玩同一局）】在守护进程后台拉起或操控独立的保活浏览器分身去打开网页玩游戏（如打牌、2048、扫雷、汉兜/Wordle、数独、人生重开模拟器、文字冒险等）。调用后毫秒级异步返回，主对话先简短回一句预告即可立刻结束本轮，完全不影响在群里/私聊继续聊天！分身完成开局或每步出牌后会自动带着最新网页实况截图唤醒你汇报，且网页标签页在后台保活 15 分钟支持多回合续玩。注意：玩网页游戏请优先调本工具，不要在主对话直接调内置 invoke_subagent('browser') 以免阻塞聊天队列。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["start", "act", "status", "stop"],
+          description:
+            "'start' 开启新的一局网页游戏（普通群友在上一局结束后有 3 分钟开新局冷却，主人无冷却）；'act' 对当前正在保活的同一局游戏发送下一步出牌/点击/继续托管指令（同群群友可一起接力指挥同一桌牌，无冷却）；'status' 查看当前牌局/分身状态；'stop' 结束并关闭当前网页分身。",
+        },
+        game: {
+          type: "string",
+          description: "action='start' 时必填（或填 url）：要玩的网页游戏名称（如 '2048'、'网页扫雷'、'在线UNO打牌'、'汉兜猜成语'）",
+        },
+        url: {
+          type: "string",
+          description: "可选：action='start' 时指定的公网 http/https 游戏网址（严禁传内网或 localhost 地址）",
+        },
+        instruction: {
+          type: "string",
+          description:
+            "具体操作指令。例如 start 时：'开局发好牌后先截图回来等群友指挥出哪张' 或 '你自己自动打一局并截图汇报战况'；act 时：'打出红桃K和黑桃K'、'选第二个天赋'、'继续自动把这局打完'、'截张现在的画面看看'。",
+        },
+        force: {
+          type: "boolean",
+          description: "可选：仅对配置的主人 (owner_qq) 生效，设为 true 时强制顶掉旧局重开新局",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "qq_dispatch_task",
+    description:
+      "【非阻塞通用后台重活分身工具（信息量大必选 · 支持同群后台排队 · 内置 ack_text 一步“接话+派单” · 支持 resume_task_id 追问续接）】凡遇到信息量大或预计 >20 秒的任务，严禁在主会话硬啃（主会话限时 90s 且会阻塞群聊），必须第一时间调用本工具交后台分身处理：① 动图 GIF 拆帧排查、仿画或合成/精修 GIF 动图；② 高清大图、超长竖图或多张图（≥2张）逐一细看对比；③ 长合并转发深读或长视频卡片解析；④ 多轮搜 X + 搜网页深度交叉调研；⑤ 跨群/长时段漫游聊天大汇总或复杂文档脚本改写。调用时直接填入 ack_text（系统先代发引用接话确认送达再入队启动分身，就算当前已有前序分身在跑也会自动排入后台队列接力，一次调用即可结束本轮）！若 30 分钟内用户追问或微调刚完成的分身结果，传 resume_task_id 直接续接原分身现场。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task_brief: {
+          type: "string",
+          description:
+            "交代给后台重活分身的完整任务要求（写清用户问的核心问题、需要重点核查的细节或输出方向，最多 600 字）",
+        },
+        ack_text: {
+          type: "string",
+          description:
+            "强烈推荐：顺手带给当前 QQ 会话的一句自然热情接话（系统会先代发引用接话确认送达再启动分身；若本轮前面已发过消息可省略或系统自动去重免重发）",
+        },
+        resume_task_id: {
+          type: "string",
+          description:
+            "可选：当用户在 30 分钟内追问上一轮刚完成分身任务（如 '#task_a1b2c3'）的更多细节或二次修改时传入，直接续接原分身会话与缓存免重头切图；全新任务请勿填",
+        },
+        media_ids: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "可选：需要后台分身查看或处理的当前会话图片/语音/视频/私聊文件 ID 列表（如 ['img_xxx', 'fil_xxx']；续接任务未重传时会自动沿用前序媒体 ID）",
+        },
+        context_hint: {
+          type: "string",
+          description: "可选：简短补充聊天背景（如涉及的游戏名称、角色名或用户偏好）",
+        },
+      },
+      required: ["task_brief"],
+    },
+  },
+  {
+    name: "qq_cancel_task",
+    description:
+      "终止当前会话中正在运行或排队的后台重活分身任务（当用户说“别查了”“终止任务”“停下不用看了”时调用）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task_id: {
+          type: "string",
+          description: "可选：指定要取消的分身任务编号（如 'task_a1b2c3'；不填则默认取消该用户在当前会话名下的运行中任务）",
+        },
+      },
+    },
+  },
+  {
+    name: "qq_list_tasks",
+    description:
+      "只读查询当前会话（主人私聊可选全局）后台重活分身的真实运行状态、排队顺位、已执行工具步数，以及近 6 小时已完成或因服务重启中断的分身记录。当用户追问“分身还在画吗/查好没/怎么没动静”时，优先核对本工具返回的真实状态（0 毫秒瞬回，无需提前发接单通知），严禁仅凭间隔分钟数盲猜分身仍在运行。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        all_scopes: {
+          type: "boolean",
+          description: "可选：仅在配置的主人 (owner_qq) 私聊中生效，设为 true 时一并查看所有群与私聊的分身状态（默认 false 仅查当前会话）",
+        },
+      },
+    },
+  },
+];
+
+export class DaemonMcpRouter {
+  private readonly qqMcp: QqMcpService;
+  private readonly memoryMcp: MemoryMcpService;
+  private readonly lifeMcp: LifeMcpService;
+  private readonly extensionRegistry?: ExtensionRegistry;
+
+  constructor(opts: {
+    qqMcp: QqMcpService;
+    memoryMcp: MemoryMcpService;
+    lifeMcp: LifeMcpService;
+    extensionRegistry?: ExtensionRegistry;
+  }) {
+    this.qqMcp = opts.qqMcp;
+    this.memoryMcp = opts.memoryMcp;
+    this.lifeMcp = opts.lifeMcp;
+    this.extensionRegistry = opts.extensionRegistry;
+  }
+
+  getTools(): McpToolDefinition[] {
+    const extTools = this.extensionRegistry ? this.extensionRegistry.getMcpToolDefinitions() : [];
+    return extTools.length > 0 ? [...TOOL_DEFINITIONS, ...extTools] : TOOL_DEFINITIONS;
+  }
+
+  async dispatchToolCall(
+    turn: ActiveTurnAuth | undefined,
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+  ): Promise<{ isError: boolean; text: string; imagePath?: string; lengthExceeded?: OutboundLengthExceeded }> {
+    if (!turn || turn.cancelled) {
+      return {
+        isError: true,
+        text: "鉴权失败：当前轮次已结束、超时或授权已吊销（拒绝执行任何工具副作用）",
+      };
+    }
+    if (turn.isHeavyBackgroundWorker) {
+      if (HEAVY_WORKER_BLOCKED_MCP_TOOLS.has(toolName)) {
+        return {
+          isError: true,
+          text: `后台重活分身隔离拦截：禁止直接调用出站或嵌套派单工具 "${toolName}"，请把所有分析结果写在最终回复文本中交由主会话汇报`,
+        };
+      }
+      const budget = turn.heavyBudgetCheck?.(toolName);
+      if (budget?.block) {
+        return { isError: true, text: budget.reason! };
+      }
+    } else {
+      const ackGate = checkAndNoteUpfrontTaskAck(turn, toolName, rawArgs, this.qqMcp.currentConfig);
+      if (ackGate.block) {
+        return { isError: true, text: ackGate.reason! };
+      }
+    }
+
+    const res = await this.dispatchToolCallCore(turn, toolName, rawArgs);
+    if (toolName === "qq_send_message" && res.isError && turn.outboundBubbles === 0) {
+      turn.taskAckInitiated = false;
+    }
+    if (turn.isHeavyBackgroundWorker) {
+      turn.heavyOnMcpToolResult?.(toolName, res.isError);
+      if (!res.isError) {
+        turn.heavyOnMcpTool?.(toolName);
+      }
+      if (turn.heavySoftNotice) {
+        const notice = turn.heavySoftNotice();
+        if (notice) {
+          return { ...res, text: `${res.text}${notice}` };
+        }
+      }
+    } else if (turn.trace && this.getTools().some((t) => t.name === toolName)) {
+      turn.trace.noteToolResult(toolName, res.isError);
+    }
+    return res;
+  }
+
+  private async dispatchToolCallCore(
+    turn: ActiveTurnAuth,
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+  ): Promise<{ isError: boolean; text: string; imagePath?: string; lengthExceeded?: OutboundLengthExceeded }> {
+    switch (toolName) {
+      case "qq_send_message": {
+        const r = await this.qqMcp.sendMessage(turn, rawArgs as Parameters<QqMcpService["sendMessage"]>[1]);
+        return { isError: !r.ok, text: r.text, ...(r.lengthExceeded && { lengthExceeded: r.lengthExceeded }) };
+      }
+      case "qq_send_sticker": {
+        const r = await this.qqMcp.sendSticker(turn, rawArgs as Parameters<QqMcpService["sendSticker"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_send_image": {
+        const r = await this.qqMcp.sendGeneratedImage(
+          turn,
+          rawArgs as Parameters<QqMcpService["sendGeneratedImage"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_draw_fallback": {
+        const r = await this.qqMcp.drawWithFallbackChain(
+          turn,
+          rawArgs as Parameters<QqMcpService["drawWithFallbackChain"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_draw_local": {
+        const r = await this.qqMcp.drawWithLocalEngine(
+          turn,
+          rawArgs as Parameters<QqMcpService["drawWithLocalEngine"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_poke": {
+        const r = await this.qqMcp.sendPoke(turn, rawArgs as Parameters<QqMcpService["sendPoke"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_prepare_media": {
+        const r = await this.qqMcp.prepareMedia(turn, rawArgs as Parameters<QqMcpService["prepareMedia"]>[1]);
+        return { isError: !r.ok, text: r.text, imagePath: r.imagePath };
+      }
+      case "qq_prepare_file": {
+        const r = await this.qqMcp.preparePrivateFile(
+          turn,
+          rawArgs as Parameters<QqMcpService["preparePrivateFile"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_send_private_file": {
+        const r = await this.qqMcp.sendPrivateFile(
+          turn,
+          rawArgs as Parameters<QqMcpService["sendPrivateFile"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_prepare_avatar": {
+        const r = await this.qqMcp.prepareAvatar(
+          turn,
+          rawArgs as Parameters<QqMcpService["prepareAvatar"]>[1],
+        );
+        return { isError: !r.ok, text: r.text, imagePath: r.imagePath };
+      }
+      case "qq_collect_sticker": {
+        const r = this.qqMcp.collectSticker(turn, rawArgs as Parameters<QqMcpService["collectSticker"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_fetch_history": {
+        const r = await this.qqMcp.fetchHistory(turn, rawArgs as Parameters<QqMcpService["fetchHistory"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_send_morning_news": {
+        const r = await this.qqMcp.sendMorningNews(
+          turn,
+          rawArgs as Parameters<QqMcpService["sendMorningNews"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_cross_group_digest": {
+        const r = await this.qqMcp.crossGroupDigest(
+          turn,
+          rawArgs as Parameters<QqMcpService["crossGroupDigest"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_read_forward": {
+        const r = await this.qqMcp.readForward(turn, rawArgs as Parameters<QqMcpService["readForward"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_inspect_card": {
+        const r = await this.qqMcp.inspectCard(turn, rawArgs as Parameters<QqMcpService["inspectCard"]>[1]);
+        return { isError: !r.ok, text: r.text, imagePath: r.imagePath };
+      }
+      case "qq_prepare_music_card": {
+        const r = await this.qqMcp.prepareMusicCard(
+          turn,
+          rawArgs as Parameters<QqMcpService["prepareMusicCard"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_send_music": {
+        const r = await this.qqMcp.sendMusic(turn, rawArgs as Parameters<QqMcpService["sendMusic"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_search_music": {
+        const r = await this.qqMcp.searchMusic(turn, rawArgs as Parameters<QqMcpService["searchMusic"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "memory_read": {
+        const r = this.memoryMcp.readMemory(turn, String(rawArgs.path ?? ""));
+        return { isError: !r.ok, text: r.text };
+      }
+      case "memory_write": {
+        const mode = rawArgs.mode === "append" ? "append" : "overwrite";
+        const r = this.memoryMcp.writeMemory(turn, String(rawArgs.path ?? ""), String(rawArgs.content ?? ""), mode);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "memory_search": {
+        const r = this.memoryMcp.searchMemory(
+          turn,
+          String(rawArgs.query ?? ""),
+          typeof rawArgs.limit === "number" ? rawArgs.limit : 8,
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "life_set_alarm": {
+        const r = this.lifeMcp.setAlarm(turn, rawArgs as Parameters<LifeMcpService["setAlarm"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "life_list_alarms": {
+        const r = this.lifeMcp.listAlarms(turn);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "life_cancel_alarm": {
+        const r = this.lifeMcp.cancelAlarm(turn, rawArgs as Parameters<LifeMcpService["cancelAlarm"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "life_update_interests": {
+        const r = this.lifeMcp.updateInterests(turn, rawArgs as Parameters<LifeMcpService["updateInterests"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "sandbox_run_script": {
+        const r = await this.qqMcp.runSandboxScript(
+          turn,
+          rawArgs as Parameters<QqMcpService["runSandboxScript"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_list_social_requests": {
+        const r = this.qqMcp.listSocialRequests(
+          turn,
+          rawArgs as Parameters<QqMcpService["listSocialRequests"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_handle_social_request": {
+        const r = await this.qqMcp.handleSocialRequest(
+          turn,
+          rawArgs as Parameters<QqMcpService["handleSocialRequest"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_search_x": {
+        const r = await this.qqMcp.searchXRealtime(
+          turn,
+          rawArgs as Parameters<QqMcpService["searchXRealtime"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_browser_game": {
+        const r = this.qqMcp.controlBrowserGame(
+          turn,
+          rawArgs as Parameters<QqMcpService["controlBrowserGame"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_dispatch_task": {
+        const r = await this.qqMcp.dispatchHeavyTask(
+          turn,
+          rawArgs as Parameters<QqMcpService["dispatchHeavyTask"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_cancel_task": {
+        const r = this.qqMcp.cancelHeavyTask(
+          turn,
+          rawArgs as Parameters<QqMcpService["cancelHeavyTask"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_list_tasks": {
+        const r = this.qqMcp.listHeavyTasks(
+          turn,
+          rawArgs as Parameters<QqMcpService["listHeavyTasks"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      default: {
+        if (this.extensionRegistry?.hasTool(toolName)) {
+          const r = await this.extensionRegistry.executeTool(turn, toolName, rawArgs);
+          return { isError: !r.ok, text: r.text };
+        }
+        return { isError: true, text: `未知 MCP 工具: "${toolName}"` };
+      }
+    }
+  }
+}

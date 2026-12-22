@@ -1,0 +1,952 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { createInterface, type Interface as ReadlineInterface } from "node:readline";
+import type { ConfigManager } from "../config.ts";
+import type { RuntimeDB } from "../db.ts";
+import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import type { AgentDriver, QuotaStatus, TurnExecutionResult } from "./types.ts";
+
+interface PendingTurnResolver {
+  turnAuth: ActiveTurnAuth;
+  startedMs: number;
+  lastActivityMs: number;
+  monologueChunks: string[];
+  lastStepContextTokens: number;
+  observedConversationId: string;
+  resolve: (res: TurnExecutionResult) => void;
+  watchdogTimer: NodeJS.Timeout | null;
+}
+
+interface WarmWorker {
+  scopeKey: string;
+  procGen: string;
+  modelId: string;
+  personaHash: string;
+  conversationId: string;
+  child: ChildProcessWithoutNullStreams;
+  rl: ReadlineInterface;
+  busy: boolean;
+  lastUsedMs: number;
+  initDone: boolean;
+  pendingTurn: PendingTurnResolver | null;
+  recycleAfterTurn: boolean;
+  pendingSleepRotationMs: number;
+}
+
+function killProcessTreeWindows(pid: number | undefined): void {
+  if (!pid || pid <= 0) return;
+  try {
+    if (process.platform === "win32") {
+      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { windowsHide: true, stdio: "ignore" });
+    } else {
+      process.kill(pid, "SIGKILL");
+    }
+  } catch {
+    // Process already exited
+  }
+}
+
+/**
+ * 解析结构化 JSON 输出：兼容模型在 --json-schema 下仍偶发包裹 ```json ... ``` Markdown 代码围栏或前后空行的情况，
+ * 避免 SleepRunner 记忆蒸馏与超长会话轮转因首字符 '`' 抛 SyntaxError。
+ */
+export function parseStructuredJsonResponse<T>(rawText: string): T {
+  const trimmed = String(rawText ?? "").trim();
+  if (!trimmed) {
+    return {} as T;
+  }
+  let firstErr: unknown;
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch (e) {
+    firstErr = e;
+  }
+
+  const exactFence = trimmed.match(/^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```\s*$/i);
+  if (exactFence && exactFence[1]) {
+    try {
+      return JSON.parse(exactFence[1].trim()) as T;
+    } catch {
+      /* continue */
+    }
+  }
+
+  const embeddedFence = trimmed.match(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n?```/i);
+  if (embeddedFence && embeddedFence[1]) {
+    try {
+      return JSON.parse(embeddedFence[1].trim()) as T;
+    } catch {
+      /* continue */
+    }
+  }
+
+  const firstObj = trimmed.indexOf("{");
+  const lastObj = trimmed.lastIndexOf("}");
+  const firstArr = trimmed.indexOf("[");
+  const lastArr = trimmed.lastIndexOf("]");
+  if (firstObj >= 0 && lastObj > firstObj && (firstArr < 0 || firstObj < firstArr)) {
+    try {
+      return JSON.parse(trimmed.slice(firstObj, lastObj + 1)) as T;
+    } catch {
+      /* continue */
+    }
+  }
+  if (firstArr >= 0 && lastArr > firstArr) {
+    try {
+      return JSON.parse(trimmed.slice(firstArr, lastArr + 1)) as T;
+    } catch {
+      /* continue */
+    }
+  }
+
+  throw firstErr instanceof Error ? firstErr : new Error(String(firstErr));
+}
+
+export class AgySessionPool implements AgentDriver {
+  readonly backend = "agy" as const;
+  private readonly configMgr: ConfigManager;
+  private readonly db: RuntimeDB;
+  private readonly agentHomeDir: string;
+  private readonly ipcPort: number;
+  private readonly ipcSecret: string;
+  private readonly quotaStatePath: string;
+  private readonly workers = new Map<string, WarmWorker>();
+  private readonly activeTurnsByProcGen = new Map<string, ActiveTurnAuth>();
+  private readonly scopeLocks = new Map<string, Promise<void>>();
+  private quotaStatus: QuotaStatus | null = null;
+  private activeModelMode: "normal" | "stepdown" | "emergency" = "normal";
+  private closed = false;
+
+  constructor(opts: {
+    configMgr: ConfigManager;
+    db: RuntimeDB;
+    agentHomeDir: string;
+    stateDir: string;
+    ipcPort: number;
+    ipcSecret: string;
+  }) {
+    this.configMgr = opts.configMgr;
+    this.db = opts.db;
+    this.agentHomeDir = path.resolve(opts.agentHomeDir);
+    this.ipcPort = opts.ipcPort;
+    this.ipcSecret = opts.ipcSecret;
+    this.quotaStatePath = path.join(path.resolve(opts.stateDir), "quota_state.json");
+    fs.mkdirSync(path.dirname(this.quotaStatePath), { recursive: true });
+    this.ensureSleepDistillerAgentProfile();
+  }
+
+  private ensureSleepDistillerAgentProfile(): void {
+    const profilePath = path.join(
+      this.agentHomeDir,
+      ".agents",
+      "agents",
+      "sleep-distiller",
+      "agent.md",
+    );
+    fs.mkdirSync(path.dirname(profilePath), { recursive: true });
+    const content = [
+      "---",
+      "name: sleep-distiller",
+      "description: 后台纯文本结构化记忆蒸馏器（零工具加载）。",
+      "tools: []",
+      "---",
+      "",
+      "你是后台结构化 JSON 提取与记忆整理器，仅根据输入文本输出符合 JSON Schema 的结果，不调用任何工具。",
+      "",
+    ].join("\n");
+    const existing = fs.existsSync(profilePath) ? fs.readFileSync(profilePath, "utf8") : "";
+    if (existing !== content) {
+      const tmp = `${profilePath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, content, "utf8");
+      fs.renameSync(tmp, profilePath);
+    }
+  }
+
+  /** 当主进程在 PreToolUse 或 MCP 收到工具请求/完成时刷新活跃时间戳，驱动滑动看门狗续期 */
+  touchTurnActivity(procGen: string): void {
+    if (!procGen) return;
+    for (const w of this.workers.values()) {
+      if (w.procGen === procGen && w.pendingTurn) {
+        w.pendingTurn.lastActivityMs = Date.now();
+        return;
+      }
+    }
+  }
+
+  /** 供 Daemon IPC (PreToolUse & MCP) 通过不可伪造的 procGen + scopeKey 查询当前有效轮次授权 */
+  resolveTurnAuth(scopeKey: string, procGen: string, conversationId?: string): ActiveTurnAuth | undefined {
+    if (procGen) {
+      const byGen = this.activeTurnsByProcGen.get(procGen);
+      if (byGen && byGen.scopeKey === scopeKey && !byGen.cancelled) {
+        if (conversationId && !byGen.conversationId) {
+          byGen.conversationId = conversationId;
+        }
+        return byGen;
+      }
+    }
+    if (conversationId) {
+      for (const turn of this.activeTurnsByProcGen.values()) {
+        if (turn.conversationId === conversationId && !turn.cancelled) {
+          return turn;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  get targetChatModel(): string {
+    const cfg = this.configMgr.snapshot.config;
+    return this.activeModelMode === "normal" ? cfg.models.primary_model : cfg.models.stepdown_model;
+  }
+
+  private buildChildEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+    const netCfg = this.configMgr.snapshot.config.network;
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      BOT_AGY_IPC_PORT: String(this.ipcPort),
+      BOT_AGY_IPC_SECRET: this.ipcSecret,
+      NO_PROXY: netCfg.no_proxy,
+      no_proxy: netCfg.no_proxy,
+      ...extra,
+    };
+    if (netCfg.proxy_url) {
+      env.HTTP_PROXY = netCfg.proxy_url;
+      env.HTTPS_PROXY = netCfg.proxy_url;
+      env.http_proxy = netCfg.proxy_url;
+      env.https_proxy = netCfg.proxy_url;
+    }
+    return env;
+  }
+
+  private async withScopeLock<T>(scopeKey: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.scopeLocks.get(scopeKey) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((res) => {
+      release = res;
+    });
+    this.scopeLocks.set(scopeKey, prev.then(() => next));
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.scopeLocks.get(scopeKey) === next) {
+        this.scopeLocks.delete(scopeKey);
+      }
+    }
+  }
+
+  private evictIdleIfNeeded(): void {
+    const maxWarm = this.configMgr.snapshot.config.models.session_pool_max_warm;
+    if (this.workers.size < maxWarm) return;
+
+    const idleWorkers = [...this.workers.values()]
+      .filter((w) => !w.busy)
+      .sort((a, b) => a.lastUsedMs - b.lastUsedMs);
+
+    while (this.workers.size >= maxWarm && idleWorkers.length > 0) {
+      const victim = idleWorkers.shift()!;
+      this.destroyWorker(victim, "lru_evict");
+    }
+  }
+
+  private destroyWorker(worker: WarmWorker, _reason: string): void {
+    this.workers.delete(worker.scopeKey);
+    try {
+      worker.rl.close();
+      worker.child.stdin.end();
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      if (worker.child.exitCode === null) {
+        killProcessTreeWindows(worker.child.pid);
+      }
+    }, 1200).unref();
+  }
+
+  private spawnWarmWorker(scopeKey: string, resumeConvId: string): WarmWorker {
+    const snap = this.configMgr.snapshot;
+    const cfg = snap.config;
+    const modelId = this.targetChatModel;
+    if (!modelId.startsWith(cfg.models.allowed_model_prefix)) {
+      throw new Error(`Model "${modelId}" blocked by allowed_model_prefix "${cfg.models.allowed_model_prefix}"`);
+    }
+
+    this.evictIdleIfNeeded();
+
+    const procGen = `pg_${crypto.randomBytes(8).toString("hex")}`;
+    const args = [
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--agent",
+      cfg.models.agent_name,
+      "--model",
+      modelId,
+      "--dangerously-skip-permissions",
+      "--disable-slash-commands",
+      "--settings",
+      JSON.stringify({ useG1Credits: false }),
+    ];
+    if (resumeConvId) {
+      args.push("--conversation", resumeConvId);
+    }
+
+    const child = spawn(cfg.models.agy_bin, args, {
+      cwd: this.agentHomeDir,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: this.buildChildEnv({
+        BOT_AGY_SCOPE_KEY: scopeKey,
+        BOT_AGY_PROC_GEN: procGen,
+        BOT_AGY_ROLE_MODE: "chat",
+      }),
+    });
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const worker: WarmWorker = {
+      scopeKey,
+      procGen,
+      modelId,
+      personaHash: snap.personaHash,
+      conversationId: resumeConvId,
+      child,
+      rl,
+      busy: false,
+      lastUsedMs: Date.now(),
+      initDone: false,
+      pendingTurn: null,
+      recycleAfterTurn: false,
+      pendingSleepRotationMs: 0,
+    };
+
+    let stderrTail = "";
+    child.stderr.on("data", (chunk) => {
+      stderrTail = (stderrTail + String(chunk)).slice(-800);
+    });
+
+    rl.on("line", (line) => {
+      this.handleWorkerLine(worker, line);
+    });
+
+    child.once("close", (code) => {
+      if (this.workers.get(scopeKey) === worker) {
+        this.workers.delete(scopeKey);
+      }
+      const pending = worker.pendingTurn;
+      if (pending) {
+        worker.pendingTurn = null;
+        pending.turnAuth.cancelled = true;
+        this.activeTurnsByProcGen.delete(worker.procGen);
+        if (pending.watchdogTimer) clearTimeout(pending.watchdogTimer);
+        pending.resolve({
+          conversationId: pending.observedConversationId || worker.conversationId,
+          monologueText: pending.monologueChunks.join(""),
+          lastStepContextTokens: pending.lastStepContextTokens,
+          cumulativeInputTokens: 0,
+          durationMs: Date.now() - pending.startedMs,
+          timedOut: false,
+          error: `agy worker exited unexpectedly (code=${code}): ${stderrTail.trim()}`,
+        });
+      }
+    });
+
+    this.workers.set(scopeKey, worker);
+    return worker;
+  }
+
+  private handleWorkerLine(worker: WarmWorker, line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) return;
+    let evt: Record<string, unknown>;
+    try {
+      evt = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const eventType = String(evt.event ?? "");
+    if (eventType === "init") {
+      worker.initDone = true;
+      const cid = String(evt.conversation_id ?? "");
+      if (cid) {
+        worker.conversationId = cid;
+        if (worker.pendingTurn) {
+          worker.pendingTurn.observedConversationId = cid;
+          worker.pendingTurn.turnAuth.conversationId = cid;
+        }
+      }
+      return;
+    }
+
+    const pending = worker.pendingTurn;
+    if (!pending) return;
+
+    if (eventType === "step_update") {
+      pending.lastActivityMs = Date.now();
+      const su = (evt.step_update ?? {}) as Record<string, unknown>;
+      const cid = String(su.conversation_id ?? "");
+      if (cid) {
+        worker.conversationId = cid;
+        pending.observedConversationId = cid;
+        pending.turnAuth.conversationId = cid;
+      }
+      const stepType = String(su.step_type ?? "");
+      const state = String(su.state ?? "");
+      if (stepType === "agent_response" && typeof su.text_delta === "string") {
+        pending.monologueChunks.push(su.text_delta);
+      }
+      // ISS-10: 取最后一次模型步骤的单步上下文长度 (input_tokens + cache_read_tokens)，而非会话累计数
+      if (su.usage && typeof su.usage === "object" && (stepType === "agent_response" || state === "DONE")) {
+        const u = su.usage as Record<string, unknown>;
+        const stepIn = Number(u.input_tokens ?? 0);
+        const stepCache = Number(u.cache_read_tokens ?? 0);
+        if (stepIn + stepCache > 0) {
+          pending.lastStepContextTokens = stepIn + stepCache;
+        }
+      }
+      return;
+    }
+
+    if (eventType === "result") {
+      const resObj = (evt.result ?? {}) as Record<string, unknown>;
+      const cid = String(resObj.conversation_id ?? pending.observedConversationId ?? worker.conversationId);
+      if (cid) {
+        worker.conversationId = cid;
+      }
+      const usage = (resObj.usage ?? {}) as Record<string, unknown>;
+      const cumulativeInput = Number(usage.input_tokens ?? 0);
+      const status = String(resObj.status ?? "");
+      const revoked = pending.turnAuth.cancelled;
+      const errMsg = revoked ? "轮次已撤销" : status !== "SUCCESS" ? String(resObj.error ?? `status=${status}`) : undefined;
+      const monologue =
+        pending.monologueChunks.length > 0
+          ? pending.monologueChunks.join("")
+          : String(resObj.response ?? "");
+
+      worker.pendingTurn = null;
+      worker.busy = false;
+      worker.lastUsedMs = Date.now();
+      pending.turnAuth.cancelled = true;
+      this.activeTurnsByProcGen.delete(worker.procGen);
+      if (pending.watchdogTimer) clearTimeout(pending.watchdogTimer);
+
+      const contextTokens =
+        pending.lastStepContextTokens > 0 ? pending.lastStepContextTokens : cumulativeInput;
+
+      if (worker.pendingSleepRotationMs > 0) {
+        this.db.upsertScopeSession({
+          scope_key: worker.scopeKey,
+          conversation_id: "",
+          model_id: this.targetChatModel,
+          persona_hash: this.configMgr.snapshot.personaHash,
+          last_context_tokens: 0,
+          cumulative_input_tokens: 0,
+          last_active_ms: Date.now(),
+          last_sleep_ms: worker.pendingSleepRotationMs,
+        });
+      } else if (cid && !revoked) {
+        const prevSession = this.db.getScopeSession(worker.scopeKey);
+        this.db.upsertScopeSession({
+          scope_key: worker.scopeKey,
+          conversation_id: cid,
+          model_id: worker.modelId,
+          persona_hash: worker.personaHash,
+          last_context_tokens: contextTokens,
+          cumulative_input_tokens: cumulativeInput,
+          last_active_ms: Date.now(),
+          last_sleep_ms: prevSession?.last_sleep_ms ?? 0,
+        });
+      }
+
+      // ISS-09: 若模型或人设在运行期间发生变更，在轮次边界优雅回收旧进程
+      if (
+        worker.recycleAfterTurn ||
+        worker.modelId !== this.targetChatModel ||
+        worker.personaHash !== this.configMgr.snapshot.personaHash
+      ) {
+        this.destroyWorker(worker, "turn_boundary_config_switch");
+      }
+
+      pending.resolve({
+        conversationId: cid,
+        monologueText: monologue.trim(),
+        lastStepContextTokens: contextTokens,
+        cumulativeInputTokens: cumulativeInput,
+        durationMs: Date.now() - pending.startedMs,
+        timedOut: false,
+        error: errMsg,
+      });
+    }
+  }
+
+  async executeTurn(
+    scopeKey: string,
+    promptText: string,
+    turnAuth: ActiveTurnAuth,
+  ): Promise<TurnExecutionResult> {
+    if (this.closed) {
+      throw new Error("AgySessionPool is shut down.");
+    }
+    return this.withScopeLock(scopeKey, async () => {
+      const snap = this.configMgr.snapshot;
+      const saved = this.db.getScopeSession(scopeKey);
+
+      // ISS-09: 若人设卡发生变更，该 scope 轮换全新 conversation_id（避免旧系统提示残留）
+      let resumeConvId = saved?.conversation_id ?? "";
+      if (saved && saved.persona_hash !== snap.personaHash) {
+        resumeConvId = "";
+        this.db.clearScopeConversation(scopeKey);
+      }
+
+      let worker = this.workers.get(scopeKey);
+      if (
+        worker &&
+        (worker.busy ||
+          worker.modelId !== this.targetChatModel ||
+          worker.personaHash !== snap.personaHash ||
+          (resumeConvId === "" && worker.conversationId !== ""))
+      ) {
+        this.destroyWorker(worker, "stale_worker_before_turn");
+        worker = undefined;
+      }
+
+      if (!worker) {
+        worker = this.spawnWarmWorker(scopeKey, resumeConvId);
+      }
+
+      turnAuth.procGen = worker.procGen;
+      turnAuth.conversationId = worker.conversationId;
+      turnAuth.cancelled = false;
+      this.activeTurnsByProcGen.set(worker.procGen, turnAuth);
+
+      worker.busy = true;
+      worker.lastUsedMs = Date.now();
+
+      return new Promise<TurnExecutionResult>((resolve) => {
+        const startedMs = Date.now();
+        const pending: PendingTurnResolver = {
+          turnAuth,
+          startedMs,
+          lastActivityMs: startedMs,
+          monologueChunks: [],
+          lastStepContextTokens: 0,
+          observedConversationId: worker!.conversationId,
+          resolve,
+          watchdogTimer: null,
+        };
+
+        // 双层滑动活跃看门狗：
+        // - 单步卡死空闲上限 = turn_timeout_ms (默认 90s；用过浏览器子代理则为 browser_turn_timeout_ms = 120s)
+        // - 持续有工具/思考进展时自动滑动续期，整轮总上限放宽至 max(240s, idleLimit * 2.5)，避免干重活到第 90s 临门一脚被冤杀
+        const scheduleWatchdogCheck = (delayMs: number) => {
+          pending.watchdogTimer = setTimeout(() => {
+            if (worker!.pendingTurn !== pending) return;
+            const now = Date.now();
+            const idleLimitMs = turnAuth.usedBrowserSubagent
+              ? snap.config.models.browser_turn_timeout_ms
+              : snap.config.models.turn_timeout_ms;
+            const hardTotalLimitMs = Math.max(240_000, Math.round(idleLimitMs * 2.5));
+            const idleElapsed = now - pending.lastActivityMs;
+            const totalElapsed = now - startedMs;
+
+            if (idleElapsed < idleLimitMs && totalElapsed < hardTotalLimitMs) {
+              const nextCheckMs = Math.max(
+                1000,
+                Math.min(idleLimitMs - idleElapsed, hardTotalLimitMs - totalElapsed),
+              );
+              scheduleWatchdogCheck(nextCheckMs);
+              return;
+            }
+
+            worker!.pendingTurn = null;
+            worker!.busy = false;
+            turnAuth.cancelled = true;
+            this.activeTurnsByProcGen.delete(worker!.procGen);
+            this.workers.delete(scopeKey);
+            killProcessTreeWindows(worker!.child.pid);
+            resolve({
+              conversationId: pending.observedConversationId || worker!.conversationId,
+              monologueText: pending.monologueChunks.join("").trim(),
+              lastStepContextTokens: pending.lastStepContextTokens,
+              cumulativeInputTokens: 0,
+              durationMs: totalElapsed,
+              timedOut: true,
+              error: `Turn watchdog timeout (idle=${idleElapsed}ms, total=${totalElapsed}ms)`,
+            });
+          }, delayMs);
+        };
+
+        scheduleWatchdogCheck(snap.config.models.turn_timeout_ms);
+        worker!.pendingTurn = pending;
+
+        const payload = JSON.stringify({
+          event: "user",
+          message: { content: promptText },
+        });
+        worker!.child.stdin.write(payload + "\n", "utf8");
+      });
+    });
+  }
+
+  async runOneShotJson<T>(
+    promptText: string,
+    jsonSchema: Record<string, unknown>,
+    modelOverride?: string,
+  ): Promise<T> {
+    const cfg = this.configMgr.snapshot.config;
+    // 默认优先使用响应速度更快的 primary_model 做后台蒸馏，避免 xhigh 长推理拖过超时线
+    const modelId = modelOverride || cfg.models.primary_model || cfg.models.sleep_model;
+    if (!modelId.startsWith(cfg.models.allowed_model_prefix)) {
+      throw new Error(`One-shot model "${modelId}" violates allowed_model_prefix`);
+    }
+
+    const args = [
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--agent",
+      "sleep-distiller",
+      "--model",
+      modelId,
+      "--json-schema",
+      JSON.stringify(jsonSchema),
+      "--disable-slash-commands",
+      "--dangerously-skip-permissions",
+      "--settings",
+      JSON.stringify({ useG1Credits: false }),
+    ];
+
+    return new Promise<T>((resolve, reject) => {
+      const child = spawn(cfg.models.agy_bin, args, {
+        cwd: this.agentHomeDir,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: this.buildChildEnv({
+          BOT_AGY_ROLE_MODE: "sleep_distill",
+        }),
+      });
+
+      let settled = false;
+      let stderr = "";
+      const chunks: string[] = [];
+      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+
+      const finishErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          rl.close();
+        } catch {
+          /* ignore */
+        }
+        reject(err);
+      };
+
+      const finishOk = (val: T) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          rl.close();
+          child.stdin.end();
+        } catch {
+          /* ignore */
+        }
+        setTimeout(() => {
+          if (child.exitCode === null) killProcessTreeWindows(child.pid);
+        }, 500).unref();
+        resolve(val);
+      };
+
+      const timer = setTimeout(() => {
+        killProcessTreeWindows(child.pid);
+        finishErr(new Error("runOneShotJson timed out after 180s"));
+      }, 180_000);
+
+      rl.on("line", (line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) return;
+        let evt: Record<string, unknown>;
+        try {
+          evt = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const et = String(evt.event ?? "");
+        if (et === "step_update") {
+          const su = (evt.step_update ?? {}) as Record<string, unknown>;
+          if (String(su.step_type ?? "") === "agent_response" && typeof su.text_delta === "string") {
+            chunks.push(su.text_delta);
+          }
+          return;
+        }
+        if (et === "result") {
+          const resObj = (evt.result ?? evt) as Record<string, unknown>;
+          const status = String(resObj.status ?? "");
+          if (status && status !== "SUCCESS") {
+            finishErr(new Error(String(resObj.error ?? `agy status=${status}`)));
+            return;
+          }
+          try {
+            if (resObj.structured_output !== undefined) {
+              finishOk(resObj.structured_output as T);
+              return;
+            }
+            const rawResp =
+              typeof resObj.response === "string" && resObj.response.trim()
+                ? resObj.response
+                : chunks.join("");
+            finishOk(parseStructuredJsonResponse<T>(rawResp));
+          } catch (e) {
+            finishErr(e instanceof Error ? e : new Error(String(e)));
+          }
+        }
+      });
+
+      child.stderr.on("data", (d) => {
+        stderr = (stderr + String(d)).slice(-800);
+      });
+      child.once("close", (code) => {
+        if (!settled) {
+          finishErr(new Error(`agy one-shot exited code=${code}: ${stderr.trim()}`));
+        }
+      });
+
+      try {
+        child.stdin.write(
+          JSON.stringify({ event: "user", message: { content: promptText } }) + "\n",
+          "utf8",
+        );
+      } catch (e) {
+        finishErr(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+  }
+
+  async invalidateScopeConversation(scopeKey: string, reason: string): Promise<void> {
+    // The scope lock is held until the current worker returns. Revoke IPC
+    // immediately so a recalled prompt cannot authorize new sends while waiting.
+    const auth = this.workers.get(scopeKey)?.pendingTurn?.turnAuth;
+    if (auth && (reason === "message_recalled" || reason === "webui_manual_reset")) auth.cancelled = true;
+    if (reason === "webui_manual_reset") this.db.clearInactiveConversation(scopeKey);
+    await this.withScopeLock(scopeKey, async () => {
+      const worker = this.workers.get(scopeKey);
+      if (worker) {
+        this.destroyWorker(worker, reason);
+      }
+      this.db.clearScopeConversation(scopeKey);
+    });
+  }
+
+  async scheduleScopeRotation(
+    scopeKey: string,
+    reason: string,
+    sleepTimestampMs: number,
+  ): Promise<"rotated_idle" | "scheduled_after_turn"> {
+    const worker = this.workers.get(scopeKey);
+    if (worker && worker.busy) {
+      worker.recycleAfterTurn = true;
+      worker.pendingSleepRotationMs = Math.max(worker.pendingSleepRotationMs, sleepTimestampMs);
+      return "scheduled_after_turn";
+    }
+    if (worker) {
+      this.destroyWorker(worker, reason);
+    }
+    const prev = this.db.getScopeSession(scopeKey);
+    this.db.upsertScopeSession({
+      scope_key: scopeKey,
+      conversation_id: "",
+      model_id: this.targetChatModel,
+      persona_hash: this.configMgr.snapshot.personaHash,
+      last_context_tokens: 0,
+      cumulative_input_tokens: 0,
+      last_active_ms: prev?.last_active_ms ?? Date.now(),
+      last_sleep_ms: sleepTimestampMs,
+    });
+    return "rotated_idle";
+  }
+
+  async pollQuota(): Promise<QuotaStatus | null> {
+    const cfg = this.configMgr.snapshot.config;
+    return new Promise<QuotaStatus | null>((resolve) => {
+      const child = spawn(cfg.models.agy_bin, ["usage", "--json"], {
+        cwd: this.agentHomeDir,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: this.buildChildEnv({ BOT_AGY_ROLE_MODE: "quota_poll" }),
+      });
+
+      let stdout = "";
+      const timer = setTimeout(() => {
+        killProcessTreeWindows(child.pid);
+        resolve(this.quotaStatus);
+      }, 20_000);
+
+      child.stdout.on("data", (d) => {
+        stdout += String(d);
+      });
+      child.once("close", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          resolve(this.quotaStatus);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout.trim()) as {
+            command?: {
+              data?: {
+                groups?: Array<{
+                  name?: string;
+                  buckets?: Array<{
+                    id?: string;
+                    window?: string;
+                    remaining_fraction?: number;
+                    reset_time?: string;
+                  }>;
+                }>;
+              };
+            };
+          };
+          let gemini5h = 1;
+          let geminiWeekly = 1;
+          let gemini5hResetTime = "";
+          let geminiWeeklyResetTime = "";
+          let claude5h = 1;
+          let claudeWeekly = 1;
+
+          for (const g of parsed.command?.data?.groups ?? []) {
+            for (const b of g.buckets ?? []) {
+              const frac = typeof b.remaining_fraction === "number" ? b.remaining_fraction : 1;
+              if (b.id === "gemini-5h") {
+                gemini5h = frac;
+                gemini5hResetTime = String(b.reset_time ?? "");
+              } else if (b.id === "gemini-weekly") {
+                geminiWeekly = frac;
+                geminiWeeklyResetTime = String(b.reset_time ?? "");
+              } else if (b.id === "3p-5h") {
+                claude5h = frac;
+              } else if (b.id === "3p-weekly") {
+                claudeWeekly = frac;
+              }
+            }
+          }
+
+          const effectiveGemini = Math.min(gemini5h, geminiWeekly);
+          let nextMode = this.activeModelMode;
+          if (effectiveGemini < cfg.models.emergency_5h_threshold) {
+            nextMode = "emergency";
+          } else if (effectiveGemini < cfg.models.stepdown_5h_threshold) {
+            nextMode = "stepdown";
+          } else if (
+            (this.activeModelMode === "stepdown" || this.activeModelMode === "emergency") &&
+            effectiveGemini >= cfg.models.recover_5h_threshold
+          ) {
+            nextMode = "normal";
+          } else if (this.activeModelMode === "normal") {
+            nextMode = "normal";
+          }
+
+          // 检测满血重置回血跳变（去重记录在 quota_state.json）
+          const resetAlerts: string[] = [];
+          let prevSaved: { geminiWeekly?: number; gemini5h?: number; claudeWeekly?: number } = {};
+          if (fs.existsSync(this.quotaStatePath)) {
+            try {
+              prevSaved = JSON.parse(fs.readFileSync(this.quotaStatePath, "utf8"));
+            } catch {
+              prevSaved = {};
+            }
+          }
+          if (typeof prevSaved.geminiWeekly === "number" && prevSaved.geminiWeekly <= 0.75 && geminiWeekly >= 0.98) {
+            resetAlerts.push(`Gemini 周配额已满血重置回 100%（之前 ${(prevSaved.geminiWeekly * 100).toFixed(0)}%）`);
+          }
+          if (typeof prevSaved.gemini5h === "number" && prevSaved.gemini5h <= 0.40 && gemini5h >= 0.98) {
+            resetAlerts.push(`Gemini 5小时配额已刷新回 100%（之前 ${(prevSaved.gemini5h * 100).toFixed(0)}%）`);
+          }
+          if (typeof prevSaved.claudeWeekly === "number" && prevSaved.claudeWeekly <= 0.75 && claudeWeekly >= 0.98) {
+            resetAlerts.push(`Claude/GPT 周配额已满血重置回 100%`);
+          }
+
+          const prevModel = this.targetChatModel;
+          this.activeModelMode = nextMode;
+          const newModel = this.targetChatModel;
+          if (newModel !== prevModel) {
+            for (const w of this.workers.values()) {
+              if (!w.busy) this.destroyWorker(w, "quota_model_switch");
+              else w.recycleAfterTurn = true;
+            }
+          }
+
+          const status: QuotaStatus = {
+            fetchedAtMs: Date.now(),
+            gemini5h,
+            geminiWeekly,
+            gemini5hResetTime,
+            geminiWeeklyResetTime,
+            claude5h,
+            claudeWeekly,
+            mode: nextMode,
+            activeChatModel: newModel,
+            resetAlerts,
+          };
+          this.quotaStatus = status;
+
+          const tmp = `${this.quotaStatePath}.tmp`;
+          fs.writeFileSync(
+            tmp,
+            JSON.stringify(
+              {
+                fetchedAtMs: status.fetchedAtMs,
+                gemini5h,
+                geminiWeekly,
+                claude5h,
+                claudeWeekly,
+                mode: nextMode,
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+          fs.renameSync(tmp, this.quotaStatePath);
+          resolve(status);
+        } catch {
+          resolve(this.quotaStatus);
+        }
+      });
+    });
+  }
+
+  getCurrentQuota(): QuotaStatus | null {
+    return this.quotaStatus;
+  }
+
+  onConfigOrPersonaUpdated(personaHash: string): void {
+    for (const w of this.workers.values()) {
+      if (w.personaHash !== personaHash || w.modelId !== this.targetChatModel) {
+        if (!w.busy) {
+          this.destroyWorker(w, "config_hot_reload");
+        } else {
+          w.recycleAfterTurn = true;
+        }
+      }
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    this.closed = true;
+    for (const turn of this.activeTurnsByProcGen.values()) {
+      turn.cancelled = true;
+    }
+    this.activeTurnsByProcGen.clear();
+    for (const w of [...this.workers.values()]) {
+      this.destroyWorker(w, "shutdown");
+    }
+  }
+}

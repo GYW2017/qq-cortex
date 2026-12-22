@@ -1,0 +1,156 @@
+# qq-cortex 核心运行配置模板 (复制为 config/config.toml 后填入你的真实 QQ 号与本地路径)
+# 注意：config/config.toml 已被 .gitignore 忽略，不会随 Git 提交
+
+[bot]
+self_qq = "100000002"
+owner_qq = "100000001"
+primary_name = "小助手"
+aliases = [ "小助手", "AI助手" ]
+
+[network]
+# 若你的 Agent CLI 需要走本地代理访问模型服务则保留，直连环境可改为空字符串 ""
+proxy_url = "http://127.0.0.1:7897"
+no_proxy = "localhost,127.0.0.1,::1"
+snowluma_ws = "ws://127.0.0.1:3002"
+snowluma_http = "http://127.0.0.1:3003"
+# 可选：指向 OneBot v11 (如 SnowLuma / LLOneBot / NapCat) 的 JSON 配置文件以自动读取 HTTP/WS Token
+snowluma_config_path = ""
+# 可选：指向本机 NTQQ 的 nt_data 目录以实现零网络缓存直读高清原图
+ntqq_data_dir = ""
+daemon_ipc_host = "127.0.0.1"
+daemon_ipc_port = 18790
+outbound_enabled = true
+
+[models]
+# 可选 "agy" (Antigravity CLI) 或 "codex" (Codex CLI app-server)
+backend = "agy"
+agy_bin = "agy"
+agent_name = "qq-assistant"
+allowed_model_prefix = "gemini-4-"
+primary_model = "gemini-4-neon-high"
+stepdown_model = "gemini-4-hydrogen-low"
+sleep_model = "gemini-4-neon-xhigh"
+stepdown_5h_threshold = 0.2
+recover_5h_threshold = 0.25
+emergency_5h_threshold = 0.05
+session_pool_max_warm = 3
+turn_timeout_ms = 90000
+browser_turn_timeout_ms = 120000
+quota_poll_interval_sec = 900
+
+[codex]
+bin = "codex"
+model = ""
+reasoning_effort = "medium"
+sleep_model = ""
+sleep_reasoning_effort = ""
+followup_model = ""
+followup_reasoning_effort = ""
+
+[gate]
+llama_url = "http://127.0.0.1:18791"
+timeout_ms = 3500
+default_threshold = 0.72
+ignore_confidence = 0.78
+stepdown_threshold_delta = 0.08
+p1_merge_ms = 1200
+hot_window_sec = 240
+hot_debounce_ms = 4500
+hot_extend_ms = 2500
+hot_max_wait_ms = 10000
+defer_hold_ms = 3500
+hot_max_passive_streak = 3
+cold_group_enabled = true
+cold_logprobs_prefilter = true
+cold_aggregate_ms = 15000
+cold_cooldown_sec = 600
+ignore_idle_lone_sticker = true
+use_base_persona_in_gate = true
+# 仅在被 @、引用回复或直呼名字时才唤醒的群号列表
+at_only_groups = [ "200000003", "200000004", "200000005", "200000002", "200000006", "200000007" ]
+# 仅被动归档聊天记录、永不开口的纯旁听群列表
+silent_groups = []
+# 完全丢弃入站与出站的黑名单群列表
+blocked_groups = [ "200000009", "200000008" ]
+# 禁止发送 is_nsfw=1 限制级表情包的群列表
+nsfw_sticker_blocked_groups = [ "200000001", "200000002" ]
+# 同群其他机器人的 QQ 号列表（自动启用反抢话与 300s 防乒乓冷却）
+peer_bots = [ "300000001", "300000002", "300000003", "300000004", "300000005", "300000006" ]
+peer_bot_cooldown_sec = 300
+icebreaker_window_sec = 300
+icebreaker_min_msgs = 20
+icebreaker_skip_batches = 15
+icebreaker_threshold_delta = -0.08
+
+[gate.group_thresholds]
+200000001 = 0.25
+200000002 = 0.95
+200000003 = 0.95
+200000004 = 0.95
+200000005 = 0.25
+200000006 = 0.95
+200000007 = 0.25
+200000008 = 0.72
+200000009 = 0.95
+
+[limits]
+private_debounce_ms = 800
+group_debounce_ms = 2000
+max_batch_wait_ms = 6000
+max_pending_queue = 24
+user_burst_window_sec = 60
+user_burst_max_direct = 8
+user_burst_mute_sec = 300
+group_max_chars = 700
+group_max_bubbles = 3
+group_max_web_search_per_turn = 3
+group_heavy_tool_cooldown_sec = 480
+max_media_bytes = 25165824
+
+[sleep]
+context_token_threshold = 120000
+night_start_hour = 2
+night_end_hour = 6
+night_idle_minutes = 45
+min_interval_minutes = 120
+media_cache_ttl_days = 7
+
+[grok_sync]
+enabled = false
+feed_json_path = ""
+tunnel_log_path = ""
+bridge_health_url = "http://127.0.0.1:8766/health"
+primary_news_group = ""
+fallback_news_group = ""
+auto_brief_groups = [ "200000001", "200000002" ]
+poll_interval_sec = 30
+
+[drawing]
+enabled = true
+provider = "grok_first"
+group_cooldown_sec = 10
+pause_group_on_stepdown = true
+disabled_groups = []
+strict_sfw_groups = [ "200000001" ]
+local_api_url = "http://127.0.0.1:7860"
+local_model_name = ""
+local_width = 1024
+local_height = 1024
+local_steps = 24
+
+[music]
+enabled = true
+group_cooldown_sec = 15
+
+[video_card]
+enabled = true
+max_watch_duration_sec = 480
+max_watch_mb = 20
+
+[script_sandbox]
+enabled = true
+timeout_ms = 15000
+group_cooldown_sec = 15
+max_calls_per_turn = 3
+python_bin = "python"
+disabled_groups = []

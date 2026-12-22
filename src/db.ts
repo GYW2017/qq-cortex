@@ -1,0 +1,1102 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { TurnReviewStore } from "./turn-review.ts";
+
+export interface StoredMessage {
+  id: number;
+  scope_key: string;
+  platform_msg_id: string;
+  sender_id: string;
+  sender_name: string;
+  is_bot: number;
+  is_self: number;
+  raw_text: string;
+  rendered_text: string;
+  media_json: string;
+  is_recalled: number;
+  distilled: number;
+  ts_ms: number;
+}
+
+export interface ScopeSessionRow {
+  scope_key: string;
+  conversation_id: string;
+  model_id: string;
+  persona_hash: string;
+  last_context_tokens: number;
+  cumulative_input_tokens: number;
+  last_active_ms: number;
+  last_sleep_ms: number;
+}
+
+export interface StickerRow {
+  md5: string;
+  sha256: string;
+  file_path: string;
+  emotion_tags: string;
+  content_tags: string;
+  is_nsfw: number;
+  use_count: number;
+  added_ms: number;
+}
+
+export interface MediaItemRow {
+  media_id: string;
+  scope_key: string;
+  kind: "image" | "sticker" | "voice" | "video" | "file";
+  md5: string;
+  file_ref: string;
+  file_name?: string;
+  file_hash?: string;
+  url: string;
+  package_id: string;
+  emoji_id: string;
+  sub_type: number;
+  size_bytes: number;
+  duration_sec: number;
+  local_path: string;
+  source_msg_id?: string;
+  source_forward_id?: string;
+  created_ms: number;
+}
+
+export interface AlarmRow {
+  alarm_id: string;
+  scope_key: string;
+  fire_at_ms: number;
+  note: string;
+  status: "pending" | "fired" | "cancelled";
+  created_ms: number;
+}
+
+export interface GeneratedImageRow {
+  gen_id: string;
+  scope_key: string;
+  sender_id: string;
+  provider: string;
+  prompt: string;
+  file_path: string;
+  created_ms: number;
+}
+
+export interface SocialRequestRow {
+  req_id: string;
+  kind: "friend" | "group_invite";
+  sub_type: string;
+  flag: string;
+  user_id: string;
+  group_id: string;
+  comment: string;
+  status: "pending" | "approved" | "rejected";
+  created_ms: number;
+  handled_ms: number;
+}
+
+export interface GroupDigestScopeStat {
+  group_id: string;
+  scope_key: string;
+  total_msgs: number;
+  human_msgs: number;
+  bot_msgs: number;
+  self_msgs: number;
+  unique_human_speakers: number;
+  window_first_ts: number;
+  window_last_ts: number;
+  all_time_last_ts: number;
+}
+
+export interface GroupTopSpeakerStat {
+  sender_id: string;
+  sender_name: string;
+  msg_count: number;
+}
+
+export type HeavyTaskLedgerStatus =
+  | "queued"
+  | "running"
+  | "delivering"
+  | "completed"
+  | "failed"
+  | "timed_out"
+  | "cancelled"
+  | "interrupted";
+
+export interface HeavyTaskLedgerRow {
+  task_id: string;
+  scope_key: string;
+  sender_id: string;
+  trigger_msg_id: string;
+  task_brief: string;
+  media_json: string;
+  status: HeavyTaskLedgerStatus;
+  tool_steps: number;
+  last_tool: string;
+  error_note: string;
+  created_ms: number;
+  updated_ms: number;
+}
+
+export class RuntimeDB {
+  readonly db: DatabaseSync;
+  readonly reviews: TurnReviewStore;
+  private readonly sessionTable: "scope_sessions" | "codex_scope_sessions";
+
+  constructor(dbPath: string, backend: "agy" | "codex" = "agy") {
+    this.sessionTable = backend === "codex" ? "codex_scope_sessions" : "scope_sessions";
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_key TEXT NOT NULL,
+        platform_msg_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        is_bot INTEGER NOT NULL DEFAULT 0,
+        is_self INTEGER NOT NULL DEFAULT 0,
+        raw_text TEXT NOT NULL DEFAULT '',
+        rendered_text TEXT NOT NULL DEFAULT '',
+        media_json TEXT NOT NULL DEFAULT '[]',
+        is_recalled INTEGER NOT NULL DEFAULT 0,
+        distilled INTEGER NOT NULL DEFAULT 0,
+        ts_ms INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_scope_msgid ON messages(scope_key, platform_msg_id);
+      CREATE INDEX IF NOT EXISTS idx_messages_scope_ts ON messages(scope_key, ts_ms);
+
+      CREATE TABLE IF NOT EXISTS ${this.sessionTable} (
+        scope_key TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        persona_hash TEXT NOT NULL,
+        last_context_tokens INTEGER NOT NULL DEFAULT 0,
+        cumulative_input_tokens INTEGER NOT NULL DEFAULT 0,
+        last_active_ms INTEGER NOT NULL,
+        last_sleep_ms INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS turn_sent_log (
+        turn_id TEXT NOT NULL,
+        segment_idx INTEGER NOT NULL,
+        scope_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        platform_msg_id TEXT NOT NULL DEFAULT '',
+        content_preview TEXT NOT NULL DEFAULT '',
+        created_ms INTEGER NOT NULL,
+        PRIMARY KEY (turn_id, segment_idx)
+      );
+
+      CREATE TABLE IF NOT EXISTS alarms (
+        alarm_id TEXT PRIMARY KEY,
+        scope_key TEXT NOT NULL,
+        fire_at_ms INTEGER NOT NULL,
+        note TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_alarms_pending ON alarms(status, fire_at_ms);
+
+      CREATE TABLE IF NOT EXISTS stickers (
+        md5 TEXT PRIMARY KEY,
+        sha256 TEXT NOT NULL DEFAULT '',
+        file_path TEXT NOT NULL,
+        emotion_tags TEXT NOT NULL DEFAULT '',
+        content_tags TEXT NOT NULL DEFAULT '',
+        is_nsfw INTEGER NOT NULL DEFAULT 0,
+        use_count INTEGER NOT NULL DEFAULT 0,
+        added_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS media_items (
+        media_id TEXT PRIMARY KEY,
+        scope_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        md5 TEXT NOT NULL DEFAULT '',
+        file_ref TEXT NOT NULL DEFAULT '',
+        file_name TEXT NOT NULL DEFAULT '',
+        file_hash TEXT NOT NULL DEFAULT '',
+        url TEXT NOT NULL DEFAULT '',
+        package_id TEXT NOT NULL DEFAULT '',
+        emoji_id TEXT NOT NULL DEFAULT '',
+        sub_type INTEGER NOT NULL DEFAULT 0,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        duration_sec INTEGER NOT NULL DEFAULT 0,
+        local_path TEXT NOT NULL DEFAULT '',
+        source_msg_id TEXT NOT NULL DEFAULT '',
+        source_forward_id TEXT NOT NULL DEFAULT '',
+        created_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_media_scope ON media_items(scope_key, created_ms);
+
+      CREATE TABLE IF NOT EXISTS generated_images (
+        gen_id TEXT PRIMARY KEY,
+        scope_key TEXT NOT NULL,
+        sender_id TEXT NOT NULL DEFAULT '',
+        provider TEXT NOT NULL,
+        prompt TEXT NOT NULL DEFAULT '',
+        file_path TEXT NOT NULL,
+        created_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_gen_images_created ON generated_images(created_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS social_requests (
+        req_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        sub_type TEXT NOT NULL DEFAULT '',
+        flag TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        group_id TEXT NOT NULL DEFAULT '',
+        comment TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_ms INTEGER NOT NULL,
+        handled_ms INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(kind, flag)
+      );
+      CREATE INDEX IF NOT EXISTS idx_social_requests_status ON social_requests(status, created_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS heavy_task_ledger (
+        task_id TEXT PRIMARY KEY,
+        scope_key TEXT NOT NULL,
+        sender_id TEXT NOT NULL DEFAULT '',
+        trigger_msg_id TEXT NOT NULL DEFAULT '',
+        task_brief TEXT NOT NULL DEFAULT '',
+        media_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL,
+        tool_steps INTEGER NOT NULL DEFAULT 0,
+        last_tool TEXT NOT NULL DEFAULT '',
+        error_note TEXT NOT NULL DEFAULT '',
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_heavy_task_ledger_scope ON heavy_task_ledger(scope_key, updated_ms DESC);
+    `);
+    const mediaCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(media_items)`).all() as Array<{ name?: string }>
+      ).map((c) => String(c.name ?? "")),
+    );
+    if (!mediaCols.has("file_name")) {
+      this.db.exec(`ALTER TABLE media_items ADD COLUMN file_name TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!mediaCols.has("file_hash")) {
+      this.db.exec(`ALTER TABLE media_items ADD COLUMN file_hash TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!mediaCols.has("source_msg_id")) {
+      this.db.exec(`ALTER TABLE media_items ADD COLUMN source_msg_id TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!mediaCols.has("source_forward_id")) {
+      this.db.exec(`ALTER TABLE media_items ADD COLUMN source_forward_id TEXT NOT NULL DEFAULT ''`);
+    }
+    this.reviews = new TurnReviewStore(this.db);
+  }
+
+  insertMessage(msg: Omit<StoredMessage, "id" | "is_recalled" | "distilled">): boolean {
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO messages
+      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, media_json, ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const res = stmt.run(
+      msg.scope_key,
+      msg.platform_msg_id,
+      msg.sender_id,
+      msg.sender_name,
+      msg.is_bot,
+      msg.is_self,
+      msg.raw_text,
+      msg.rendered_text,
+      msg.media_json,
+      msg.ts_ms,
+    );
+    return Number(res.changes) > 0;
+  }
+
+  /**
+   * 回填通过 SnowLuma API 补拉的历史漫游消息：
+   * - 使用 INSERT OR IGNORE 保留本地已存在的撤回标记 (is_recalled=1) 与原记录；
+   * - 默认标记 distilled=1，避免补拉几周前的陈旧漫游记录时污染今晚增量睡眠记忆蒸馏。
+   */
+  insertBackfilledMessage(msg: Omit<StoredMessage, "id" | "is_recalled" | "distilled">): boolean {
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO messages
+      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, media_json, distilled, ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `);
+    const res = stmt.run(
+      msg.scope_key,
+      msg.platform_msg_id,
+      msg.sender_id,
+      msg.sender_name,
+      msg.is_bot,
+      msg.is_self,
+      msg.raw_text,
+      msg.rendered_text,
+      msg.media_json,
+      msg.ts_ms,
+    );
+    return Number(res.changes) > 0;
+  }
+
+  isMessageRecalled(scopeKey: string, platformMsgId: string): boolean {
+    if (!platformMsgId) return false;
+    const row = this.db
+      .prepare(`SELECT is_recalled FROM messages WHERE scope_key = ? AND platform_msg_id = ? LIMIT 1`)
+      .get(scopeKey, platformMsgId) as { is_recalled: number } | undefined;
+    return Number(row?.is_recalled ?? 0) === 1;
+  }
+
+  queryScopedMessages(opts: {
+    scopeKey: string;
+    limit: number;
+    beforeTsMs?: number;
+    beforePlatformMsgId?: string;
+    sinceTsMs?: number;
+    senderQq?: string;
+    keywordTerms?: string[];
+    excludeBots?: boolean;
+  }): StoredMessage[] {
+    const clauses: string[] = ["scope_key = ?", "is_recalled = 0"];
+    const params: Array<string | number> = [opts.scopeKey];
+
+    if (opts.beforePlatformMsgId) {
+      const anchor = this.db
+        .prepare(`SELECT ts_ms, id FROM messages WHERE scope_key = ? AND platform_msg_id = ? LIMIT 1`)
+        .get(opts.scopeKey, opts.beforePlatformMsgId) as { ts_ms: number; id: number } | undefined;
+      if (anchor) {
+        clauses.push("(ts_ms < ? OR (ts_ms = ? AND id < ?))");
+        params.push(anchor.ts_ms, anchor.ts_ms, anchor.id);
+      } else if (typeof opts.beforeTsMs === "number" && opts.beforeTsMs > 0) {
+        clauses.push("ts_ms < ?");
+        params.push(opts.beforeTsMs);
+      }
+    } else if (typeof opts.beforeTsMs === "number" && opts.beforeTsMs > 0) {
+      clauses.push("ts_ms < ?");
+      params.push(opts.beforeTsMs);
+    }
+
+    if (typeof opts.sinceTsMs === "number" && opts.sinceTsMs > 0) {
+      clauses.push("ts_ms >= ?");
+      params.push(opts.sinceTsMs);
+    }
+    if (opts.senderQq) {
+      clauses.push("sender_id = ?");
+      params.push(opts.senderQq);
+    }
+    if (opts.excludeBots) {
+      clauses.push("is_bot = 0 AND is_self = 0");
+    }
+    if (opts.keywordTerms && opts.keywordTerms.length > 0) {
+      for (const term of opts.keywordTerms) {
+        if (!term) continue;
+        clauses.push("(rendered_text LIKE ? OR sender_name LIKE ?)");
+        const pat = `%${term}%`;
+        params.push(pat, pat);
+      }
+    }
+
+    const lim = Math.min(500, Math.max(1, Math.floor(opts.limit)));
+    params.push(lim);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY ts_ms DESC, id DESC LIMIT ?`,
+      )
+      .all(...params) as unknown as StoredMessage[];
+    return rows.reverse();
+  }
+
+  markMessageRecalled(scopeKey: string, platformMsgId: string): boolean {
+    const res = this.db
+      .prepare(`UPDATE messages SET is_recalled = 1 WHERE scope_key = ? AND platform_msg_id = ?`)
+      .run(scopeKey, platformMsgId);
+    return Number(res.changes) > 0;
+  }
+
+  getRecentMessages(scopeKey: string, limit = 20): StoredMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE scope_key = ? AND is_recalled = 0 ORDER BY ts_ms DESC, id DESC LIMIT ?`,
+      )
+      .all(scopeKey, limit) as unknown as StoredMessage[];
+    return rows.reverse();
+  }
+
+  getMessageByPlatformId(scopeKey: string, platformMsgId: string): StoredMessage | undefined {
+    if (!platformMsgId) return undefined;
+    return this.db
+      .prepare(
+        `SELECT * FROM messages WHERE scope_key = ? AND platform_msg_id = ? AND is_recalled = 0 LIMIT 1`,
+      )
+      .get(scopeKey, platformMsgId) as unknown as StoredMessage | undefined;
+  }
+
+  updateMessageRenderedText(scopeKey: string, platformMsgId: string, renderedText: string, mediaJson?: string): void {
+    if (mediaJson !== undefined) {
+      this.db
+        .prepare(`UPDATE messages SET rendered_text = ?, media_json = ? WHERE scope_key = ? AND platform_msg_id = ?`)
+        .run(renderedText, mediaJson, scopeKey, platformMsgId);
+    } else {
+      this.db
+        .prepare(`UPDATE messages SET rendered_text = ? WHERE scope_key = ? AND platform_msg_id = ?`)
+        .run(renderedText, scopeKey, platformMsgId);
+    }
+  }
+
+  countMessagesSince(scopeKey: string, sinceMs: number): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE scope_key = ? AND is_recalled = 0 AND ts_ms >= ?`)
+      .get(scopeKey, sinceMs) as { cnt: number };
+    return Number(row?.cnt ?? 0);
+  }
+
+  getLastSelfMessageTs(scopeKey: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT MAX(ts_ms) AS last_ts FROM messages WHERE scope_key = ? AND is_self = 1 AND is_recalled = 0`,
+      )
+      .get(scopeKey) as { last_ts: number | null } | undefined;
+    return Number(row?.last_ts ?? 0);
+  }
+
+  getUndistilledMessages(scopeKey: string, limit = 160): StoredMessage[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM messages WHERE scope_key = ? AND is_recalled = 0 AND distilled = 0 ORDER BY ts_ms ASC, id ASC LIMIT ?`,
+      )
+      .all(scopeKey, limit) as unknown as StoredMessage[];
+  }
+
+  markMessagesDistilled(scopeKey: string, upToId: number): void {
+    this.db
+      .prepare(`UPDATE messages SET distilled = 1 WHERE scope_key = ? AND id <= ?`)
+      .run(scopeKey, upToId);
+  }
+
+  getScopeSession(scopeKey: string): ScopeSessionRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM ${this.sessionTable} WHERE scope_key = ?`)
+      .get(scopeKey) as unknown as ScopeSessionRow | undefined;
+  }
+
+  upsertScopeSession(row: ScopeSessionRow): void {
+    this.db
+      .prepare(`
+        INSERT INTO ${this.sessionTable}
+        (scope_key, conversation_id, model_id, persona_hash, last_context_tokens, cumulative_input_tokens, last_active_ms, last_sleep_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(scope_key) DO UPDATE SET
+          conversation_id = excluded.conversation_id,
+          model_id = excluded.model_id,
+          persona_hash = excluded.persona_hash,
+          last_context_tokens = excluded.last_context_tokens,
+          cumulative_input_tokens = excluded.cumulative_input_tokens,
+          last_active_ms = excluded.last_active_ms,
+          last_sleep_ms = excluded.last_sleep_ms
+      `)
+      .run(
+        row.scope_key,
+        row.conversation_id,
+        row.model_id,
+        row.persona_hash,
+        row.last_context_tokens,
+        row.cumulative_input_tokens,
+        row.last_active_ms,
+        row.last_sleep_ms,
+      );
+  }
+
+  clearScopeConversation(scopeKey: string): void {
+    this.db.prepare(`DELETE FROM ${this.sessionTable} WHERE scope_key = ?`).run(scopeKey);
+  }
+
+  /** A recalled message or explicit reset must also be forgotten on rollback. */
+  clearInactiveConversation(scopeKey: string): void {
+    const other = this.sessionTable === "scope_sessions" ? "codex_scope_sessions" : "scope_sessions";
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(other)) {
+      this.db.prepare(`DELETE FROM ${other} WHERE scope_key = ?`).run(scopeKey);
+    }
+  }
+
+  listAllScopeSessions(): ScopeSessionRow[] {
+    return this.db.prepare(`SELECT * FROM ${this.sessionTable}`).all() as unknown as ScopeSessionRow[];
+  }
+
+  /** 宁漏勿重：发送前先登记 in_flight，同一 (turn_id, segment_idx) 若已存在则拒绝重复发送 */
+  registerOutboundAttempt(turnId: string, segmentIdx: number, scopeKey: string, preview: string): boolean {
+    const res = this.db
+      .prepare(`
+        INSERT OR IGNORE INTO turn_sent_log
+        (turn_id, segment_idx, scope_key, status, platform_msg_id, content_preview, created_ms)
+        VALUES (?, ?, ?, 'in_flight', '', ?, ?)
+      `)
+      .run(turnId, segmentIdx, scopeKey, preview.slice(0, 120), Date.now());
+    return Number(res.changes) > 0;
+  }
+
+  finalizeOutboundAttempt(
+    turnId: string,
+    segmentIdx: number,
+    status: "confirmed" | "failed" | "unknown",
+    platformMsgId = "",
+  ): void {
+    this.db
+      .prepare(`UPDATE turn_sent_log SET status = ?, platform_msg_id = ? WHERE turn_id = ? AND segment_idx = ?`)
+      .run(status, platformMsgId, turnId, segmentIdx);
+  }
+
+  getOutboundCounts(turnId: string) {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) FILTER (WHERE status='confirmed') AS confirmed,
+             COUNT(*) FILTER (WHERE status='unknown') AS unknown,
+             COUNT(*) FILTER (WHERE status='failed') AS failed,
+             COUNT(*) FILTER (WHERE status='in_flight') AS inFlight
+      FROM turn_sent_log WHERE turn_id=?
+    `).get(turnId)!;
+    return {
+      confirmed: Number(row.confirmed), unknown: Number(row.unknown),
+      failed: Number(row.failed), inFlight: Number(row.inFlight),
+    };
+  }
+
+  upsertMediaItem(item: MediaItemRow): void {
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO media_items
+        (media_id, scope_key, kind, md5, file_ref, file_name, file_hash, url, package_id, emoji_id, sub_type, size_bytes, duration_sec, local_path, source_msg_id, source_forward_id, created_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        item.media_id,
+        item.scope_key,
+        item.kind,
+        item.md5,
+        item.file_ref,
+        item.file_name ?? "",
+        item.file_hash ?? "",
+        item.url,
+        item.package_id,
+        item.emoji_id,
+        item.sub_type,
+        item.size_bytes,
+        item.duration_sec,
+        item.local_path,
+        item.source_msg_id ?? "",
+        item.source_forward_id ?? "",
+        item.created_ms,
+      );
+  }
+
+  getMediaItem(mediaId: string, scopeKey: string): MediaItemRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM media_items WHERE media_id = ? AND scope_key = ?`)
+      .get(mediaId, scopeKey) as unknown as MediaItemRow | undefined;
+  }
+
+  /** 判断某 QQ 号是否在指定会话中有过发言记录 */
+  hasSenderInScope(scopeKey: string, senderId: string): boolean {
+    if (!scopeKey || !senderId) return false;
+    const row = this.db
+      .prepare(`SELECT 1 AS hit FROM messages WHERE scope_key = ? AND sender_id = ? LIMIT 1`)
+      .get(scopeKey, senderId) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  }
+
+  /** 在当前会话近期发言人中按群名片/昵称匹配 QQ 号（精确匹配优先，其次包含匹配） */
+  findRecentSenderByNameInScope(
+    scopeKey: string,
+    nameQuery: string,
+  ): { sender_id: string; sender_name: string } | undefined {
+    const q = nameQuery.replace(/^@+/, "").trim().toLowerCase();
+    if (!scopeKey || !q) return undefined;
+    const rows = this.db
+      .prepare(
+        `
+        SELECT sender_id, MAX(sender_name) AS sender_name, MAX(ts_ms) AS last_ts
+        FROM messages
+        WHERE scope_key = ? AND sender_name != ''
+        GROUP BY sender_id
+        ORDER BY last_ts DESC
+        LIMIT 200
+      `,
+      )
+      .all(scopeKey) as Array<{ sender_id: string; sender_name: string }>;
+
+    const exact = rows.find((r) => String(r.sender_name ?? "").trim().toLowerCase() === q);
+    if (exact) {
+      return { sender_id: String(exact.sender_id), sender_name: String(exact.sender_name) };
+    }
+    const partial = rows.find((r) => String(r.sender_name ?? "").trim().toLowerCase().includes(q));
+    if (partial) {
+      return { sender_id: String(partial.sender_id), sender_name: String(partial.sender_name) };
+    }
+    return undefined;
+  }
+
+  updateMediaLocalPath(mediaId: string, scopeKey: string, localPath: string): void {
+    this.db
+      .prepare(`UPDATE media_items SET local_path = ? WHERE media_id = ? AND scope_key = ?`)
+      .run(localPath, mediaId, scopeKey);
+  }
+
+  updateMediaUrl(mediaId: string, scopeKey: string, url: string): void {
+    this.db
+      .prepare(`UPDATE media_items SET url = ? WHERE media_id = ? AND scope_key = ?`)
+      .run(url, mediaId, scopeKey);
+  }
+
+  /** 为升级前入库的历史媒体项反查当前会话下关联的父消息 msg_id */
+  findParentMsgIdForMedia(scopeKey: string, mediaId: string): string {
+    if (!scopeKey || !mediaId) return "";
+    const pat = `%${mediaId}%`;
+    const row = this.db
+      .prepare(
+        `SELECT platform_msg_id FROM messages
+         WHERE scope_key = ? AND is_recalled = 0 AND (media_json LIKE ? OR rendered_text LIKE ?)
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(scopeKey, pat, pat) as { platform_msg_id?: string } | undefined;
+    return String(row?.platform_msg_id ?? "").trim();
+  }
+
+  getStickerByMd5(md5: string): StickerRow | undefined {
+    if (!md5) return undefined;
+    return this.db
+      .prepare(`SELECT * FROM stickers WHERE md5 = ?`)
+      .get(md5.toLowerCase()) as unknown as StickerRow | undefined;
+  }
+
+  upsertSticker(row: StickerRow): void {
+    this.db
+      .prepare(`
+        INSERT INTO stickers (md5, sha256, file_path, emotion_tags, content_tags, is_nsfw, use_count, added_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(md5) DO UPDATE SET
+          file_path = excluded.file_path,
+          emotion_tags = CASE WHEN excluded.emotion_tags != '' THEN excluded.emotion_tags ELSE stickers.emotion_tags END,
+          content_tags = CASE WHEN excluded.content_tags != '' THEN excluded.content_tags ELSE stickers.content_tags END,
+          is_nsfw = excluded.is_nsfw
+      `)
+      .run(
+        row.md5.toLowerCase(),
+        row.sha256.toLowerCase(),
+        row.file_path,
+        row.emotion_tags,
+        row.content_tags,
+        row.is_nsfw,
+        row.use_count,
+        row.added_ms,
+      );
+  }
+
+  searchStickers(query: string, allowNsfw: boolean, limit = 8): StickerRow[] {
+    const terms = query
+      .trim()
+      .split(/[\s,，、/]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const nsfwClause = allowNsfw ? "" : "AND is_nsfw = 0";
+    if (terms.length === 0) {
+      return this.db
+        .prepare(`SELECT * FROM stickers WHERE 1=1 ${nsfwClause} ORDER BY RANDOM() LIMIT ?`)
+        .all(limit) as unknown as StickerRow[];
+    }
+    const all = this.db
+      .prepare(`SELECT * FROM stickers WHERE 1=1 ${nsfwClause}`)
+      .all() as unknown as StickerRow[];
+    const scored = all
+      .map((s) => {
+        const hay = `${s.emotion_tags} ${s.content_tags}`.toLowerCase();
+        let score = 0;
+        for (const t of terms) {
+          if (hay.includes(t.toLowerCase())) score += 2;
+        }
+        return { s, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || b.s.use_count - a.s.use_count);
+    return scored.slice(0, limit).map((x) => x.s);
+  }
+
+  incrementStickerUse(md5: string): void {
+    this.db.prepare(`UPDATE stickers SET use_count = use_count + 1 WHERE md5 = ?`).run(md5.toLowerCase());
+  }
+
+  insertAlarm(alarm: AlarmRow): void {
+    this.db
+      .prepare(`INSERT INTO alarms (alarm_id, scope_key, fire_at_ms, note, status, created_ms) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(alarm.alarm_id, alarm.scope_key, alarm.fire_at_ms, alarm.note, alarm.status, alarm.created_ms);
+  }
+
+  listPendingAlarms(scopeKey?: string): AlarmRow[] {
+    if (scopeKey) {
+      return this.db
+        .prepare(`SELECT * FROM alarms WHERE status = 'pending' AND scope_key = ? ORDER BY fire_at_ms ASC`)
+        .all(scopeKey) as unknown as AlarmRow[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM alarms WHERE status = 'pending' ORDER BY fire_at_ms ASC`)
+      .all() as unknown as AlarmRow[];
+  }
+
+  popDueAlarms(nowMs: number): AlarmRow[] {
+    const due = this.db
+      .prepare(`SELECT * FROM alarms WHERE status = 'pending' AND fire_at_ms <= ? ORDER BY fire_at_ms ASC`)
+      .all(nowMs) as unknown as AlarmRow[];
+    for (const a of due) {
+      this.db.prepare(`UPDATE alarms SET status = 'fired' WHERE alarm_id = ?`).run(a.alarm_id);
+    }
+    return due;
+  }
+
+  cancelAlarm(alarmId: string, scopeKey: string): boolean {
+    const res = this.db
+      .prepare(`UPDATE alarms SET status = 'cancelled' WHERE alarm_id = ? AND scope_key = ? AND status = 'pending'`)
+      .run(alarmId, scopeKey);
+    return Number(res.changes) > 0;
+  }
+
+  insertGeneratedImage(row: GeneratedImageRow): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO generated_images (gen_id, scope_key, sender_id, provider, prompt, file_path, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(row.gen_id, row.scope_key, row.sender_id, row.provider, row.prompt, row.file_path, row.created_ms);
+  }
+
+  listGeneratedImages(limit = 36): GeneratedImageRow[] {
+    return this.db
+      .prepare(`SELECT * FROM generated_images ORDER BY created_ms DESC LIMIT ?`)
+      .all(limit) as unknown as GeneratedImageRow[];
+  }
+
+  getGeneratedImageById(genId: string): GeneratedImageRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM generated_images WHERE gen_id = ?`)
+      .get(genId) as unknown as GeneratedImageRow | undefined;
+  }
+
+  /** 只读跨群统计：仅查询 group:* 且未撤回消息，绝不触碰任何 private:* 会话 */
+  listGroupDigestStats(
+    sinceMs: number,
+    excludedGroups: ReadonlySet<string> = new Set(),
+  ): GroupDigestScopeStat[] {
+    const rawRows = this.db
+      .prepare(
+        `
+        SELECT
+          scope_key,
+          SUM(CASE WHEN ts_ms >= ? THEN 1 ELSE 0 END) AS total_msgs,
+          SUM(CASE WHEN ts_ms >= ? AND is_bot = 0 AND is_self = 0 THEN 1 ELSE 0 END) AS human_msgs,
+          SUM(CASE WHEN ts_ms >= ? AND is_bot = 1 AND is_self = 0 THEN 1 ELSE 0 END) AS bot_msgs,
+          SUM(CASE WHEN ts_ms >= ? AND is_self = 1 THEN 1 ELSE 0 END) AS self_msgs,
+          COUNT(DISTINCT CASE WHEN ts_ms >= ? AND is_bot = 0 AND is_self = 0 THEN sender_id END) AS unique_human_speakers,
+          MIN(CASE WHEN ts_ms >= ? THEN ts_ms END) AS window_first_ts,
+          MAX(CASE WHEN ts_ms >= ? THEN ts_ms END) AS window_last_ts,
+          MAX(ts_ms) AS all_time_last_ts
+        FROM messages
+        WHERE scope_key LIKE 'group:%' AND is_recalled = 0
+        GROUP BY scope_key
+      `,
+      )
+      .all(
+        sinceMs,
+        sinceMs,
+        sinceMs,
+        sinceMs,
+        sinceMs,
+        sinceMs,
+        sinceMs,
+      ) as Array<Record<string, unknown>>;
+
+    const out: GroupDigestScopeStat[] = [];
+    for (const r of rawRows) {
+      const scopeKey = String(r.scope_key ?? "");
+      if (!scopeKey.startsWith("group:")) continue;
+      const gid = scopeKey.slice("group:".length).trim();
+      if (!/^\d{4,20}$/.test(gid) || excludedGroups.has(gid)) continue;
+      out.push({
+        group_id: gid,
+        scope_key: scopeKey,
+        total_msgs: Number(r.total_msgs ?? 0),
+        human_msgs: Number(r.human_msgs ?? 0),
+        bot_msgs: Number(r.bot_msgs ?? 0),
+        self_msgs: Number(r.self_msgs ?? 0),
+        unique_human_speakers: Number(r.unique_human_speakers ?? 0),
+        window_first_ts: Number(r.window_first_ts ?? 0),
+        window_last_ts: Number(r.window_last_ts ?? 0),
+        all_time_last_ts: Number(r.all_time_last_ts ?? 0),
+      });
+    }
+
+    out.sort(
+      (a, b) =>
+        b.window_last_ts - a.window_last_ts ||
+        b.total_msgs - a.total_msgs ||
+        b.all_time_last_ts - a.all_time_last_ts,
+    );
+    return out;
+  }
+
+  /** 只读查询单群时段内活跃人类发言人排行 */
+  getTopGroupHumanSpeakers(groupId: string, sinceMs: number, limit = 5): GroupTopSpeakerStat[] {
+    if (!/^\d{4,20}$/.test(groupId)) return [];
+    const safeLimit = Math.min(15, Math.max(1, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `
+        SELECT
+          sender_id,
+          MAX(sender_name) AS sender_name,
+          COUNT(*) AS msg_count
+        FROM messages
+        WHERE scope_key = ?
+          AND is_recalled = 0
+          AND is_bot = 0
+          AND is_self = 0
+          AND ts_ms >= ?
+        GROUP BY sender_id
+        ORDER BY msg_count DESC, MAX(ts_ms) DESC
+        LIMIT ?
+      `,
+      )
+      .all(`group:${groupId}`, sinceMs, safeLimit) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      sender_id: String(r.sender_id ?? ""),
+      sender_name: String(r.sender_name ?? ""),
+      msg_count: Number(r.msg_count ?? 0),
+    }));
+  }
+
+  /** 只读拉取指定群时段内未撤回消息（支持按发言人、排除 Bot、关键词过滤） */
+  queryGroupMessagesForDigest(opts: {
+    groupId: string;
+    sinceMs: number;
+    senderQq?: string;
+    excludeBots?: boolean;
+    keywordTerms?: string[];
+    maxScan?: number;
+  }): StoredMessage[] {
+    if (!/^\d{4,20}$/.test(opts.groupId)) return [];
+    const maxScan = Math.min(3000, Math.max(20, Math.floor(opts.maxScan ?? 1500)));
+    const clauses: string[] = ["scope_key = ?", "is_recalled = 0", "ts_ms >= ?"];
+    const params: Array<string | number> = [`group:${opts.groupId}`, opts.sinceMs];
+
+    if (opts.senderQq && /^\d{4,20}$/.test(opts.senderQq)) {
+      clauses.push("sender_id = ?");
+      params.push(opts.senderQq);
+    }
+    if (opts.excludeBots) {
+      clauses.push("is_bot = 0 AND is_self = 0");
+    }
+
+    params.push(maxScan);
+    const rows = (
+      this.db
+        .prepare(
+          `SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY ts_ms DESC, id DESC LIMIT ?`,
+        )
+        .all(...params) as unknown as StoredMessage[]
+    ).reverse();
+
+    const terms = (opts.keywordTerms ?? [])
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean);
+    if (terms.length === 0) {
+      return rows;
+    }
+    return rows.filter((m) => {
+      const hay = `${m.sender_name} ${m.sender_id} ${m.rendered_text} ${m.raw_text}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    });
+  }
+
+  insertSocialRequestIfNew(
+    row: Omit<SocialRequestRow, "status" | "handled_ms">,
+  ): { inserted: boolean; record: SocialRequestRow } {
+    const existing = this.db
+      .prepare(`SELECT * FROM social_requests WHERE kind = ? AND flag = ? LIMIT 1`)
+      .get(row.kind, row.flag) as unknown as SocialRequestRow | undefined;
+    if (existing) {
+      return { inserted: false, record: existing };
+    }
+    this.db
+      .prepare(
+        `INSERT INTO social_requests
+         (req_id, kind, sub_type, flag, user_id, group_id, comment, status, created_ms, handled_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0)`,
+      )
+      .run(
+        row.req_id,
+        row.kind,
+        row.sub_type,
+        row.flag,
+        row.user_id,
+        row.group_id,
+        row.comment,
+        row.created_ms,
+      );
+    const saved = this.getSocialRequestById(row.req_id)!;
+    return { inserted: true, record: saved };
+  }
+
+  getSocialRequestById(reqId: string): SocialRequestRow | undefined {
+    if (!reqId) return undefined;
+    return this.db
+      .prepare(`SELECT * FROM social_requests WHERE req_id = ? LIMIT 1`)
+      .get(reqId) as unknown as SocialRequestRow | undefined;
+  }
+
+  listSocialRequests(status: "pending" | "all" = "pending", limit = 30): SocialRequestRow[] {
+    const n = Math.max(1, Math.min(100, Math.floor(limit)));
+    if (status === "pending") {
+      return this.db
+        .prepare(`SELECT * FROM social_requests WHERE status = 'pending' ORDER BY created_ms DESC LIMIT ?`)
+        .all(n) as unknown as SocialRequestRow[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM social_requests ORDER BY created_ms DESC LIMIT ?`)
+      .all(n) as unknown as SocialRequestRow[];
+  }
+
+  markSocialRequestHandled(
+    reqId: string,
+    status: "approved" | "rejected",
+    handledMs = Date.now(),
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE social_requests SET status = ?, handled_ms = ? WHERE req_id = ? AND status = 'pending'`,
+      )
+      .run(status, handledMs, reqId);
+    return Number(res.changes) > 0;
+  }
+
+  upsertHeavyTaskLedger(row: HeavyTaskLedgerRow): void {
+    this.db
+      .prepare(
+        `
+        INSERT INTO heavy_task_ledger
+        (task_id, scope_key, sender_id, trigger_msg_id, task_brief, media_json, status, tool_steps, last_tool, error_note, created_ms, updated_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET
+          status = excluded.status,
+          tool_steps = excluded.tool_steps,
+          last_tool = excluded.last_tool,
+          error_note = excluded.error_note,
+          updated_ms = excluded.updated_ms
+      `,
+      )
+      .run(
+        row.task_id,
+        row.scope_key,
+        row.sender_id,
+        row.trigger_msg_id,
+        row.task_brief,
+        row.media_json,
+        row.status,
+        row.tool_steps,
+        row.last_tool,
+        row.error_note,
+        row.created_ms,
+        row.updated_ms,
+      );
+  }
+
+  updateHeavyTaskLedgerProgress(
+    taskId: string,
+    status: HeavyTaskLedgerStatus,
+    toolSteps: number,
+    lastTool: string,
+    errorNote = "",
+    nowMs = Date.now(),
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE heavy_task_ledger
+         SET status = ?, tool_steps = ?, last_tool = ?, error_note = ?, updated_ms = ?
+         WHERE task_id = ?`,
+      )
+      .run(status, toolSteps, lastTool, errorNote, nowMs, taskId);
+  }
+
+  updateHeavyTaskLedgerStatus(
+    taskId: string,
+    status: HeavyTaskLedgerStatus,
+    errorNote = "",
+    nowMs = Date.now(),
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE heavy_task_ledger
+         SET status = ?, error_note = CASE WHEN ? != '' THEN ? ELSE error_note END, updated_ms = ?
+         WHERE task_id = ?`,
+      )
+      .run(status, errorNote, errorNote, nowMs, taskId);
+  }
+
+  /**
+   * 守护进程启动自检：将上次进程被重启、强杀或回调尚未完成投递的后台分身统一标记为 interrupted，
+   * 让主会话在下次唤醒或调用 qq_list_tasks 时能准确识别“服务重启打断了前序分身”而非盲猜仍在运行。
+   */
+  markInterruptedHeavyTasks(nowMs = Date.now()): number {
+    const pruneBeforeMs = nowMs - 7 * 24 * 3600_000;
+    this.db.prepare(`DELETE FROM heavy_task_ledger WHERE updated_ms < ?`).run(pruneBeforeMs);
+    const res = this.db
+      .prepare(
+        `UPDATE heavy_task_ledger
+         SET status = 'interrupted',
+             error_note = CASE
+               WHEN status = 'delivering' THEN '分身已跑完，但在唤醒主会话回传结果期间遇服务重启中断未送达'
+               WHEN error_note != '' THEN error_note
+               ELSE '守护进程重启或异常退出导致后台分身中断未回传'
+             END,
+             updated_ms = ?
+         WHERE status IN ('queued', 'running', 'delivering')`,
+      )
+      .run(nowMs);
+    return Number(res.changes);
+  }
+
+  listRecentHeavyTaskLedger(
+    scopeKey: string | undefined,
+    sinceMs: number,
+    limit = 6,
+  ): HeavyTaskLedgerRow[] {
+    const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+    if (scopeKey) {
+      return this.db
+        .prepare(
+          `SELECT * FROM heavy_task_ledger
+           WHERE scope_key = ? AND updated_ms >= ?
+           ORDER BY updated_ms DESC, created_ms DESC
+           LIMIT ?`,
+        )
+        .all(scopeKey, sinceMs, safeLimit) as unknown as HeavyTaskLedgerRow[];
+    }
+    return this.db
+      .prepare(
+        `SELECT * FROM heavy_task_ledger
+         WHERE updated_ms >= ?
+         ORDER BY updated_ms DESC, created_ms DESC
+         LIMIT ?`,
+      )
+      .all(sinceMs, safeLimit) as unknown as HeavyTaskLedgerRow[];
+  }
+
+  deleteHeavyTaskLedgerByTriggerMsg(scopeKey: string, triggerMsgId: string): void {
+    if (!scopeKey || !triggerMsgId) return;
+    this.db
+      .prepare(`DELETE FROM heavy_task_ledger WHERE scope_key = ? AND trigger_msg_id = ?`)
+      .run(scopeKey, triggerMsgId);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

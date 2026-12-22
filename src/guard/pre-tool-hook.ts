@@ -1,0 +1,714 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { scopeToSafeDir, type AppConfig } from "../config.ts";
+import type { DrawingManager } from "../drawing/image-provider.ts";
+import type { FollowupImages, ViewedImage } from "../drivers/followup-images.ts";
+import type { TurnTrace } from "../scheduler/turn-trace.ts";
+import { HEAVY_WORKER_BLOCKED_MCP_TOOLS } from "../scheduler/heavy-task-manager.ts";
+
+export interface ActiveTurnAuth {
+  backend?: "agy" | "codex";
+  /** Only the daemon may issue these capabilities. Never populated from tool arguments. */
+  background?: { signal: AbortSignal; captureImage: (file: string) => void };
+  taskSources?: {
+    msgId: string; senderId: string; direct: boolean; humanAt: boolean;
+    replyToMsgId?: string; replyToSelf?: boolean;
+  }[];
+  viewedImages?: ViewedImage[];
+  followupImages?: FollowupImages;
+  actionStarted?: boolean;
+  trace?: TurnTrace;
+  scopeKey: string;
+  turnId: string;
+  procGen: string;
+  conversationId: string;
+  isGroup: boolean;
+  triggerMsgId: string;
+  triggerSenderId?: string;
+  quotaMode?: "normal" | "stepdown" | "emergency";
+  lastGeneratedPrompt?: string;
+  lastReferenceImagePaths?: string[];
+  unlockedBuiltinFallback?: boolean;
+  failedFallbackIds?: string[];
+  triggeredByHumanAt: boolean;
+  targetIsPeerBot: boolean;
+  webSearchCount: number;
+  xSearchCount?: number;
+  scriptRunCount?: number;
+  sentPrivateFileKeys?: string[];
+  isBrowserBackgroundWorker?: boolean;
+  isHeavyBackgroundWorker?: boolean;
+  heavyBudgetCheck?: (toolName: string) => { block: boolean; reason?: string };
+  heavySoftNotice?: () => string;
+  heavyOnMcpTool?: (toolName: string) => void;
+  heavyOnMcpToolResult?: (toolName: string, isError: boolean) => void;
+  sentBrowserScreenshot?: boolean;
+  usedBrowserSubagent: boolean;
+  /** 人类直达派活轮次：调用耗时干活工具前必须先向发起人发送接单通知 */
+  requireUpfrontTaskAck?: boolean;
+  /** 当前守护进程已挂载后台重活分身模块：主会话遇到超大动图、多图连读或切帧脚本时强制引导派分身 */
+  hasHeavyTaskManager?: boolean;
+  heavyMediaIds?: string[];
+  foregroundMediaReadCount?: number;
+  taskAckInitiated?: boolean;
+  upfrontAckChars?: number;
+  ranForegroundTaskTool?: boolean;
+  reattachQuoteOnResult?: boolean;
+  pendingTaskResultAfterAck?: boolean;
+  outboundChars: number;
+  outboundBubbles: number;
+  configVersion: number;
+  cancelled: boolean;
+}
+
+export interface PreToolHookInput {
+  conversationId?: string;
+  toolCall?: {
+    id?: string;
+    name?: string;
+    args?: Record<string, unknown>;
+  };
+}
+
+export interface PreToolHookDecision {
+  decision: "allow" | "deny";
+  reason?: string;
+}
+
+const PASSIVE_AUX_TOOLS = new Set([
+  "finish",
+  "send_message",
+  "manage_inbox",
+  "update_focus",
+]);
+
+const FILE_READ_TOOLS = new Set(["read_file", "view_file"]);
+const WEB_SEARCH_TOOLS = new Set(["search_web", "read_url_content"]);
+const ALLOWED_MCP_SERVERS = new Set(["bot-agy", "bot-agy-core_bot-agy"]);
+const ALLOWED_DIRECT_MCP_PREFIXES = [
+  "mcp_bot-agy-core_bot-agy_",
+  "mcp_bot-agy_",
+  "bot-agy-core_bot-agy:",
+  "bot-agy-core_bot-agy_",
+  "bot-agy:",
+  "bot-agy_",
+];
+
+function classifyMcpToolName(
+  toolName: string,
+  isCustomTool?: (subToolName: string) => boolean,
+):
+  | { kind: "wrapper" }
+  | { kind: "direct"; subToolName: string }
+  | { kind: "foreign_mcp" }
+  | { kind: "none" } {
+  if (toolName === "call_mcp_tool") {
+    return { kind: "wrapper" };
+  }
+  for (const prefix of ALLOWED_DIRECT_MCP_PREFIXES) {
+    if (toolName.startsWith(prefix) && toolName.length > prefix.length) {
+      return { kind: "direct", subToolName: toolName.slice(prefix.length) };
+    }
+  }
+  if (toolName.startsWith("mcp_") || toolName.includes(":")) {
+    return { kind: "foreign_mcp" };
+  }
+  if (
+    /^(?:qq|memory|life|sandbox|ext)_[a-zA-Z0-9_]+$/.test(toolName) ||
+    Boolean(isCustomTool?.(toolName))
+  ) {
+    return { kind: "direct", subToolName: toolName };
+  }
+  return { kind: "none" };
+}
+
+function normalizeMcpSubArgs(raw: unknown): Record<string, unknown> {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        return {};
+      }
+    }
+    return {};
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return {};
+}
+
+/** 主会话耗时任务工具：当 requireUpfrontTaskAck 开启且本轮尚未开口时，调用前必须先向任务发起人报一声收到 */
+export const FOREGROUND_TASK_TOOLS = new Set([
+  "search_web",
+  "read_url_content",
+  "generate_image",
+  "invoke_subagent",
+  "browser_subagent",
+  "qq_search_x",
+  "qq_draw_fallback",
+  "qq_draw_local",
+  "sandbox_run_script",
+  "qq_inspect_card",
+  "qq_fetch_history",
+  "qq_cross_group_digest",
+  "qq_read_forward",
+  "qq_prepare_music_card",
+  "qq_search_music",
+]);
+
+export function extractBareMcpToolName(rawName: string): string {
+  const s = String(rawName ?? "").trim();
+  const m = s.match(/(?:^|[_:])((?:qq|sandbox|memory|life)_[a-zA-Z0-9_]+)$/);
+  return m ? m[1]! : s;
+}
+
+export function checkAndNoteUpfrontTaskAck(
+  turn: ActiveTurnAuth,
+  toolName: string,
+  args: Record<string, unknown>,
+  config: AppConfig,
+): { block: boolean; reason?: string } {
+  if (
+    turn.isHeavyBackgroundWorker ||
+    turn.isBrowserBackgroundWorker ||
+    turn.background ||
+    turn.targetIsPeerBot
+  ) {
+    return { block: false };
+  }
+  const bare = extractBareMcpToolName(toolName);
+  if (bare === "qq_send_message") {
+    const hasText =
+      (typeof args.text === "string" && args.text.trim().length > 0) ||
+      (typeof args.message === "string" && args.message.trim().length > 0) ||
+      (Array.isArray(args.segments) && args.segments.some((x) => String(x ?? "").trim().length > 0));
+    if (hasText) {
+      turn.taskAckInitiated = true;
+    }
+    return { block: false };
+  }
+  if (bare === "qq_dispatch_task") {
+    if (typeof args.ack_text === "string" && args.ack_text.trim().length > 0) {
+      turn.taskAckInitiated = true;
+    }
+    return { block: false };
+  }
+  if (!FOREGROUND_TASK_TOOLS.has(bare)) {
+    return { block: false };
+  }
+
+  const canSendTwoBubbles = !turn.isGroup || config.limits.group_max_bubbles >= 2;
+  if (
+    turn.requireUpfrontTaskAck &&
+    canSendTwoBubbles &&
+    turn.outboundBubbles === 0 &&
+    !turn.taskAckInitiated
+  ) {
+    return {
+      block: true,
+      reason:
+        "【先报信再干活】收到任务后，就算不派后台分身、由主会话直接处理，也必须先和任务发起人说一声收到任务去处理啦！请先调用 qq_send_message 发送一句简短自然的接单通知（可将 qq_send_message 放在第 1 个工具调用，与本工具在同一轮并行发出；若属耗时重活也可改调 qq_dispatch_task 并填 ack_text），再执行查询、生图、脚本或卡片解析。",
+    };
+  }
+
+  turn.ranForegroundTaskTool = true;
+  if (turn.outboundBubbles > 0 || turn.taskAckInitiated) {
+    turn.reattachQuoteOnResult = true;
+    turn.pendingTaskResultAfterAck = true;
+  }
+  return { block: false };
+}
+
+export function isAuthorizedForOwnerPrivateOnly(
+  turn: ActiveTurnAuth | undefined,
+  config: AppConfig,
+  toolLabel: string,
+): { allowed: boolean; reason?: string } {
+  if (!turn || turn.cancelled) {
+    return {
+      allowed: false,
+      reason: "当前轮次已结束、超时或授权已吊销（fail-closed）",
+    };
+  }
+  const ownerQq = String(config.bot.owner_qq ?? "").trim();
+  if (!ownerQq || !/^\d{4,20}$/.test(ownerQq)) {
+    return {
+      allowed: false,
+      reason: `权限隔离拦截：未配置合法的 owner_qq，${toolLabel} 已拒绝访问`,
+    };
+  }
+  const expectedScope = `private:${ownerQq}`;
+  if (
+    turn.isGroup ||
+    turn.scopeKey !== expectedScope ||
+    (turn.triggerSenderId && turn.triggerSenderId !== ownerQq)
+  ) {
+    return {
+      allowed: false,
+      reason: `权限隔离拦截：${toolLabel} 仅对配置中的主人 (QQ ${ownerQq}) 私聊会话开放，群聊与其他用户严禁调用`,
+    };
+  }
+  return { allowed: true };
+}
+
+export function isAuthorizedForCrossGroupDigest(
+  turn: ActiveTurnAuth | undefined,
+  config: AppConfig,
+): { allowed: boolean; reason?: string } {
+  return isAuthorizedForOwnerPrivateOnly(
+    turn,
+    config,
+    "只读跨群汇总工具 (qq_cross_group_digest)",
+  );
+}
+
+const OWNER_PRIVATE_ONLY_MCP_TOOLS: Record<string, string> = {
+  qq_cross_group_digest: "只读跨群汇总工具 (qq_cross_group_digest)",
+  qq_list_social_requests: "社交申请列表工具 (qq_list_social_requests)",
+  qq_handle_social_request: "社交申请审批工具 (qq_handle_social_request)",
+};
+
+const PRIVATE_CHAT_ONLY_MCP_TOOLS: Record<string, string> = {
+  qq_prepare_file: "私聊收件读取工具 (qq_prepare_file)",
+  qq_send_private_file: "私聊文件发回工具 (qq_send_private_file)",
+};
+
+export class PreToolGuard {
+  private readonly agentHomeDir: string;
+  private readonly drawingMgr?: DrawingManager;
+  private isOwnerOnlyCustomTool?: (subToolName: string) => boolean;
+  /** group:<gid> -> last browser subagent timestamp ms */
+  private readonly browserToolLastUsedMs = new Map<string, number>();
+
+  constructor(agentHomeDir: string, drawingMgr?: DrawingManager) {
+    this.agentHomeDir = path.resolve(agentHomeDir);
+    this.drawingMgr = drawingMgr;
+  }
+
+  setOwnerOnlyToolPredicate(fn: ((subToolName: string) => boolean) | undefined): void {
+    this.isOwnerOnlyCustomTool = fn;
+  }
+
+  private isPathInsideAllowedRoots(rawPath: string, allowedRoots: string[]): boolean {
+    try {
+      const candidate = path.isAbsolute(rawPath)
+        ? path.resolve(rawPath)
+        : path.resolve(this.agentHomeDir, rawPath);
+      if (!fs.existsSync(candidate)) return false;
+      const resolvedTarget = fs.realpathSync(candidate);
+
+      for (const root of allowedRoots) {
+        const realRoot = fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
+        const rel = path.relative(realRoot, resolvedTarget);
+        if (rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  evaluate(
+    turn: ActiveTurnAuth | undefined,
+    input: PreToolHookInput,
+    config: AppConfig,
+  ): PreToolHookDecision {
+    if (!turn || turn.cancelled) {
+      return {
+        decision: "deny",
+        reason: "当前轮次已结束、超时或授权已吊销（fail-closed）",
+      };
+    }
+
+    const toolName = String(input.toolCall?.name ?? "").trim();
+    const args = input.toolCall?.args ?? {};
+    if (!toolName) {
+      return { decision: "deny", reason: "缺少工具名称" };
+    }
+
+    // 0. 后台独立网页游戏分身进程最小权限白名单：仅允许操作 browser 子代理与读取其自身 brain 证据目录，严禁直接发 QQ 或调外部命令
+    if (turn.isBrowserBackgroundWorker) {
+      if (toolName === "invoke_subagent" || toolName === "browser_subagent") {
+        if (toolName === "invoke_subagent") {
+          const subType = String(args.TypeName ?? args.typeName ?? "").trim();
+          if (subType !== "browser") {
+            return {
+              decision: "deny",
+              reason: `后台网页分身安全拦截：仅允许调用 browser 子代理（拒绝 "${subType}"）`,
+            };
+          }
+        }
+        turn.usedBrowserSubagent = true;
+        return { decision: "allow" };
+      }
+      if (PASSIVE_AUX_TOOLS.has(toolName)) {
+        return { decision: "allow" };
+      }
+      if (FILE_READ_TOOLS.has(toolName)) {
+        const rawPath = String(
+          args.AbsolutePath ?? args.Path ?? args.path ?? args.file_path ?? "",
+        ).trim();
+        const brainRoots = [
+          path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
+          path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+        ];
+        if (rawPath && this.isPathInsideAllowedRoots(rawPath, brainRoots)) {
+          return { decision: "allow" };
+        }
+        return {
+          decision: "deny",
+          reason: "后台网页分身安全拦截：read_file 仅允许读取自身 browser 截图证据目录",
+        };
+      }
+      return {
+        decision: "deny",
+        reason: `后台网页分身最小权限拦截：禁止调用 "${toolName}"（请仅将战况与截图路径在最终回复文本中返回给守护进程）`,
+      };
+    }
+
+    // 1. 受控 MCP 调用：仅允许调用本守护进程的 bot-agy / bot-agy-core_bot-agy MCP 服务（同时兼容 call_mcp_tool 惰性包装与跨重启恢复会话后的 mcp_bot-agy-core_bot-agy_* 直连命名）
+    const mcpKind = classifyMcpToolName(toolName, this.isOwnerOnlyCustomTool);
+    if (mcpKind.kind === "foreign_mcp") {
+      return {
+        decision: "deny",
+        reason: `安全边界拦截：禁止调用外部 MCP 服务工具 "${toolName}"`,
+      };
+    }
+    if (mcpKind.kind === "wrapper" || mcpKind.kind === "direct") {
+      if (mcpKind.kind === "wrapper") {
+        const serverName = String(args.ServerName ?? args.serverName ?? "").trim();
+        if (serverName && !ALLOWED_MCP_SERVERS.has(serverName)) {
+          return {
+            decision: "deny",
+            reason: `安全边界拦截：禁止调用外部 MCP 服务 "${serverName}"`,
+          };
+        }
+      }
+      const subToolName =
+        mcpKind.kind === "wrapper"
+          ? String(args.ToolName ?? args.toolName ?? args.name ?? "").trim()
+          : mcpKind.subToolName;
+      if (!subToolName) {
+        return {
+          decision: "deny",
+          reason: "MCP 调用缺少目标子工具名 ToolName",
+        };
+      }
+      if (turn.isHeavyBackgroundWorker) {
+        const bareSub = extractBareMcpToolName(subToolName);
+        if (HEAVY_WORKER_BLOCKED_MCP_TOOLS.has(subToolName) || HEAVY_WORKER_BLOCKED_MCP_TOOLS.has(bareSub)) {
+          return {
+            decision: "deny",
+            reason: `后台重活分身隔离拦截：禁止直接调用 "${subToolName}"，请将所有分析结论写在最终回复文本中交由主会话汇报`,
+          };
+        }
+        const budget = turn.heavyBudgetCheck?.(bareSub || subToolName);
+        if (budget?.block) {
+          return { decision: "deny", reason: budget.reason! };
+        }
+      }
+      const matchedOwnerKey = Object.keys(OWNER_PRIVATE_ONLY_MCP_TOOLS).find(
+        (k) => subToolName === k || subToolName.endsWith(`_${k}`) || subToolName.endsWith(`:${k}`),
+      );
+      if (matchedOwnerKey) {
+        const auth = isAuthorizedForOwnerPrivateOnly(
+          turn,
+          config,
+          OWNER_PRIVATE_ONLY_MCP_TOOLS[matchedOwnerKey]!,
+        );
+        if (!auth.allowed) {
+          return { decision: "deny", reason: auth.reason! };
+        }
+      }
+      const matchedPrivateKey = Object.keys(PRIVATE_CHAT_ONLY_MCP_TOOLS).find(
+        (k) => subToolName === k || subToolName.endsWith(`_${k}`) || subToolName.endsWith(`:${k}`),
+      );
+      if (matchedPrivateKey && (turn.isGroup || !turn.scopeKey.startsWith("private:"))) {
+        return {
+          decision: "deny",
+          reason: `安全隔离拦截：${PRIVATE_CHAT_ONLY_MCP_TOOLS[matchedPrivateKey]} 仅在私聊会话中开放，群聊禁止调用`,
+        };
+      }
+      if (
+        !matchedOwnerKey &&
+        (this.isOwnerOnlyCustomTool?.(subToolName) || this.isOwnerOnlyCustomTool?.(toolName))
+      ) {
+        const auth = isAuthorizedForOwnerPrivateOnly(
+          turn,
+          config,
+          `受限扩展工具 (${subToolName})`,
+        );
+        if (!auth.allowed) {
+          return { decision: "deny", reason: auth.reason! };
+        }
+      }
+      const subArgs =
+        mcpKind.kind === "wrapper"
+          ? normalizeMcpSubArgs(args.Arguments ?? args.arguments ?? args.args ?? {})
+          : normalizeMcpSubArgs(args);
+      const ackGate = checkAndNoteUpfrontTaskAck(turn, subToolName, subArgs, config);
+      if (ackGate.block) {
+        return { decision: "deny", reason: ackGate.reason! };
+      }
+      return { decision: "allow" };
+    }
+
+    const scopeMediaRoot = path.resolve(
+      this.agentHomeDir,
+      "media_cache",
+      scopeToSafeDir(turn.scopeKey),
+    );
+    const scopeScriptSandboxRoot = path.resolve(
+      this.agentHomeDir,
+      "script_sandbox",
+      scopeToSafeDir(turn.scopeKey),
+    );
+    const scopeGeneratedRoot = this.drawingMgr
+      ? path.resolve(this.drawingMgr.generatedRootDir, scopeToSafeDir(turn.scopeKey))
+      : path.resolve(this.agentHomeDir, "..", "data", "generated", scopeToSafeDir(turn.scopeKey));
+    const convBrainRoot =
+      turn.conversationId && /^[a-zA-Z0-9_-]{8,}$/.test(turn.conversationId)
+        ? path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", turn.conversationId)
+        : "";
+    const mcpSchemaRoot1 = path.join(
+      os.homedir(),
+      ".gemini",
+      "antigravity-cli",
+      "mcp",
+      "bot-agy-core_bot-agy",
+    );
+    const mcpSchemaRoot2 = path.join(os.homedir(), ".gemini", "antigravity-cli", "mcp", "bot-agy");
+    const readRoots = [
+      scopeMediaRoot,
+      scopeScriptSandboxRoot,
+      scopeGeneratedRoot,
+      mcpSchemaRoot1,
+      mcpSchemaRoot2,
+      ...(convBrainRoot ? [convBrainRoot] : []),
+    ];
+
+    // 2. read_file / view_file 作用域白名单：仅放行当前 scope 专属 media_cache 或本会话刚生成的图片
+    if (FILE_READ_TOOLS.has(toolName)) {
+      if (turn.isHeavyBackgroundWorker) {
+        const budget = turn.heavyBudgetCheck?.(toolName);
+        if (budget?.block) {
+          return { decision: "deny", reason: budget.reason! };
+        }
+      }
+      const rawPath = String(
+        args.AbsolutePath ?? args.Path ?? args.path ?? args.file_path ?? "",
+      ).trim();
+      if (!rawPath) {
+        return { decision: "deny", reason: `${toolName} 缺少文件路径参数` };
+      }
+      if (!this.isPathInsideAllowedRoots(rawPath, readRoots)) {
+        return {
+          decision: "deny",
+          reason:
+            "安全边界拦截：文件读取仅限当前会话已物化的 media_cache 媒体或本轮生成图片，记忆读写请使用 memory-mcp",
+        };
+      }
+      // 主会话防超时硬护栏：拦截超大动图/超清原图直接灌入持久主会话，以及单轮连读 >=3 张图片硬啃
+      if (
+        !turn.isHeavyBackgroundWorker &&
+        !turn.isBrowserBackgroundWorker &&
+        !turn.background &&
+        turn.hasHeavyTaskManager &&
+        !/[\\/]\.gemini[\\/]antigravity-cli[\\/]mcp[\\/]/i.test(rawPath)
+      ) {
+        const lower = rawPath.toLowerCase();
+        const isImagePath = /\.(?:gif|png|jpe?g|webp|bmp)$/i.test(lower);
+        if (isImagePath && fs.existsSync(rawPath)) {
+          try {
+            const st = fs.statSync(rawPath);
+            if (lower.endsWith(".gif") && st.size >= 2 * 1024 * 1024) {
+              return {
+                decision: "deny",
+                reason:
+                  "【大体积动图防卡死强制分流】该 GIF 动图体积超过 2MB（帧数多、信息量大），在主会话直接读取极易塞满持久上下文并触发 90s 超时！请勿在主会话硬读，立即调用 qq_dispatch_task(media_ids=[...], ack_text=\"收到！这张动图信息量挺大，我派后台小分身专门去拆帧细看啦，弄好马上喊你！\", task_brief=\"...\") 交后台分身处理并立刻结束本轮！",
+              };
+            }
+            if (!lower.endsWith(".gif") && st.size >= 6 * 1024 * 1024) {
+              return {
+                decision: "deny",
+                reason:
+                  "【超清巨图防卡死强制分流】该原图体积超过 6MB，在主会话直接读取极易触发 90s 超时！请立即调用 qq_dispatch_task(media_ids=[...], ack_text=\"收到！这张超清大图信息量超足，我派后台小分身去切图细看啦，看完马上汇报！\", task_brief=\"...\") 交后台分身处理并立刻结束本轮！",
+              };
+            }
+            const nextReads = (turn.foregroundMediaReadCount ?? 0) + 1;
+            if (nextReads >= 3) {
+              return {
+                decision: "deny",
+                reason:
+                  "【多图连读防超时强制分流】主会话单轮已连续读取多张图片，继续在主会话逐张硬看极易触发 90s 超时！请立即调用 qq_dispatch_task(media_ids=[...], ack_text=\"收到！这组图信息量挺大，我派后台小分身逐张看透再给你汇总！\", task_brief=\"...\") 交后台分身处理并立刻结束本轮！",
+              };
+            }
+            turn.foregroundMediaReadCount = nextReads;
+          } catch {
+            /* ignore stat error */
+          }
+        }
+      }
+      return { decision: "allow" };
+    }
+
+    // 3. 群聊 search_web / read_url_content 单轮次数上限
+    if (WEB_SEARCH_TOOLS.has(toolName)) {
+      if (turn.isHeavyBackgroundWorker) {
+        const budget = turn.heavyBudgetCheck?.(toolName);
+        if (budget?.block) {
+          return { decision: "deny", reason: budget.reason! };
+        }
+      }
+      const ackGate = checkAndNoteUpfrontTaskAck(turn, toolName, args, config);
+      if (ackGate.block) {
+        return { decision: "deny", reason: ackGate.reason! };
+      }
+      if (turn.isGroup) {
+        const baseLimit = config.limits.group_max_web_search_per_turn;
+        const limit = turn.isHeavyBackgroundWorker ? Math.max(baseLimit, 5) : baseLimit;
+        if (turn.webSearchCount >= limit) {
+          return {
+            decision: "deny",
+            reason: `群聊单轮联网搜索上限为 ${limit} 次，请直接基于已有信息简短回复`,
+          };
+        }
+      }
+      turn.webSearchCount += 1;
+      return { decision: "allow" };
+    }
+
+    // 4. 路线 A 内置生图 / 看图改图 (generate_image 或 image-generator 子代理)
+    const isImageSubagent =
+      toolName === "invoke_subagent" &&
+      String(args.TypeName ?? args.typeName ?? "").trim() === "image-generator";
+
+    if (toolName === "generate_image" || isImageSubagent) {
+      if (config.drawing.provider !== "agy_builtin" && config.drawing.provider !== "grok_first") {
+        return {
+          decision: "deny",
+          reason: `当前系统已切换至本地生图引擎 (${config.drawing.provider})，请改为调用 MCP 工具 qq_draw_local 直接生图并发送`,
+        };
+      }
+
+      // 校验看图改图传入的参考图路径 (ImagePaths / FilePaths) 必须位于当前会话允许目录内，严防跨作用域偷读
+      const refPaths = (args.ImagePaths ?? args.imagePaths ?? args.FilePaths ?? []) as unknown;
+      const validRefPaths: string[] = [];
+      if (Array.isArray(refPaths)) {
+        for (const rp of refPaths) {
+          const rpStr = String(rp ?? "").trim();
+          if (!rpStr) continue;
+          if (!this.isPathInsideAllowedRoots(rpStr, readRoots)) {
+            return {
+              decision: "deny",
+              reason: "安全边界拦截：改图参考路径必须来自当前会话 qq_prepare_media 或 qq_prepare_avatar 返回的合法路径",
+            };
+          }
+          validRefPaths.push(fs.existsSync(rpStr) ? fs.realpathSync(rpStr) : path.resolve(rpStr));
+        }
+      }
+
+      // Grok 套餐优先模式：只要本轮尚未尝试过首选 Grok CLI 且 Grok 通道启用，优先拦截并引导先调 qq_draw_fallback
+      if (
+        config.drawing.provider === "grok_first" &&
+        !turn.unlockedBuiltinFallback &&
+        this.drawingMgr?.hasEnabledGrokCliFallback(validRefPaths.length > 0, turn.failedFallbackIds ?? [])
+      ) {
+        return {
+          decision: "deny",
+          reason:
+            "当前生图优先级已设为「Grok 套餐优先」：请先调用 MCP 工具 qq_draw_fallback（常规直发无需再调 qq_send_image；若需画多格精灵图草稿用于切帧合成 GIF 动图，请传 save_only=true 仅存本地不直发）；仅当 qq_draw_fallback 返回失败解锁后，再改调内置 generate_image 兜底",
+        };
+      }
+
+      const promptStr = String(args.Prompt ?? args.prompt ?? "");
+      const ackGate = checkAndNoteUpfrontTaskAck(turn, toolName, args, config);
+      if (ackGate.block) {
+        return { decision: "deny", reason: ackGate.reason! };
+      }
+      if (this.drawingMgr) {
+        const check = this.drawingMgr.checkQuota(turn, config, promptStr, { isBuiltinAgy: true });
+        if (!check.allowed) {
+          return { decision: "deny", reason: check.reason! };
+        }
+      } else if (turn.isGroup) {
+        const now = Date.now();
+        const cdMs = config.drawing.group_cooldown_sec * 1000;
+        const prev = this.browserToolLastUsedMs.get(`draw:${turn.scopeKey}`) ?? 0;
+        if (now - prev < cdMs) {
+          return { decision: "deny", reason: "本群画图冷却中，请稍后再试" };
+        }
+      }
+
+      turn.lastGeneratedPrompt = promptStr.slice(0, 1000);
+      turn.lastReferenceImagePaths = validRefPaths;
+      return { decision: "allow" };
+    }
+
+    // 5. 浏览器子代理：白名单校验 + 群级共享冷却
+    if (toolName === "invoke_subagent" || toolName === "browser_subagent") {
+      if (turn.isHeavyBackgroundWorker) {
+        return {
+          decision: "deny",
+          reason: "后台重活分身不支持嵌套启动 browser 子代理（网页互动请由主会话调用 qq_browser_game）",
+        };
+      }
+      if (toolName === "invoke_subagent") {
+        const subType = String(args.TypeName ?? args.typeName ?? "").trim();
+        if (subType !== "browser") {
+          return {
+            decision: "deny",
+            reason: `安全边界拦截：仅允许调用 browser 子代理（拒绝 "${subType}"）`,
+          };
+        }
+      }
+      const ackGate = checkAndNoteUpfrontTaskAck(turn, toolName, args, config);
+      if (ackGate.block) {
+        return { decision: "deny", reason: ackGate.reason! };
+      }
+      turn.usedBrowserSubagent = true;
+
+      if (turn.isGroup && turn.triggerSenderId !== config.bot.owner_qq) {
+        const now = Date.now();
+        const cooldownMs = config.limits.group_heavy_tool_cooldown_sec * 1000;
+        const prev = this.browserToolLastUsedMs.get(turn.scopeKey) ?? 0;
+        if (now - prev < cooldownMs) {
+          const remainSec = Math.ceil((cooldownMs - (now - prev)) / 1000);
+          return {
+            decision: "deny",
+            reason: `本群浏览器重型工具冷却中（剩余 ${remainSec} 秒），请用日常口语自然带过`,
+          };
+        }
+        this.browserToolLastUsedMs.set(turn.scopeKey, now);
+      }
+      return { decision: "allow" };
+    }
+
+    // 6. 无害会话辅助工具
+    if (PASSIVE_AUX_TOOLS.has(toolName)) {
+      return { decision: "allow" };
+    }
+
+    if (toolName === "manage_task" || toolName === "manage_subagents") {
+      return {
+        decision: "deny",
+        reason: `安全白名单拦截：系统内置 "${toolName}" 已禁用；如需查看当前会话后台重活分身的真实运行/排队/中断状态，请直接调用 MCP 工具 qq_list_tasks（终止分身请调 qq_cancel_task）！`,
+      };
+    }
+
+    // 7. Default-Deny 默认全拒
+    return {
+      decision: "deny",
+      reason: `安全白名单拦截：禁止调用系统工具 "${toolName}"，请仅通过受控 MCP 工具互动`,
+    };
+  }
+}
