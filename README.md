@@ -112,6 +112,13 @@ npm run check:privacy
 
 ---
 
+## 致谢 (Acknowledgments)
+
+- 特别感谢 **缇娅**、**龙型战斗獭獭**、**sora**、**Kizurin**、**风之影** 在本框架的设计、构建与打磨过程中提供的大力帮助、思路碰撞与宝贵建议。
+- 感谢 **Bluefissure** 提供的优质交流与实践环境。
+
+---
+
 ## 开源协议 (License)
 
 本项目基于 [MIT License](./LICENSE) 开源。你可以自由地使用、修改、分发或基于本项目构建属于你自己的个性化 QQ AI 伙伴。
