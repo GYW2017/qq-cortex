@@ -208,7 +208,18 @@ export async function callCodexTool(
       return card ? { isError: false, text: text + "\n封面不可用，请仅依据文字回答。" }
         : { isError: true, text: "图片不属于当前会话或格式、大小无效，请勿猜测其内容。" };
     }
-    return { isError: false, text, images: [`data:${image.mime};base64,${image.bytes.toString("base64")}`] };
+    const extraDataUris: string[] = [];
+    for (const extraPath of result.extraImagePaths ?? []) {
+      const extraImg = readScopedCodexImage(agentHomeDir, turn.scopeKey, extraPath);
+      if (extraImg) {
+        extraDataUris.push(`data:${extraImg.mime};base64,${extraImg.bytes.toString("base64")}`);
+      }
+    }
+    return {
+      isError: false,
+      text,
+      images: [`data:${image.mime};base64,${image.bytes.toString("base64")}`, ...extraDataUris],
+    };
   } catch {
     return { isError: true, text: "工具执行异常，未确认发送结果时请勿重复发送。" };
   }

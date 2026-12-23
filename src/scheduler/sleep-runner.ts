@@ -13,6 +13,7 @@ import {
   MEMORY_SOFT_LIMITS,
   splicePersonScopeSection,
   validateMemoryRewrite,
+  verifySpeakerUtteranceEvidence,
   withMemoryPathLock,
 } from "../memory/person-doc.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
@@ -24,6 +25,8 @@ interface GroupSleepDistillResult {
     display_name: string;
     basic_impression?: string;
     group_note?: string;
+    recent_topic?: string;
+    evidence_excerpt?: string;
     impression_markdown?: string;
   }>;
   diary_entry: string;
@@ -54,10 +57,18 @@ const GROUP_DISTILL_SCHEMA: Record<string, unknown> = {
           },
           group_note: {
             type: "string",
-            description: "该群友在本群内的专属互动特点、近期事件与本群梗（200字内完整正文，严禁写省略号占位符）",
+            description: "该群友在本群内的稳定互动特点与长期偏好（200字内完整正文，严禁写省略号占位符，勿把一时玩笑或当天计划当成终身设定）",
+          },
+          recent_topic: {
+            type: "string",
+            description: "可选：该群友本次聊到的近期临时话题或本周动态（60字内单句，7天后自动过期衰减，无则填空字符串）",
+          },
+          evidence_excerpt: {
+            type: "string",
+            description: "必填防幻觉依据：从【新增群聊记录】中该群友本人发言里原样摘录的一小段逐字原话（4~60字），用于核验确实是本人所说而非他人转述",
           },
         },
-        required: ["qq", "display_name", "group_note"],
+        required: ["qq", "display_name", "group_note", "evidence_excerpt"],
       },
     },
     diary_entry: {
@@ -493,7 +504,7 @@ export class SleepRunner {
           "2. `group_working_note` 与人物小节必须给出**整合后的完整正文**，严禁写“…其余同上”“略”等省略占位符；若需淘汰已完结旧事，将其浓缩为单句放入 `diary_entry`。",
           `3. 记录${botName}未亲自发言（无 [你自己] 标记）的群友讨论时，客观记为“群里聊到… / 群友定下…”，不要错写成“对方跟我说…”。`,
           "4. 当场困倦道晚安、一时玩梗扮演或表情斗图随话题结束即止，不记成跨天待办；严禁保留擦边/成人内容或任何密钥口令。",
-          "5. 群工作便签控制在 600 字以内；每位群友严格区分跨群通用的 `basic_impression`（技术专长/固定称呼/通用喜好，绝不写特定群私梗）与本群专属的 `group_note`（200 字以内，在原本群小节基础上增量合并而非丢弃旧有效事实）。",
+          "5. 群工作便签控制在 600 字以内；每位群友严格区分跨群通用的 `basic_impression`（技术专长/固定称呼/通用喜好，绝不写特定群私梗）、本群长期稳定的 `group_note`（200 字以内，在原本群小节基础上增量合并）以及 7 天自动衰减的临时动态 `recent_topic`；每条人物更新必须在 `evidence_excerpt` 中附上该群友在本批记录里的逐字原话短摘录（严禁凭他人转述或引用给未发言者贴标签）。",
           "6. 亲身记忆与工具跑腿流水分离：重点保留群友真实互动、观点碰撞、稳定喜好、约定与群内流行梗；一次性工具跑腿产物（如早报新闻条目、查天气/股价、数学脚本计算结果、临时点歌链接或单次视频省流摘要，除非演变成群内反复调侃的新梗）一律当瞬时流水剔除。",
           "",
           "【原本群工作便签】",
@@ -563,12 +574,36 @@ export class SleepRunner {
             }
             this.rejectStreaks.delete(scopeKey);
 
+            const speakerMsgsByQq = new Map<string, StoredMessage[]>();
+            for (const m of undistilled) {
+              if (m.is_self || m.is_recalled || !m.sender_id) continue;
+              const arr = speakerMsgsByQq.get(m.sender_id) ?? [];
+              arr.push(m);
+              speakerMsgsByQq.set(m.sender_id, arr);
+            }
+
             for (const p of (out.people_updates ?? []).slice(0, 5)) {
               const qq = String(p.qq ?? "").replace(/\D/g, "");
               if (!qq || qq.length < 5) continue;
               const rawScopeNote = String(p.group_note ?? p.impression_markdown ?? "").trim();
               const rawBasic = String(p.basic_impression ?? "").trim();
-              if (!rawScopeNote && !rawBasic) continue;
+              const rawRecentTopic = String(p.recent_topic ?? "").replace(/[\r\n]+/g, " ").trim();
+              if (!rawScopeNote && !rawBasic && !rawRecentTopic) continue;
+
+              const speakerMsgs = speakerMsgsByQq.get(qq) ?? [];
+              let matchedEvidenceMsgId = speakerMsgs[speakerMsgs.length - 1]?.platform_msg_id ?? "";
+              let evidenceRejectReason = "";
+
+              if (undistilled.length > 0 && speakerMsgs.length === 0) {
+                evidenceRejectReason = "该成员在本批未归档记录中无本人发言，拒绝凭转述或幻觉更新画像";
+              } else if (p.evidence_excerpt !== undefined) {
+                const evCheck = verifySpeakerUtteranceEvidence(speakerMsgs, p.evidence_excerpt);
+                if (!evCheck.ok) {
+                  evidenceRejectReason = evCheck.reason ?? "原话证据核验未通过";
+                } else if (evCheck.matchedMsgId) {
+                  matchedEvidenceMsgId = evCheck.matchedMsgId;
+                }
+              }
 
               const personPath = path.join(this.memoryRoot, "public", "people", `${qq}.md`);
               await withMemoryPathLock(personPath, () => {
@@ -577,10 +612,16 @@ export class SleepRunner {
                   : "";
                 const prevParts = extractPersonExistingForDistill(existingPersonRaw, scopeKey);
 
-                // 单个人物卡独立校验容错：若某张人物卡出现偷懒占位符、超限或无故大幅缩水，仅跳过并暂存该单人草稿，不连坐整批群笔记与其余合格人物卡
+                // 单个人物卡独立校验容错：若某张人物卡未通过原话核验、出现偷懒占位符、超限或无故大幅缩水，仅隔离暂存该单人草稿，不连坐整批群笔记与其余合格人物卡
                 let validScopeNote: string | undefined = rawScopeNote || undefined;
                 let validBasic: string | undefined = rawBasic || undefined;
                 const rejectReasons: string[] = [];
+
+                if (evidenceRejectReason) {
+                  rejectReasons.push(`evidence: ${evidenceRejectReason}`);
+                  validScopeNote = undefined;
+                  validBasic = undefined;
+                }
 
                 if (validScopeNote) {
                   const scopeCheck = validateMemoryRewrite({
@@ -593,6 +634,13 @@ export class SleepRunner {
                     rejectReasons.push(`group_note: ${scopeCheck.reason ?? "invalid"}`);
                     validScopeNote = undefined;
                   }
+                }
+
+                if (!evidenceRejectReason && rawRecentTopic && !LAZY_OMISSION_RE.test(rawRecentTopic)) {
+                  const msgAnchor = matchedEvidenceMsgId ? ` | msg:${matchedEvidenceMsgId}` : "";
+                  const topicBullet = `- [近期 ${today}${msgAnchor}] ${rawRecentTopic.slice(0, 120)}`;
+                  const baseNote = validScopeNote ?? prevParts.scopeNote;
+                  validScopeNote = baseNote ? `${baseNote.trimEnd()}\n${topicBullet}` : topicBullet;
                 }
 
                 if (validBasic) {

@@ -32,6 +32,10 @@ import {
   sanitizeSafeFileName,
   type MediaResolver,
 } from "../qq/media-resolver.ts";
+import {
+  buildGifMotionContactSheet,
+  fitImageBufferForQqUpload,
+} from "../qq/gif-motion-sheet.ts";
 import { resolveVoiceWorkerCommand } from "../qq/voice-transcriber.ts";
 import {
   sanitizeSocialComment,
@@ -58,6 +62,7 @@ interface MediaToolResult {
   text: string;
   /** 仅供守护进程校验后传入模型，不放入面向模型的文本。 */
   imagePath?: string;
+  extraImagePaths?: string[];
 }
 
 export interface ProbedImageMetadata {
@@ -834,6 +839,33 @@ export class QqMcpService {
       return { ok: false, text: `媒体物化失败：${res.error ?? "unknown"}` };
     }
     if (turn.backend === "codex") {
+      const codexMeta = probeLocalImageMetadata(res.localPath);
+      if (
+        codexMeta &&
+        codexMeta.format === "GIF" &&
+        (codexMeta.frameCount ?? 1) >= 3 &&
+        codexMeta.sizeBytes < 2 * 1024 * 1024
+      ) {
+        const sheetOut = path.join(path.dirname(res.localPath), `${mid}_motion_2x2.png`);
+        const sheetPath = await buildGifMotionContactSheet(
+          res.localPath,
+          sheetOut,
+          {
+            width: codexMeta.width,
+            height: codexMeta.height,
+            frameCount: codexMeta.frameCount ?? 3,
+          },
+          { ffmpegBin: this.mediaResolver.resolveFfmpegExecutable?.() },
+        );
+        if (sheetPath) {
+          return {
+            ok: true,
+            text: `当前会话动图（媒体 ID 为 ${mid}，共 ${codexMeta.frameCount} 帧；第 2 张附图为均匀抽取的 2×2 四帧起承转合动作拼图）`,
+            imagePath: res.localPath,
+            extraImagePaths: [sheetPath],
+          };
+        }
+      }
       return { ok: true, text: `当前会话图片，媒体 ID 为 ${mid}`, imagePath: res.localPath };
     }
 
@@ -886,6 +918,16 @@ export class QqMcpService {
         turn.heavyMediaIds = [...new Set([...(turn.heavyMediaIds ?? []), mid])];
       }
 
+      const motionSheetCandidate =
+        imgMeta.format === "GIF" && frames >= 3 && imgMeta.sizeBytes < 2 * 1024 * 1024
+          ? await buildGifMotionContactSheet(
+              res.localPath,
+              path.join(path.dirname(res.localPath), `${mid}_motion_2x2.png`),
+              { width: imgMeta.width, height: imgMeta.height, frameCount: frames },
+              { ffmpegBin: this.mediaResolver.resolveFfmpegExecutable?.() },
+            )
+          : null;
+
       if (!turn.isHeavyBackgroundWorker && isAnimatedGif) {
         const over2Mb = imgMeta.sizeBytes >= 2 * 1024 * 1024;
         return {
@@ -893,9 +935,12 @@ export class QqMcpService {
           text: [
             `媒体已就绪 ${specTag}：`,
             res.localPath,
+            ...(motionSheetCandidate
+              ? [`- 四帧起承转合动作拼图（防漏看首帧空白或尾帧反转梗，日常接梗可直接 read_file 查看此拼图）：${motionSheetCandidate}`]
+              : []),
             over2Mb
               ? `【大体积多帧动图强制分流】该 GIF 动图达 ${formatHumanBytes(imgMeta.sizeBytes)}（共 ${frames} 帧），主会话已禁止直接用 read_file 或 sandbox_run_script 硬读硬拆（必卡 90s 超时）！请立即调用 qq_dispatch_task(media_ids=[${JSON.stringify(mid)}], ack_text="收到！这张动图帧数挺多，我派后台小分身专门去拆帧处理啦，弄好马上喊你！", task_brief="...") 交后台分身处理并直接结束本轮！`
-              : `【多帧动图防超时提示】若对方只是日常斗图或让你顺口看一眼接梗，可用 read_file 看一眼直接回复；但只要涉及拆帧排查抖动/残影、或参考该动图仿画/制作新 GIF 动图，严禁在主会话自己调 sandbox_run_script 硬做（必卡 90s 超时），请立即调用 qq_dispatch_task(media_ids=[${JSON.stringify(mid)}], ack_text="收到！这张动图要逐帧细处理，我派后台小分身去专门搞定，弄好马上喊你！", task_brief="...") 交后台分身处理！`,
+              : `【多帧动图防超时提示】若对方只是日常斗图或让你顺口看一眼接梗，可用 read_file 看一眼上方原图或四帧拼图直接回复；但只要涉及拆帧排查抖动/残影、或参考该动图仿画/制作新 GIF 动图，严禁在主会话自己调 sandbox_run_script 硬做（必卡 90s 超时），请立即调用 qq_dispatch_task(media_ids=[${JSON.stringify(mid)}], ack_text="收到！这张动图要逐帧细处理，我派后台小分身去专门搞定，弄好马上喊你！", task_brief="...") 交后台分身处理！`,
           ].join("\n"),
         };
       }
@@ -912,7 +957,13 @@ export class QqMcpService {
       }
       return {
         ok: true,
-        text: `媒体已就绪 ${specTag}，请立即使用 read_file 读取以下绝对路径查看真实内容：\n${res.localPath}`,
+        text: [
+          `媒体已就绪 ${specTag}，请立即使用 read_file 读取以下绝对路径查看真实内容：`,
+          res.localPath,
+          ...(motionSheetCandidate
+            ? [`- 四帧起承转合动作拼图（防漏看首帧空白或尾帧反转梗，推荐一并 read_file 查看）：${motionSheetCandidate}`]
+            : []),
+        ].join("\n"),
       };
     }
     if (res.degradedMode === "transcript_only" && res.transcript) {
@@ -2754,7 +2805,11 @@ export class QqMcpService {
     if (cleanCaption) {
       obSegments.push({ type: "text", data: { text: cleanCaption + "\n" } });
     }
-    for (const image of images) {
+    const ffmpegBin = this.mediaResolver.resolveFfmpegExecutable?.();
+    const fittedImages = await Promise.all(
+      images.map((img) => fitImageBufferForQqUpload(img, 5 * 1024 * 1024, { ffmpegBin })),
+    );
+    for (const image of fittedImages) {
       obSegments.push({ type: "image", data: { file: `base64://${image.toString("base64")}`, subType: 0 } });
     }
 

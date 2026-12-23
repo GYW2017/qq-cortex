@@ -3,6 +3,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  readMachineSealedOrMigratePlainStringSync,
+  writeMachineSealedStringSync,
+} from "../security/machine-seal.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { parentPort, Worker, workerData } from "node:worker_threads";
@@ -1044,7 +1048,12 @@ export class DrawingManager {
   private loadFallbackEntriesFromDisk(): FallbackProviderEntry[] {
     if (!fs.existsSync(this.fallbacksSecretPath)) return [];
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.fallbacksSecretPath, "utf8")) as {
+      const plain = readMachineSealedOrMigratePlainStringSync(
+        this.fallbacksSecretPath,
+        "drawing-fallbacks",
+      );
+      if (!plain) return [];
+      const parsed = JSON.parse(plain) as {
         entries?: FallbackProviderEntry[];
       };
       if (!Array.isArray(parsed.entries)) return [];
@@ -1072,13 +1081,11 @@ export class DrawingManager {
   }
 
   private writeFallbackEntriesToDisk(entries: FallbackProviderEntry[]): void {
-    fs.mkdirSync(path.dirname(this.fallbacksSecretPath), { recursive: true });
-    const tmp = `${this.fallbacksSecretPath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries }, null, 2) + "\n", {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    fs.renameSync(tmp, this.fallbacksSecretPath);
+    writeMachineSealedStringSync(
+      this.fallbacksSecretPath,
+      JSON.stringify({ version: 1, entries }, null, 2) + "\n",
+      "drawing-fallbacks",
+    );
   }
 
   /** 返回完全脱敏的备用通道列表供 WebUI 展示（绝不暴露明文 API Key） */

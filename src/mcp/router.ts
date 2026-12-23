@@ -799,7 +799,7 @@ export class DaemonMcpRouter {
     turn: ActiveTurnAuth | undefined,
     toolName: string,
     rawArgs: Record<string, unknown>,
-  ): Promise<{ isError: boolean; text: string; imagePath?: string; lengthExceeded?: OutboundLengthExceeded }> {
+  ): Promise<{ isError: boolean; text: string; imagePath?: string; extraImagePaths?: string[]; lengthExceeded?: OutboundLengthExceeded }> {
     if (!turn || turn.cancelled) {
       return {
         isError: true,
@@ -849,7 +849,7 @@ export class DaemonMcpRouter {
     turn: ActiveTurnAuth,
     toolName: string,
     rawArgs: Record<string, unknown>,
-  ): Promise<{ isError: boolean; text: string; imagePath?: string; lengthExceeded?: OutboundLengthExceeded }> {
+  ): Promise<{ isError: boolean; text: string; imagePath?: string; extraImagePaths?: string[]; lengthExceeded?: OutboundLengthExceeded }> {
     switch (toolName) {
       case "qq_send_message": {
         const r = await this.qqMcp.sendMessage(turn, rawArgs as Parameters<QqMcpService["sendMessage"]>[1]);
@@ -886,7 +886,12 @@ export class DaemonMcpRouter {
       }
       case "qq_prepare_media": {
         const r = await this.qqMcp.prepareMedia(turn, rawArgs as Parameters<QqMcpService["prepareMedia"]>[1]);
-        return { isError: !r.ok, text: r.text, imagePath: r.imagePath };
+        return {
+          isError: !r.ok,
+          text: r.text,
+          imagePath: r.imagePath,
+          ...(r.extraImagePaths ? { extraImagePaths: r.extraImagePaths } : {}),
+        };
       }
       case "qq_prepare_file": {
         const r = await this.qqMcp.preparePrivateFile(

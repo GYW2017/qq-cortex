@@ -1,5 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  readMachineSealedOrMigratePlainStringSync,
+  writeMachineSealedStringSync,
+} from "../security/machine-seal.ts";
 
 export interface QqMusicTrack {
   id: number;
@@ -130,7 +134,10 @@ export class QqMusicService {
       if (!fs.existsSync(this.cookieFilePath)) {
         return { configured: false, maskedUin: "", hasMusicKey: false, updatedAtMs: 0 };
       }
-      const raw = fs.readFileSync(this.cookieFilePath, "utf8").trim();
+      const raw = readMachineSealedOrMigratePlainStringSync(
+        this.cookieFilePath,
+        "qqmusic-cookie",
+      )?.trim();
       if (!raw) {
         return { configured: false, maskedUin: "", hasMusicKey: false, updatedAtMs: 0 };
       }
@@ -165,10 +172,14 @@ export class QqMusicService {
       return { ok: false, error: "Cookie 格式无效，请粘贴 y.qq.com 请求头中的 key=value; 串" };
     }
 
-    fs.mkdirSync(path.dirname(this.cookieFilePath), { recursive: true });
-    const tmp = `${this.cookieFilePath}.tmp`;
-    fs.writeFileSync(tmp, cleaned, { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, this.cookieFilePath);
+    try {
+      writeMachineSealedStringSync(this.cookieFilePath, cleaned, "qqmusic-cookie");
+    } catch (err) {
+      return {
+        ok: false,
+        error: `本机凭据加密密封失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
 
     return { ok: true, status: this.getCookieStatus() };
   }
@@ -208,7 +219,10 @@ export class QqMusicService {
   private loadAuth(): { cookieHeader: string; uin: string; authst: string } {
     try {
       if (fs.existsSync(this.cookieFilePath)) {
-        const raw = fs.readFileSync(this.cookieFilePath, "utf8").trim();
+        const raw = readMachineSealedOrMigratePlainStringSync(
+          this.cookieFilePath,
+          "qqmusic-cookie",
+        )?.trim();
         if (raw) {
           return this.extractAuthFromCookie(raw);
         }

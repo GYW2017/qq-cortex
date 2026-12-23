@@ -49,6 +49,21 @@ export interface SocialRequestEvent {
   tsMs: number;
 }
 
+const SIGNED_ATTACHMENT_PARAM_RE = /[?&](?:amp;)?(?:rkey|auth_token|access_token|skey|p_skey|filekey)=/i;
+
+/**
+ * 清洗入站聊天文本与合并转发记录中夹带的腾讯 CDN 临时鉴权长链（如 multimedia.nt.qq.com.cn/download?...&rkey=...）：
+ * 既大幅节省无意义的长 URL Token，又防止模型在复述转发内容时将带临时签名的内链原样发回公群。普通公开网页链接保持原样不动。
+ */
+export function stripSignedAttachmentUrls(input: string): string {
+  if (!input) return input;
+  return input
+    .replace(/https?:\/\/[^\s<>"')\]]+/gi, (url) =>
+      SIGNED_ATTACHMENT_PARAM_RE.test(url) ? "〔签名附件链接已脱敏〕" : url,
+    )
+    .replace(/\b(?:rkey|auth_token|access_token|skey|p_skey)=[^\s&<>"')\]]+/gi, "〔临时签名已移除〕");
+}
+
 export function sanitizeSocialComment(raw: unknown): string {
   return String(raw ?? "")
     .replace(/\[CQ:[^\]]*\]/gi, "")
@@ -908,7 +923,7 @@ export class OneBotClient extends EventEmitter {
       const d = (seg.data ?? {}) as Record<string, unknown>;
 
       if (t === "text") {
-        parts.push(String(d.text ?? ""));
+        parts.push(stripSignedAttachmentUrls(String(d.text ?? "")));
         continue;
       }
       if (t === "at") {
@@ -1067,7 +1082,7 @@ export class OneBotClient extends EventEmitter {
         // 兼容部分实现直接内联嵌套 messages 数组
         text = "[内联转发组]";
       } else {
-        text = String(content ?? item.raw_message ?? "").trim();
+        text = stripSignedAttachmentUrls(String(content ?? item.raw_message ?? "").trim());
         if ([...text].length > opts.maxLineChars) {
           text = `${[...text].slice(0, opts.maxLineChars).join("")}…`;
         }
@@ -1321,7 +1336,7 @@ export class OneBotClient extends EventEmitter {
       if (t === "text") {
         const txt = String(d.text ?? "");
         rawParts.push(txt);
-        renderedParts.push(txt);
+        renderedParts.push(stripSignedAttachmentUrls(txt));
         continue;
       }
 

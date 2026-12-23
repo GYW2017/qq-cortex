@@ -2,6 +2,22 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.2.0] - 2026-12-23
+
+### Added & Improved
+- **4B Gate `focus` Target Pinpointing & Inbound Signed CDN Link Sanitization**:
+  - `Local4BGate` now numbers multi-message unread batches (`[#1]..[#N]`) and supports `"focus": <index>` so `TurnQueue` binds the wake target, speaker profile card, and `[门控焦点消息定位]` quote guidance to the actual question rather than trailing `"哈哈哈 / +1"` water-chat messages.
+  - Added `stripSignedAttachmentUrls` in `OneBotClient` to scrub temporary signed Tencent CDN URLs (`rkey=`, `auth_token=`, `access_token=`, `skey=`) from inbound text and merged forwards while preserving normal public URLs and structured media attachments.
+- **Zero-Temp-File GIF `2×2` Motion Contact Sheet & Outbound Oversized Image Auto-Fit**:
+  - Added `buildGifMotionContactSheet` (`src/qq/gif-motion-sheet.ts`): extracts 4 evenly-spaced keyframes (including frame `0` and final punchline frame `N-1`) via `ffmpeg -protocol_whitelist pipe,fd` into a `2×2` contact sheet for `< 2 MiB` animated GIFs in both `agy` and `codex` modes.
+  - Added `fitImageBufferForQqUpload`: automatically downscales `>= 5 MiB` static images via Lanczos RGBA PNG / high-quality JPEG memory pipes before OneBot upload to prevent oversized image rejections.
+- **OS-Level Machine Credential Sealing (Windows DPAPI & POSIX `0600` AES-256-GCM)**:
+  - Added `src/security/machine-seal.ts` and upgraded `DrawingManager` (`drawing_fallbacks.secret.json`) and `QqMusicService` (`qqmusic_cookie.secret`) to seal secrets at rest using Windows `ProtectedData` (`CurrentUser` DPAPI via anonymous pipes) or repository-external `0600` `AES-256-GCM` keys on POSIX, with automatic zero-downtime migration of legacy plaintext files.
+- **Anti-Hallucination Person Profiles: Verbatim Utterance Evidence, 7-Day Topic Decay & Recall Memory Rollback**:
+  - `SleepRunner` now enforces speaker presence and `verifySpeakerUtteranceEvidence` (`evidence_excerpt` substring check against the speaker's own messages in the batch), blocking third-party gossip and misattributed quotes from polluting `public/people/*.md`.
+  - Separated permanent traits from 7-day auto-decaying dated recent topics (`- [近期 YYYY-MM-DD | msg:<id>] ...`, filtered automatically via `pruneExpiredRecentTopicsInText`).
+  - `TurnQueue.handleRecall` now invokes `rollbackRecalledMessageFromMemory` to strip recalled `msg:<id>` entries and verbatim quotes from Markdown memory drawers and trigger immediate SQLite FTS5 re-indexing.
+
 ## [2.1.0] - 2026-12-23
 
 ### Added & Improved

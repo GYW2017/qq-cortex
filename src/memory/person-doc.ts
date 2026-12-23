@@ -24,6 +24,96 @@ export const MEMORY_SOFT_LIMITS = {
   personDocBytes: 4 * 1024,
 } as const;
 
+export const RECENT_TOPIC_TTL_DAYS = 7;
+
+const DATED_RECENT_TOPIC_LINE_RE =
+  /^\s*-\s*\[(?:近期\s*)?(\d{4}-\d{2}-\d{2})(?:\s*\|\s*msg:[^\]]+)?\]\s*.+$/;
+
+/**
+ * 自动剔除人物画像文本中已超过 `ttlDays`（默认 7 天）的临时近期话题行（形如 `- [近期 2026-12-10 | msg:123] ...`）：
+ * 既避免几周前的随口计划/一时玩梗长期霸占印象卡槽位，又100%保留无有效期的长期稳定特征行。
+ */
+export function pruneExpiredRecentTopicsInText(
+  text: string,
+  nowMs = Date.now(),
+  ttlDays = RECENT_TOPIC_TTL_DAYS,
+): string {
+  if (!text) return text;
+  const ttlMs = ttlDays * 86_400_000;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const kept: string[] = [];
+
+  for (const line of lines) {
+    const m = DATED_RECENT_TOPIC_LINE_RE.exec(line);
+    if (m) {
+      const dateStr = m[1]!;
+      const endOfDayMs = Date.parse(`${dateStr}T23:59:59+08:00`);
+      if (Number.isFinite(endOfDayMs) && nowMs - endOfDayMs > ttlMs) {
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+
+  // 若某个 `### 近期话题` 三级小节下的条目已全部自然过期，顺手收掉空标题
+  const cleaned: string[] = [];
+  for (let i = 0; i < kept.length; i++) {
+    const cur = kept[i]!;
+    if (/^###\s*近期话题\s*$/.test(cur.trim())) {
+      let j = i + 1;
+      while (j < kept.length && kept[j]!.trim() === "") j += 1;
+      if (j >= kept.length || /^#{2,3}\s+/.test(kept[j]!.trim())) {
+        i = j - 1;
+        continue;
+      }
+    }
+    cleaned.push(cur);
+  }
+
+  return cleaned.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function normalizeForExcerptMatch(input: string): string {
+  return String(input ?? "")
+    .normalize("NFKC")
+    .replace(/\[(?:图片|表情包|商城表情|QQ表情|语音|短视频|引用|回复)[^\]]*\]/g, "")
+    .replace(/[\s\p{P}\p{S}]+/gu, "")
+    .toLowerCase();
+}
+
+/**
+ * 校验蒸馏模型提交的人物画像更新是否具备该成员在本批记录中的真实原话证据：
+ * - 拒绝凭他人转述、引用或模型脑补给未发言/未说过该话的群友贴标签；
+ * - 校验通过时一并返回匹配到的原消息 `platform_msg_id`，供写入 `msg:<id>` 溯源锚点实现撤回联动回滚。
+ */
+export function verifySpeakerUtteranceEvidence(
+  speakerMessages: ReadonlyArray<{ platform_msg_id: string; raw_text: string; rendered_text: string }>,
+  evidenceExcerpt: string,
+): { ok: boolean; matchedMsgId?: string; reason?: string } {
+  if (speakerMessages.length === 0) {
+    return { ok: false, reason: "该成员在本批未归档对话中无本人发言，禁止凭他人转述或脑补修改画像" };
+  }
+  const cleanExcerpt = String(evidenceExcerpt ?? "").trim();
+  const normExcerpt = normalizeForExcerptMatch(cleanExcerpt);
+  if ([...normExcerpt].length < 2) {
+    return { ok: false, reason: "缺少有效的本人逐字原话依据 (evidence_excerpt 过短或为空)" };
+  }
+  for (const m of speakerMessages) {
+    const normRaw = normalizeForExcerptMatch(m.raw_text);
+    const normRendered = normalizeForExcerptMatch(m.rendered_text);
+    if (
+      (normRaw && normRaw.includes(normExcerpt)) ||
+      (normRendered && normRendered.includes(normExcerpt))
+    ) {
+      return { ok: true, matchedMsgId: m.platform_msg_id };
+    }
+  }
+  return {
+    ok: false,
+    reason: `原话证据核验失败：该成员本批发言中未找到引文 "${cleanExcerpt.slice(0, 36)}"`,
+  };
+}
+
 const LEGACY_BOILERPLATE_HEADINGS = new Set([
   "群聊印象概要",
   "身份设定",
@@ -140,21 +230,31 @@ export function filterPersonMarkdownForScope(
   raw: string,
   scopeKey: string,
   ownerQq?: string,
+  nowMs = Date.now(),
 ): string {
   const cleanScope = scopeKey.trim().toLowerCase();
-  if (!cleanScope || (ownerQq && cleanScope === `private:${ownerQq}`)) {
-    return String(raw ?? "").trim();
+  if (!cleanScope) {
+    return pruneExpiredRecentTopicsInText(String(raw ?? "").trim(), nowMs);
+  }
+  if (ownerQq && cleanScope === `private:${ownerQq}`) {
+    return pruneExpiredRecentTopicsInText(String(raw ?? "").trim(), nowMs);
   }
   if (!SCOPE_KEY_RE.test(cleanScope)) {
-    return String(raw ?? "").trim();
+    return pruneExpiredRecentTopicsInText(String(raw ?? "").trim(), nowMs);
   }
 
   const { frontmatterBlock, bodyPreamble, sections } = splitLevel2Sections(raw);
-  const keptSections = sections.filter((sec) => {
-    const secScope = parseHeadingScopeKey(sec.heading);
-    if (!secScope) return true; // 通用印象小节对所有群可见
-    return secScope === cleanScope;
-  });
+  const keptSections = sections
+    .filter((sec) => {
+      const secScope = parseHeadingScopeKey(sec.heading);
+      if (!secScope) return true; // 通用印象小节对所有群可见
+      return secScope === cleanScope;
+    })
+    .map((sec) => ({
+      heading: sec.heading,
+      body: pruneExpiredRecentTopicsInText(sec.body, nowMs),
+    }))
+    .filter((sec) => Boolean(sec.body));
 
   const blocks: string[] = [];
   if (frontmatterBlock) blocks.push(frontmatterBlock);
@@ -207,6 +307,7 @@ export function buildCompactPersonWakeSummary(
 export function extractPersonExistingForDistill(
   raw: string,
   scopeKey: string,
+  nowMs = Date.now(),
 ): {
   meta: PersonFrontmatterMeta;
   basicImpression: string;
@@ -230,12 +331,12 @@ export function extractPersonExistingForDistill(
     const secScope = parseHeadingScopeKey(sec.heading);
     if (secScope) {
       if (secScope === cleanScope) {
-        scopeNote = sec.body;
+        scopeNote = pruneExpiredRecentTopicsInText(sec.body, nowMs);
       }
       continue;
     }
     if (sec.heading === "基本印象") {
-      basicImpression = sec.body;
+      basicImpression = pruneExpiredRecentTopicsInText(sec.body, nowMs);
     } else if (sec.body && sec.body !== "- 暂无" && sec.heading !== "维护备注") {
       const usefulLines = sec.body
         .split("\n")
@@ -319,10 +420,83 @@ export function splicePersonScopeSection(opts: {
   if (parsed.frontmatterBlock) outBlocks.push(parsed.frontmatterBlock);
   if (preamble) outBlocks.push(preamble);
   for (const sec of sections) {
-    if (!sec.body.trim()) continue;
-    outBlocks.push(`## ${sec.heading}\n\n${sec.body.trim()}`);
+    const prunedBody = pruneExpiredRecentTopicsInText(sec.body);
+    if (!prunedBody) continue;
+    outBlocks.push(`## ${sec.heading}\n\n${prunedBody}`);
   }
   return `${outBlocks.join("\n\n").trim()}\n`;
+}
+
+/**
+ * 消息撤回联动记忆回滚：
+ * 当群友或私聊对象撤回某条消息时，自动扫描其人物印象卡与当前会话记忆抽屉，
+ * 精确剔除绑定了 `msg:<platformMsgId>` 证据锚点或直接引述了该条撤回原话的记忆条目，并递增版本号触发 FTS5 索引同步更新。
+ */
+export async function rollbackRecalledMessageFromMemory(opts: {
+  memoryRoot: string;
+  scopeKey: string;
+  platformMsgId: string;
+  senderId?: string;
+  rawText?: string;
+}): Promise<number> {
+  const cleanMsgId = String(opts.platformMsgId ?? "").trim();
+  if (!cleanMsgId) return 0;
+
+  const escapedMsgId = cleanMsgId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const msgTagRe = new RegExp(`\\bmsg:${escapedMsgId}\\b`);
+  const normRecalled = normalizeForExcerptMatch(String(opts.rawText ?? ""));
+  const canMatchExcerpt = [...normRecalled].length >= 10;
+
+  const targets: string[] = [];
+  const cleanSender = String(opts.senderId ?? "").replace(/\D/g, "");
+  if (cleanSender.length >= 5) {
+    targets.push(path.join(opts.memoryRoot, "public", "people", `${cleanSender}.md`));
+  }
+  if (opts.scopeKey.startsWith("group:")) {
+    const gid = opts.scopeKey.slice("group:".length);
+    targets.push(path.join(opts.memoryRoot, "public", "groups", `${gid}.md`));
+  } else if (opts.scopeKey.startsWith("private:")) {
+    const uid = opts.scopeKey.slice("private:".length);
+    targets.push(path.join(opts.memoryRoot, "private", uid, "notes.md"));
+  }
+
+  let removedCount = 0;
+  for (const absPath of targets) {
+    if (!fs.existsSync(absPath)) continue;
+    await withMemoryPathLock(absPath, () => {
+      if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) return;
+      const raw = fs.readFileSync(absPath, "utf8");
+      const lines = raw.replace(/\r\n/g, "\n").split("\n");
+      let fileChanged = false;
+      const kept: string[] = [];
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed === "---" || /^\s*#/.test(line)) {
+          kept.push(line);
+          continue;
+        }
+        const hitById = msgTagRe.test(line);
+        const hitByExcerpt =
+          canMatchExcerpt && normalizeForExcerptMatch(line).includes(normRecalled);
+        if (hitById || hitByExcerpt) {
+          fileChanged = true;
+          removedCount += 1;
+          continue;
+        }
+        kept.push(line);
+      }
+
+      if (!fileChanged) return;
+      const nextContent = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+      const tmp = `${absPath}.recall.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, `${nextContent}\n`, "utf8");
+      fs.renameSync(tmp, absPath);
+      bumpMemoryFileRevision(absPath);
+    });
+  }
+
+  return removedCount;
 }
 
 /** 蒸馏写回硬护栏：拦截空白覆写、偷懒省略占位符（“…其余同上/略”）、超硬上限与无归档体积骤降 */

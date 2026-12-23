@@ -10,7 +10,10 @@ import { TurnTrace, describeTurnError, wakeReasons } from "./turn-trace.ts";
 import { HardGuard } from "../gate/hard-guard.ts";
 import type { GateMode, GateStatsSnapshot, Local4BGate } from "../gate/local-4b-gate.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
-import { buildCompactPersonWakeSummary } from "../memory/person-doc.ts";
+import {
+  buildCompactPersonWakeSummary,
+  rollbackRecalledMessageFromMemory,
+} from "../memory/person-doc.ts";
 import type { ParsedInboundMessage, RecallNoticeEvent } from "../qq/onebot-client.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
 
@@ -714,12 +717,20 @@ export class TurnQueue {
     );
   }
 
-  /** ISS-11: 单条精确撤回清理 + 已入会话时自动轮换失效 conversation_id */
+  /** ISS-11: 单条精确撤回清理 + 联动回滚已落盘印象卡/会话记忆中的关联引用 + 已入会话时自动轮换失效 conversation_id */
   async handleRecall(evt: RecallNoticeEvent): Promise<void> {
     if (evt.scopeKey.startsWith("group:")) this.gate4b.clearGroupTopic?.(evt.scopeKey.slice(6));
     this.driver.tasks?.pool.cancel(evt.scopeKey, evt.platformMsgId, "recalled");
+    const recalledRow = this.db.getMessageByPlatformId(evt.scopeKey, evt.platformMsgId);
     this.db.markMessageRecalled(evt.scopeKey, evt.platformMsgId);
     this.db.clearInactiveConversation(evt.scopeKey);
+    await rollbackRecalledMessageFromMemory({
+      memoryRoot: this.memoryRoot,
+      scopeKey: evt.scopeKey,
+      platformMsgId: evt.platformMsgId,
+      senderId: recalledRow?.sender_id || evt.userId,
+      rawText: recalledRow?.raw_text || "",
+    }).catch(() => 0);
 
     let removedFromPending = false;
     const pending = this.pendingBatches.get(evt.scopeKey);
@@ -923,6 +934,7 @@ export class TurnQueue {
         tier: effectiveTier,
       });
       let gateNote = "";
+      let focusedMsgId: string | undefined;
 
       if (batch.isGroup && hasDirect) {
         this.gate4b.resetGroupSkipStreak(batch.groupId);
@@ -1053,9 +1065,10 @@ export class TurnQueue {
           return;
         }
         gateNote = gateRes.modelNote;
+        focusedMsgId = gateRes.focusedMsgId;
       }
 
-      await this.runChat(batch, effectiveTier, gateNote);
+      await this.runChat(batch, effectiveTier, gateNote, undefined, focusedMsgId);
     } catch {
       trace.event("中断", "调度异常，为避免重复操作已停止", { status: "error" });
       console.error(`[TurnQueue] 执行失败，轮次 ${trace.turnId}`);
@@ -1068,21 +1081,32 @@ export class TurnQueue {
     }
   }
 
-  private async runChat(batch: PendingScopeBatch, effectiveTier: WakeTier, gateNote: string, previousMs?: number): Promise<void> {
+  private async runChat(
+    batch: PendingScopeBatch,
+    effectiveTier: WakeTier,
+    gateNote: string,
+    previousMs?: number,
+    focusedMsgId?: string,
+  ): Promise<void> {
     const {scopeKey, trace} = batch;
     const quotaMode = schedulingMode(this.driver);
     const hotStatus = this.getScopeHotStatus(scopeKey);
     const hasDirect = effectiveTier === 1;
-    // 构造唤醒快照与严格同域上下文
+    // 构造唤醒快照与严格同域上下文（支持 4B 门控 focus 精准挑出混批中的目标提问消息，避免被末尾陪跑闲聊抢走焦点）
     const humanAtItem = [...batch.items].reverse().find((x) => x.triggeredByHumanAt);
     const directItem = [...batch.items].reverse().find((x) => x.isDirect);
+    const focusedItem = focusedMsgId
+      ? batch.items.find((x) => x.msg.platformMsgId === focusedMsgId && !x.targetIsPeerBot)
+      : undefined;
     const lastItem = batch.items[batch.items.length - 1]!;
-    const triggerItem = humanAtItem ?? directItem ?? lastItem;
+    const triggerItem = humanAtItem ?? directItem ?? focusedItem ?? lastItem;
     const allFromPeerBot = batch.items.every((x) => x.targetIsPeerBot);
     const directItems = batch.items.filter((x) => x.isDirect);
     const allDirectAreReplyToSelf =
       batch.isGroup && directItems.length > 0 && directItems.every((x) => x.replyToSelf && !x.triggeredByHumanAt);
     const maxExchangeStreak = batch.items.reduce((mx, it) => Math.max(mx, it.exchangeStreak), 0);
+    const pinnedSet = new Set(directItems.map((x) => x.msg.platformMsgId));
+    if (focusedItem) pinnedSet.add(focusedItem.msg.platformMsgId);
 
     const prompt = this.buildWakePrompt({
       scopeKey,
@@ -1095,10 +1119,12 @@ export class TurnQueue {
       passiveHotStreak: this.passiveHotStreaks.get(scopeKey) ?? 0,
       lastBotReplyMs: hotStatus.lastReplyMs,
       gateNote,
+      focusedMsgId:
+        focusedItem && batch.items.length > 1 ? focusedItem.msg.platformMsgId : undefined,
       triggeredByHumanAt: Boolean(humanAtItem),
       targetIsPeerBot: allFromPeerBot,
       newMsgIds: new Set(batch.items.map((x) => x.msg.platformMsgId)),
-      pinnedIds: directItems.map(x => x.msg.platformMsgId),
+      pinnedIds: [...pinnedSet],
       lastSenderId: triggerItem.msg.senderId,
     });
 
@@ -1282,6 +1308,7 @@ export class TurnQueue {
     passiveHotStreak?: number;
     lastBotReplyMs?: number;
     gateNote?: string;
+    focusedMsgId?: string;
     triggeredByHumanAt: boolean;
     targetIsPeerBot: boolean;
     newMsgIds: Set<string>;
@@ -1335,6 +1362,11 @@ export class TurnQueue {
         } catch {
           // ignore
         }
+      }
+      if (opts.focusedMsgId) {
+        snapshotParts.push(
+          `[门控焦点消息定位] 本批混有多条群聊消息，核心提问/接话切口位于 msg_id=${opts.focusedMsgId}（发送者 ${opts.lastSenderId}）；若开口回复该条且后面夹有其他无关水群消息，可在 qq_send_message 传 quote_msg_id="${opts.focusedMsgId}" 精准对焦。`,
+        );
       }
     } else {
       const uid = opts.scopeKey.slice("private:".length);

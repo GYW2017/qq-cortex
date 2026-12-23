@@ -1,4 +1,4 @@
-# `qq-cortex`（v2.1.0）技术架构深度解析与安全白皮书
+# `qq-cortex`（v2.2.0）技术架构深度解析与安全白皮书
 
 > **核心技术栈**：Node.js 24 LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
 
@@ -80,7 +80,7 @@ flowchart TB
 ### 3.1 入站解析、心跳看门狗与 Stage 0 零延迟媒体登记（`OneBotClient` + `MediaResolver`）
 1. `OneBotClient` 通过持久化 WebSocket (`ws://127.0.0.1:3002`，内置 `30s` `ping/pong` 心跳与 `95s` 半开假死看门狗主动重连) 接收 OneBot v11 `array` 消息段事件：
    - 解析 `text`、`at`（区分 `@<self_qq>` 与 `@其他成员/其他Bot`）、`reply`（优先查本地 SQLite 最近消息秒级还原被引用人 ID 与摘要，未命中回退 `/get_msg`）、`face`、`forward`（递归展开合并转发与内嵌卡片）、`json`（提取小程序/B 站/链接卡片标题与干净 URL）。
-   - **防身份伪造提示词清洗**：入站自动剥离发送者昵称/群名片中的换行控制符并将半角 `[` `]` 归一化为全角 `［` `］`，唤醒提示词对多行消息正文添加 `│` 续行缩进，杜绝群友通过改名片或多行换行伪造 `[主人]` 标记行。
+   - **防身份伪造与临时签名长链脱敏**：入站自动剥离发送者昵称/群名片中的换行控制符并将半角 `[` `]` 归一化为全角 `［` `］`，唤醒提示词对多行消息正文添加 `│` 续行缩进，杜绝伪造 `[主人]` 标记行；同时自动将文本与合并转发中夹带的 `rkey/auth_token` 腾讯 CDN 临时签名链接替换为脱敏占位。
    - 将双击头像 `notify.poke`（目标为本机 QQ）自动转换为虚拟直达互动消息。
 2. **媒体两阶段解耦（Stage 0）**：
    - 收到图片、动画表情、商城表情 (`mface`)、语音 (`record`)、短视频 (`video`) 时，**入站阶段绝不阻塞下载大文件**，仅将文件引用登记至 `media_items` 表（严格绑定 `scope_key`）。
@@ -109,7 +109,7 @@ flowchart TB
 对 P2 / P3 被动群聊批次，调用常驻本机 `127.0.0.1:18791` 的 `llama-server`（`Qwen3.5-4B-Q4_K_M.gguf`）：
 - **冷群单表情 0ms 快筛（`ignore_idle_lone_sticker`）**：冷群未读若仅为孤立单张表情包（`stk_*`）且无文本，0ms 直接拦截。
 - **冷群 `1-token top_logprobs` 毫秒级二元初筛（`cold_logprobs_prefilter`）**：对 P3 冷群批次先请求 `n_predict: 1, logprobs: 5`，校验 `P(wake) + P(ignore) >= 0.5` 概率质量门槛后计算归一化唤醒概率；低于冷群初筛线时 ~15ms 直接静默拦截，越过初筛线或概率质量不足时升级到完整三态 JSON 提取理由。
-- **三态 JSON 输出与反向拦截极性（`wake | defer | ignore`）**：在均衡/活跃群或 P2 热群态下，仅当 `action === "ignore"` 且置信度达标时才拦截（解析异常显式计入 `stats.errors` 并在热群保持 Fail-Open 不漏接话）；在高阈值克制群冷态下则要求明确 `wake` 且置信度达标才冒泡，异常时保持 **Fail-Silent**。
+- **三态 JSON 输出、反向拦截极性与混批 `focus` 目标定位（`wake | defer | ignore`）**：在均衡/活跃群或 P2 热群态下，仅当 `action === "ignore"` 且置信度达标时才拦截（解析异常显式计入 `stats.errors` 并在热群保持 Fail-Open 不漏接话）；多条未读混批唤醒时通过 `focus` 精准锁定核心提问消息 ID 与说话人画像，避免被末尾陪跑水群消息抢走焦点。
 
 ### 3.5 L3 出站护栏与三态防重幂等（`OutboundGuard` + `turn_sent_log`）
 - **内容、乱码与双层凭据防泄密校验**：拦截 `U+FFFD` 乱码替换字符、本地工作目录绝对路径与内部工具堆栈报错；对外 QQ 文本硬拦截高熵密钥/令牌/敏感 Cookie/内嵌口令连接串（自动豁免 `sk-xxxx` 等教程占位符且不误伤 Git SHA / MD5），对后台重活分身与沙箱脚本内部回传摘要执行原地 `[REDACTED]` 脱敏；私聊发文件前对高达 24MB 文件执行 `256KB` 流式分块 PEM 私钥与高危凭据扫描。
@@ -153,12 +153,13 @@ qq-cortex/
 │   ├── gate/                             # L1 HardGuard 硬门控、L2 Local4BGate (logprobs+JSON) 与群话题追踪
 │   ├── guard/                            # PreToolGuard 路径牢笼与 OutboundGuard 出站护栏
 │   ├── mcp/                              # router / qq-mcp / memory-mcp / life-mcp 同进程工具实现
-│   ├── memory/                           # person-doc 分群画像隔离与 memory-hygiene 零 Token 流水噪音巡检
-│   ├── qq/                               # OneBotClient / MediaResolver / VoiceTranscriber / CardInspector / QqMusicService
+│   ├── memory/                           # person-doc 原话核验/话题衰减/撤回回滚与 memory-hygiene 流水巡检
+│   ├── qq/                               # OneBotClient / MediaResolver / GifMotionSheet / VoiceTranscriber / CardInspector / QqMusicService
 │   ├── sandbox/script-runner.ts          # 零外网、资源配额与零特权栈帧隔离的 Python/Node 沙箱执行器
 │   ├── scheduler/                        # TurnQueue / BackgroundResources / HeavyTaskManager / SleepRunner / GrokFeedSync
+│   ├── security/machine-seal.ts          # 本机落盘敏感凭据 Windows DPAPI / 0600 AES-256-GCM 加密密封器
 │   └── webui/                            # ActivityBus / TurnReviewStore / WebUiController / 单页前端 UI
 ├── extensions/                           # 自定义扩展工具插件目录
 ├── scripts/                              # 服务启停、离线语音安装 (setup-voice.ps1)、零明文隐私门禁与双平台 CI 模板
-└── test/                                 # 34 个核心安全边界、门控、分身、沙箱、语音双轨与蒸馏容错测试套件 (213+ 用例)
+└── test/                                 # 35 个核心安全边界、门控、分身、沙箱、DPAPI密封与证据画像测试套件 (217+ 用例)
 ```
