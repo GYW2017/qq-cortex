@@ -2,6 +2,16 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.3.0] - 2026-12-23
+
+### Added & Improved
+- **X (Twitter) Native Video, GIF & Multi-Photo Multimodal Inspection (`qq_inspect_card`)**:
+  - Added zero-auth dual-source X media extraction (`api.fxtwitter.com` primary -> `api.vxtwitter.com` hot failover, plus `t.co` shortlink unwrapping and Quote-Tweet media inheritance) with selective per-domain HTTP `CONNECT` proxy tunneling (`config.network.proxy_url`) and `*.twimg.com` CDN whitelisting.
+  - Added smart H.264 MP4 bitrate selection (`pickBestXVideoVariant`) and automatic `ffmpeg` `360p` slimming for oversized videos (`> 20 MiB`), enabling native full-frame + real-audio video comprehension via `read_file` in `agy` mode and automatic `2×2` 4-frame video contact sheets + multi-photo delivery in `codex` mode.
+- **Hardened `yt-dlp` Subprocess Tier-2 Fallback & External Short-Video Support (`scripts/setup-ytdlp.ps1`)**:
+  - Integrated environment-scrubbed, `--ignore-config` / `--no-playlist` / domain-allowlisted `yt-dlp` fallback in `CardInspector` — serving both as a Tier-2 rescue path for X videos and enabling multimodal inspection of YouTube / YouTube Shorts / `youtu.be` / TikTok video links.
+  - Added cross-tool multimedia guidance between `qq_search_x` and `qq_inspect_card` so models inspect actual tweet videos/images rather than guessing from text replies.
+
 ## [2.2.0] - 2026-12-23
 
 ### Added & Improved

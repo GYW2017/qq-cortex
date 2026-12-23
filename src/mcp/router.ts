@@ -382,17 +382,17 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_inspect_card",
     description:
-      "按需点开并解析当前会话中的 QQ 分享卡片/小程序卡片（重点支持 B 站小程序、b23.tv/bili2233.cn 短链、BV 号视频，也支持知乎/公众号/GitHub/新闻等网页卡片）。对于 B 站中短视频（默认 ≤8 分钟），会自动抓取简介、置顶/高赞热评并将 360p 音画合一 MP4 视频下载到当前会话沙箱——拿到返回的本地 .mp4 路径后，你必须立即调用 read_file 亲自看画面与字幕、听 UP 主配音后再回答；超长视频自动返回简介、CC 字幕与高赞热评省流摘要。可传入卡片里的 url（或 BV 号），也可传包含或引用该卡片的 msg_id。",
+      "按需点开并解析当前会话中的链接或分享卡片/小程序卡片（全面支持：① X / Twitter 推文 x.com / twitter.com / t.co 的原生视频、动图与多张配图；② B 站小程序、b23.tv/bili2233.cn 短链、BV 号视频；③ YouTube / Shorts / youtu.be / TikTok 短视频［需本机 yt-dlp］；④ 知乎/公众号/GitHub/新闻等常规网页卡片）。对于 X 推文视频、B 站及外站中短视频（默认 ≤8 分钟），会自动将音画合一 MP4 视频（及 X 多图原图）下载到当前会话沙箱——拿到返回的本地 .mp4 或图片路径后，你必须立即调用 read_file 亲自看完视频真实画面变化、听清配音/音效后再回答（严禁未读原片仅凭文字或评论区盲猜）；超长视频自动返回简介、字幕与热评省流摘要。可传入链接 url（或 BV 号），也可传包含或引用该链接/卡片的 msg_id。",
     inputSchema: {
       type: "object",
       properties: {
         url: {
           type: "string",
-          description: "推荐：分享卡片括号中标注的链接（如 'https://b23.tv/xxx'）或视频 BV 号（如 'BV1xx...'）",
+          description: "推荐：目标链接（如 'https://x.com/.../status/...'、'https://b23.tv/xxx'、'https://youtu.be/xxx'）或视频 BV 号",
         },
         msg_id: {
           type: "string",
-          description: "可选：包含或引用了该分享卡片的消息 msg_id（当链接被截断或未直接给出时传入）",
+          description: "可选：包含或引用了该链接/分享卡片的消息 msg_id（当链接被截断或未直接给出时传入）",
         },
       },
     },
@@ -648,7 +648,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_search_x",
     description:
-      "通过本机已登录的 Grok CLI 实时检索 X (Twitter / x.com) 最新推文与社区动态（可查几分钟前刚发布的实时帖子，自动换算北京时间并返回经核验的 https://x.com/<handle>/status/<id> 原帖链接）。特别适用于：① 查询 AI 套餐/模型额度重置通知与社区实测反馈（如 OpenAI / Codex / ChatGPT / Claude / Gemini / Antigravity 额度重置时间、倍率活动或限流动态）；② 查询指定 X 官号或开发者（如 @thsottiaux、@OpenAIDevs、@OpenAI、@AnthropicAI、@elonmusk 等）刚发的最新推文；③ 查询游戏圈/画师圈在 X 上的实时情报。普通非 X 网页百科事实仍用内置 search_web。",
+      "通过本机已登录的 Grok CLI 实时检索 X (Twitter / x.com) 最新推文与社区评论动态（可查几分钟前刚发布的实时帖子，自动换算北京时间并返回经核验的 https://x.com/<handle>/status/<id> 原帖链接）。特别适用于：① 查询 AI 套餐/模型额度重置通知与社区实测反馈；② 查询指定 X 官号或开发者最新推文与网友评论反应；③ 查询游戏圈/画师圈在 X 上的实时情报。注意：本工具仅返回文字与评论检索摘要；若用户直接发了某条 X 推文链接问“视频里演了啥 / 图里画了啥”，请务必调用 qq_inspect_card 下载推文原片视频或高清配图亲眼查看（也可 qq_inspect_card 看原片 + qq_search_x 看网友热评双管齐下）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -942,7 +942,12 @@ export class DaemonMcpRouter {
       }
       case "qq_inspect_card": {
         const r = await this.qqMcp.inspectCard(turn, rawArgs as Parameters<QqMcpService["inspectCard"]>[1]);
-        return { isError: !r.ok, text: r.text, imagePath: r.imagePath };
+        return {
+          isError: !r.ok,
+          text: r.text,
+          imagePath: r.imagePath,
+          ...(r.extraImagePaths ? { extraImagePaths: r.extraImagePaths } : {}),
+        };
       }
       case "qq_prepare_music_card": {
         const r = await this.qqMcp.prepareMusicCard(

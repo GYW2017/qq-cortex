@@ -1,4 +1,4 @@
-# `qq-cortex`（v2.2.0）技术架构深度解析与安全白皮书
+# `qq-cortex`（v2.3.0）技术架构深度解析与安全白皮书
 
 > **核心技术栈**：Node.js 24 LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
 

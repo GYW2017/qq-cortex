@@ -2108,7 +2108,14 @@ export class QqMcpService {
       maxWatchBytes: maxBytes,
       metadataOnly: turn.backend === "codex",
     });
-    if (turn.backend === "codex") return { ok: res.ok, text: res.text, imagePath: res.coverLocalPath };
+    if (turn.backend === "codex") {
+      return {
+        ok: res.ok,
+        text: res.text,
+        imagePath: res.coverLocalPath,
+        ...(res.extraImagePaths ? { extraImagePaths: res.extraImagePaths } : {}),
+      };
+    }
     return { ok: res.ok, text: res.text };
   }
 
@@ -4072,6 +4079,7 @@ export class QqMcpService {
         lines.push(
           `--- 已核验 X 原帖直链 (${out.xPostUrls.length} 条) ---`,
           ...out.xPostUrls.map((u, idx) => `${idx + 1}. ${u}`),
+          `[多媒体查看提示] 本工具仅返回推文文字与评论检索摘要；若需看清上述某条推文附带的视频真实画面/声音或高清配图内容，请对该链接继续调用 qq_inspect_card 拉取原片 .mp4 / 原图到会话沙箱后再用 read_file 亲自查看（严禁仅凭评论脑补视频内容）！`,
         );
       } else if (out.otherUrls.length > 0) {
         lines.push(

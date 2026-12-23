@@ -138,7 +138,13 @@ async function main(): Promise<void> {
   const mediaResolver = new MediaResolver({ configMgr, db, agentHomeDir });
   const onebot = new OneBotClient({ configMgr, db, mediaResolver });
   const qqMusic = new QqMusicService(stateDir);
-  const cardInspector = new CardInspector({ agentHomeDir });
+  const cardInspector = new CardInspector({
+    agentHomeDir,
+    rootDir: ROOT_DIR,
+    getProxyUrl: () => configMgr.snapshot.config.network.proxy_url,
+    getFfmpegBin: () => mediaResolver.resolveFfmpegExecutable(),
+    getPythonBin: () => configMgr.snapshot.config.script_sandbox.python_bin,
+  });
   const scriptRunner = new ScriptSandboxRunner({
     rootDir: ROOT_DIR,
     agentHomeDir,
