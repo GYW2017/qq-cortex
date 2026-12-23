@@ -1,4 +1,4 @@
-# `qq-cortex`（v2.0.1）技术架构深度解析与安全白皮书
+# `qq-cortex`（v2.1.0）技术架构深度解析与安全白皮书
 
 > **核心技术栈**：Node.js 24 LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
 
@@ -112,8 +112,8 @@ flowchart TB
 - **三态 JSON 输出与反向拦截极性（`wake | defer | ignore`）**：在均衡/活跃群或 P2 热群态下，仅当 `action === "ignore"` 且置信度达标时才拦截（解析异常显式计入 `stats.errors` 并在热群保持 Fail-Open 不漏接话）；在高阈值克制群冷态下则要求明确 `wake` 且置信度达标才冒泡，异常时保持 **Fail-Silent**。
 
 ### 3.5 L3 出站护栏与三态防重幂等（`OutboundGuard` + `turn_sent_log`）
-- **内容与文件防泄密校验**：拦截本地工作目录绝对路径泄露与内部工具堆栈报错，清理单行短消息末尾机械句号，校验每轮气泡数与清理后字数预算；私聊发文件前对高达 24MB 文件执行 `256KB` 流式分块 PEM 私钥与高危凭据扫描。
-- **三态幂等账本（`turn_sent_log`）与引用/`@` 容错**：在发起 HTTP `/send_group_msg` 或 `/send_private_msg` **之前**，以 `(turn_id, segment_idx)` 唯一主键写入 `in_flight` 记录——若遇超时或回执未明（`unknown`），保持该序号锁定宁漏勿重；若遇 OneBot 明确协议拒绝（`definitiveReject -> failed`），记录失败并递增尝试序号以免锁死同轮后续正常气泡（若因附带的 `quote_msg_id` 失效被拒则自动剥离引用头纯文本重发一次；`qq_poke` 使用独立负序号空间互不干扰）。
+- **内容、乱码与双层凭据防泄密校验**：拦截 `U+FFFD` 乱码替换字符、本地工作目录绝对路径与内部工具堆栈报错；对外 QQ 文本硬拦截高熵密钥/令牌/敏感 Cookie/内嵌口令连接串（自动豁免 `sk-xxxx` 等教程占位符且不误伤 Git SHA / MD5），对后台重活分身与沙箱脚本内部回传摘要执行原地 `[REDACTED]` 脱敏；私聊发文件前对高达 24MB 文件执行 `256KB` 流式分块 PEM 私钥与高危凭据扫描。
+- **三态幂等账本（`turn_sent_log`）、部分成功续发提示与引用/`@` 容错**：在发起 HTTP `/send_group_msg` 或 `/send_private_msg` **之前**，以 `(turn_id, segment_idx)` 唯一主键写入 `in_flight` 记录——若遇超时或回执未明（`unknown`），保持该序号锁定宁漏勿重；若遇 OneBot 明确协议拒绝（`definitiveReject -> failed`），记录失败并递增尝试序号以免锁死同轮后续正常气泡（多气泡中途失败时明确告知已成功送达的前序气泡数防重发；附带 `quote_msg_id` 失效被拒则自动剥离引用头纯文本重发一次；`qq_poke` 使用独立负序号空间互不干扰）。
 
 ---
 
@@ -153,12 +153,12 @@ qq-cortex/
 │   ├── gate/                             # L1 HardGuard 硬门控、L2 Local4BGate (logprobs+JSON) 与群话题追踪
 │   ├── guard/                            # PreToolGuard 路径牢笼与 OutboundGuard 出站护栏
 │   ├── mcp/                              # router / qq-mcp / memory-mcp / life-mcp 同进程工具实现
-│   ├── memory/person-doc.ts              # 群友印象卡跨群段落分桶与 Frontmatter 保护
-│   ├── qq/                               # OneBotClient / MediaResolver / CardInspector / QqMusicService
-│   ├── sandbox/script-runner.ts          # 零外网、环境变量清洗的受控 Python 脚本沙箱执行器
-│   ├── scheduler/                        # TurnQueue / HeavyTaskManager / SleepRunner / GrokFeedSync
+│   ├── memory/                           # person-doc 分群画像隔离与 memory-hygiene 零 Token 流水噪音巡检
+│   ├── qq/                               # OneBotClient / MediaResolver / VoiceTranscriber / CardInspector / QqMusicService
+│   ├── sandbox/script-runner.ts          # 零外网、资源配额与零特权栈帧隔离的 Python/Node 沙箱执行器
+│   ├── scheduler/                        # TurnQueue / BackgroundResources / HeavyTaskManager / SleepRunner / GrokFeedSync
 │   └── webui/                            # ActivityBus / TurnReviewStore / WebUiController / 单页前端 UI
 ├── extensions/                           # 自定义扩展工具插件目录
-├── scripts/                              # 服务启停、后端切换、Codex 授权、零明文隐私门禁与双平台 CI 模板 (ci.workflow.example.yml)
-└── test/                                 # 33 个核心安全边界、门控、分身、沙箱、蒸馏游标与多模态契约测试套件 (209+ 用例)
+├── scripts/                              # 服务启停、离线语音安装 (setup-voice.ps1)、零明文隐私门禁与双平台 CI 模板
+└── test/                                 # 34 个核心安全边界、门控、分身、沙箱、语音双轨与蒸馏容错测试套件 (213+ 用例)
 ```

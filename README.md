@@ -22,8 +22,8 @@
    - **网页游戏分身 (`BrowserTaskManager`)**：支持群友合作指挥在线打牌/网页小游戏，后台标签页跨步保活并自动截图引用回传战况。
 5. **热聊零停顿双缓冲睡眠记忆蒸馏 (`SleepRunner`)**
    - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing,diary/<gid>}` 与 `memory/private/<qq>/notes.md`），群聊间按群分桶隔离、群聊与非主人私聊在代码层 100% 物理隔离。上下文达阈值时按精确消息 ID 批次无锁并发蒸馏并经乐观并发校验落盘，切新会话自动桥接过渡期新消息。
-6. **五层纵深安全防御与进程级高可用隔离 (Defense-in-Depth)**
-   - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、带 512MB/64MB 资源配额与零特权栈帧隔离的无网 Python/Node 脚本沙箱、全链路子进程/WS/IPC 异常隔离与两阶段闹钟重试自愈，以及仅监听本机回环的 Host/Origin/CSRF/CSP 防护 WebUI。
+6. **五层纵深安全防御与前后台动态资源退让 (Defense-in-Depth)**
+   - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、带 512MB/64MB 资源配额与零特权栈帧隔离的无网 Python/Node 脚本沙箱、双层凭据与 `U+FFFD` 乱码出站护栏、主聊优先的 `BackgroundResourceScheduler` 动态资源退让调度，以及仅监听本机回环的 Host/Origin/CSRF/CSP 防护 WebUI。
 
 ---
 
@@ -49,9 +49,10 @@ flowchart LR
 - **对话后端 CLI（二选一）**：
   - [Antigravity CLI (`agy`)](https://antigravity.google/)（默认 `backend = "agy"`，已完成本机账号登录）
   - 或 Codex CLI（`backend = "codex"`，通过 `node scripts/codex-account.ts --login` 在隔离 `data/codex-home` 下登录）
-- **可选组件**：
-  - 本地注意力门控：`llama-server` + `Qwen3.5-4B-Q4_K_M.gguf`（监听 `127.0.0.1:18791`）
-  - Python 3（带 Pillow 等库，供 `sandbox_run_script` 图像处理与 GIF 合成使用）
+   - **可选组件**：
+     - 本地注意力门控：`llama-server` + `Qwen3.5-4B-Q4_K_M.gguf`（监听 `127.0.0.1:18791`）
+     - Python 3（带 Pillow 等库，供 `sandbox_run_script` 图像处理与 GIF 合成使用）
+     - 本机离线中文语音识别（可选执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-voice.ps1` 安装至 `data/voice/`，基于 `silk-wasm` + `sherpa-onnx-node` `Paraformer-zh-small`，为 `agy` 提供离线转写参考并为 `codex` 后端解锁 QQ 语音条理解）
 
 ### 2. 安装依赖与初始化本地配置
 

@@ -7,7 +7,9 @@ import { createInterface } from "node:readline";
 import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { HeavyTaskLedgerStatus, RuntimeDB } from "../db.ts";
 import { detectValidImageBufferExt } from "../drawing/image-provider.ts";
+import { redactInternalCredentials } from "../guard/outbound-guard.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import type { BackgroundResourceScheduler } from "./background-resources.ts";
 import type { TurnTrace } from "./turn-trace.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
 
@@ -202,6 +204,7 @@ export class HeavyTaskManager {
   private readonly ipcSecret: string;
   private readonly getTargetModel: () => string;
   private readonly activityBus?: ActivityBus;
+  private readonly bgResources?: BackgroundResourceScheduler;
   private readonly workerRunner: HeavyWorkerRunner;
   private readonly maxConcurrency: number;
   private readonly maxQueued: number;
@@ -231,6 +234,7 @@ export class HeavyTaskManager {
     ipcSecret: string;
     getTargetModel: () => string;
     activityBus?: ActivityBus;
+    bgResources?: BackgroundResourceScheduler;
     workerRunner?: HeavyWorkerRunner;
     extraBrainRoot?: string;
     maxConcurrency?: number;
@@ -252,6 +256,7 @@ export class HeavyTaskManager {
     this.ipcSecret = opts.ipcSecret;
     this.getTargetModel = opts.getTargetModel;
     this.activityBus = opts.activityBus;
+    this.bgResources = opts.bgResources;
     this.maxConcurrency = opts.maxConcurrency ?? 3;
     this.maxQueued = opts.maxQueued ?? 10;
     this.idleTimeoutMs = opts.idleTimeoutMs ?? 120_000; // 单步无响应空闲超时 120s
@@ -1064,28 +1069,31 @@ export class HeavyTaskManager {
     };
     task.touchWatchdog = () => touchRef.touch();
 
-    void this.workerRunner(
-      {
-        taskId: task.taskId,
-        scopeKey: task.scopeKey,
-        procGen: task.procGen,
-        modelId: task.modelId,
-        promptText: promptLines.join("\n"),
-        resumeConversationId: task.resumeConversationId,
-        idleTimeoutMs: this.idleTimeoutMs,
-        maxTotalTimeoutMs: this.maxTotalTimeoutMs,
-        signal: task.abortController.signal,
-        onConversationId: (cid) => {
-          task.workerConvId = cid;
-          task.turnAuth.conversationId = cid;
-        },
-      },
-      touchRef,
-    )
-      .then((res) => {
+    void (async () => {
+      const releaseBg = this.bgResources
+        ? await this.bgResources.acquire("heavy_task", task.abortController.signal)
+        : () => {};
+      try {
+        const res = await this.workerRunner(
+          {
+            taskId: task.taskId,
+            scopeKey: task.scopeKey,
+            procGen: task.procGen,
+            modelId: task.modelId,
+            promptText: promptLines.join("\n"),
+            resumeConversationId: task.resumeConversationId,
+            idleTimeoutMs: this.idleTimeoutMs,
+            maxTotalTimeoutMs: this.maxTotalTimeoutMs,
+            signal: task.abortController.signal,
+            onConversationId: (cid) => {
+              task.workerConvId = cid;
+              task.turnAuth.conversationId = cid;
+            },
+          },
+          touchRef,
+        );
         this.finishTaskExecution(task, res);
-      })
-      .catch((err) => {
+      } catch (err) {
         this.finishTaskExecution(task, {
           conversationId: task.workerConvId,
           responseText: "",
@@ -1093,7 +1101,10 @@ export class HeavyTaskManager {
           timedOut: false,
           error: err instanceof Error ? err.message : String(err),
         });
-      });
+      } finally {
+        releaseBg();
+      }
+    })();
   }
 
   private finishTaskExecution(task: ManagedHeavyTask, res: HeavyWorkerRunOutput): void {
@@ -1116,7 +1127,7 @@ export class HeavyTaskManager {
         ? "failed"
         : "completed";
 
-    const reportText =
+    const rawReportText =
       res.responseText.trim() ||
       (status === "timed_out"
         ? `后台重活分身已努力处理了 ${Math.round(res.durationMs / 1000)} 秒（执行了 ${task.toolStepCount} 步工具），但因内容过于庞大触及单任务 ${Math.max(1, Math.round(this.maxTotalTimeoutMs / 60_000))} 分钟安全上限，建议缩小范围分段查看。`
@@ -1125,6 +1136,7 @@ export class HeavyTaskManager {
           : stagedImages.length > 0
             ? "后台分身已完成图片生成与处理。"
             : "后台分身已完成处理，但未输出文字摘要。");
+    const reportText = redactInternalCredentials(rawReportText);
 
     if (status === "completed" || status === "timed_out") {
       this.pruneExpiredCompletedTasks();

@@ -197,6 +197,9 @@ export async function callCodexTool(
     }
     const card = name === "qq_inspect_card";
     if (card && !result.imagePath) return { isError: false, text };
+    if (name === "qq_prepare_media" && !result.imagePath && text.includes("本机离线转写文本")) {
+      return { isError: false, text };
+    }
     if (!card && name !== "qq_prepare_media" && name !== "qq_prepare_avatar") {
       return { isError: false, text };
     }

@@ -23,6 +23,7 @@ import { MediaResolver } from "./qq/media-resolver.ts";
 import { OneBotClient } from "./qq/onebot-client.ts";
 import { QqMusicService } from "./qq/qq-music.ts";
 import { ScriptSandboxRunner } from "./sandbox/script-runner.ts";
+import { BackgroundResourceScheduler } from "./scheduler/background-resources.ts";
 import { GrokFeedSync } from "./scheduler/grok-feed-sync.ts";
 import { HeavyTaskManager } from "./scheduler/heavy-task-manager.ts";
 import { SleepRunner } from "./scheduler/sleep-runner.ts";
@@ -206,6 +207,13 @@ async function main(): Promise<void> {
     activityBus,
   });
 
+  const bgResources = new BackgroundResourceScheduler({
+    foregroundBusy: () => turnQueue.activeScopeCount > 0,
+  });
+  turnQueue.setForegroundStateNotifier(() => {
+    bgResources.notifyForegroundStateChanged();
+  });
+
   const browserTasks =
     sessionPool.backend === "agy"
       ? new BrowserTaskManager({
@@ -240,6 +248,7 @@ async function main(): Promise<void> {
           ipcSecret,
           getTargetModel: () => sessionPool.targetChatModel,
           activityBus,
+          bgResources,
         })
       : undefined;
 
@@ -274,6 +283,7 @@ async function main(): Promise<void> {
     memoryRoot,
     agentHomeDir,
     activityBus,
+    bgResources,
   });
   turnQueue.setContextRotationNotifier((scopeKey, contextTokens) => {
     sleepRunner.notifyScopeContext(scopeKey, contextTokens);
@@ -411,6 +421,7 @@ async function main(): Promise<void> {
               },
               browserGame: browserTasks ? browserTasks.getPublicSnapshot() : { active: false },
               heavyTasks: heavyTasks ? heavyTasks.listPublicTasks() : [],
+              backgroundResources: bgResources.getStatus(),
             }),
           );
           return;
@@ -646,6 +657,7 @@ async function main(): Promise<void> {
     await runSafeCleanup("turnQueue.stop", () => turnQueue.stop());
     await runSafeCleanup("grokSync.stop", () => grokSync.stop());
     await runSafeCleanup("sleepRunner.stop", () => sleepRunner.stop());
+    await runSafeCleanup("bgResources.stop", () => bgResources.stop());
     await runSafeCleanup("heavyTasks.shutdown", () => heavyTasks?.shutdown());
     await runSafeCleanup("browserTasks.shutdown", () => browserTasks?.shutdown());
     await runSafeCleanup("sessionPool.shutdown", () => sessionPool.shutdown());

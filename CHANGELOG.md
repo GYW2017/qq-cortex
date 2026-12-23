@@ -2,6 +2,23 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.1.0] - 2026-12-23
+
+### Added & Improved
+- **Dual-Track QQ Voice Understanding & Local NTQQ `Ptt/` Cache Revival**:
+  - Added `probeNtqqLocalVoice` in `MediaResolver` to recover raw `SILK_V3` / `.amr` voice files directly from `<ntqq_data_dir>/Ptt/<YYYY-MM>/Ori/` (verifying path containment, MD5, `<= 8 MiB`, and audio magic headers) even after OneBot `/get_record` expires.
+  - Added optional zero-cloud offline Chinese ASR support (`scripts/setup-voice.ps1`, `scripts/voice-worker.mjs`, `src/qq/voice-transcriber.ts` powered by `silk-wasm` + `sherpa-onnx-node` `Paraformer-zh-small` int8, or custom `QQ_VOICE_COMMAND`), featuring 160ms silence-valley windowing (`speechRanges`), overlap suffix-prefix deduplication (`joinTranscript`), and 16kHz PCM `.wav` decoding — providing `[本机离线语音转写辅助参考]` alongside native audio in `agy` mode and unlocking full QQ voice message comprehension in `codex` mode.
+- **Foreground-Aware Dynamic Background Resource Scheduler (`BackgroundResourceScheduler`)**:
+  - Unified concurrency admission across `HeavyTaskManager` and `SleepRunner` based on host CPU cores and live free RAM (`os.availableParallelism()` & `os.freemem()`).
+  - Automatically halves background admission and yields `sleep_distill` jobs while foreground `TurnQueue` is actively serving user turns, draining immediately on `TurnDone`, with live telemetry in `/health` (`backgroundResources`).
+- **Per-Person Distillation Fault Isolation & Zero-Token Memory Hygiene Inspector**:
+  - `SleepRunner` now validates each `people_updates` entry independently via `validateMemoryRewrite`: an oversized, shrunken, or lazy single-person update is isolated into `memory/review_pending/person_rejected_*.md` while preserving that person's existing card and still committing valid group notes, diaries, and sibling person updates in the same batch.
+  - Added `src/memory/memory-hygiene.ts` and WebUI Memory Center `巡检流水` (`GET/POST /api/webui/memory/hygiene` + `群日记` category filter) to scan and strip accidental operational task chatter (`#task_*`, tool names, quota logs) with SHA-256 `revision` CAS and automatic pre-clean backups at zero LLM token cost.
+- **Outbound `U+FFFD` Garbled-Text Guard, Dual-Tier Credential Shield & Partial Multi-Bubble Progress**:
+  - Blocked `U+FFFD` replacement characters and high-entropy credentials (`sk-*`, `sk-ant-*`, `xai-*`, `AIzaSy*`, `ghp_*`/`github_pat_*`, 3-part JWTs, `p_skey=`, PEM keys, and Basic-Auth URLs) on QQ outbound text while exempting tutorial placeholders (`sk-xxxx`, `your-api-key`) and Git SHAs / MD5 hashes.
+  - Added in-place `[REDACTED]` credential scrubbing (`redactInternalCredentials`) on internal `HeavyTaskManager` reports and `ScriptSandboxRunner` `stdout`/`stderr` outputs.
+  - Multi-bubble `qq_send_message` partial failures now explicitly report already-delivered bubble count and `msg_id`s so models do not re-send earlier bubbles on retry.
+
 ## [2.0.1] - 2026-12-22
 
 ### Security, Reliability & Data-Integrity Hardening

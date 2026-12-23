@@ -4,6 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { MediaItemRow, RuntimeDB } from "../db.ts";
+import {
+  isValidVoiceAudioMagic,
+  resolveVoiceWorkerCommand,
+  transcribeLocalVoiceBytes,
+} from "./voice-transcriber.ts";
 
 export interface InboundMediaDescriptor {
   kind: "image" | "sticker" | "voice" | "video" | "file";
@@ -30,7 +35,8 @@ export interface MaterializedMediaResult {
   mimeHint?: string;
   sizeBytes?: number;
   originalSizeBytes?: number;
-  degradedMode?: "compressed_mp4" | "audio_and_keyframes" | "expired_thumb_only";
+  transcript?: string;
+  degradedMode?: "compressed_mp4" | "audio_and_keyframes" | "expired_thumb_only" | "transcript_only";
   note?: string;
   error?: string;
 }
@@ -317,6 +323,94 @@ export class MediaResolver {
     return null;
   }
 
+  /**
+   * 从本机 NTQQ 数据目录 Ptt/<YYYY-MM>/Ori/ 按月倒序直读原始 SILK/AMR 语音文件：
+   * 强制校验真实路径位于 ntqq_data_dir 的 Ptt/Voice/Audio 子目录内、体积 <= 8MiB、MD5 一致且语音魔数合法。
+   */
+  private probeNtqqLocalVoice(item: MediaItemRow, maxBytes: number): Buffer | null {
+    const ntRoot = this.configMgr.snapshot.config.network.ntqq_data_dir;
+    if (!ntRoot || !fs.existsSync(ntRoot)) return null;
+
+    let realNtRoot: string;
+    try {
+      realNtRoot = fs.realpathSync(ntRoot);
+    } catch {
+      return null;
+    }
+
+    const voiceCap = Math.min(maxBytes, 8 * 1024 * 1024);
+    const candidates: string[] = [];
+
+    // 若 file_ref 本身是位于 ntqq_data_dir 下的本地路径，纳入优先校验候选
+    if (item.file_ref && path.isAbsolute(item.file_ref) && !/^[\\/]{2}/.test(item.file_ref)) {
+      candidates.push(item.file_ref);
+    }
+
+    const md5Clean = String(item.md5 ?? "").trim().toLowerCase();
+    if (/^[a-f0-9]{32}$/.test(md5Clean)) {
+      const names = new Set<string>([
+        `${md5Clean}.amr`,
+        `${md5Clean}.silk`,
+        `${md5Clean.toUpperCase()}.amr`,
+        `${md5Clean.toUpperCase()}.silk`,
+      ]);
+      if (item.file_name && /^[a-f0-9]{32}\.(?:amr|silk)$/i.test(item.file_name)) {
+        names.add(item.file_name);
+      }
+
+      const pttBase = path.join(realNtRoot, "Ptt");
+      const monthDirs: string[] = [];
+      if (fs.existsSync(pttBase)) {
+        try {
+          for (const d of fs.readdirSync(pttBase, { withFileTypes: true })) {
+            if (d.isDirectory() && /^\d{4}-\d{2}$/.test(d.name)) {
+              monthDirs.push(d.name);
+            }
+          }
+          monthDirs.sort().reverse();
+        } catch {
+          /* fallback below */
+        }
+      }
+      for (const ym of recentYearMonths()) {
+        if (!monthDirs.includes(ym)) monthDirs.push(ym);
+      }
+
+      for (const ym of monthDirs) {
+        for (const sub of ["Ori", ""]) {
+          const dir = sub ? path.join(pttBase, ym, sub) : path.join(pttBase, ym);
+          if (!fs.existsSync(dir)) continue;
+          for (const n of names) {
+            candidates.push(path.join(dir, n));
+          }
+        }
+      }
+    }
+
+    for (const cand of candidates) {
+      try {
+        if (!fs.existsSync(cand) || fs.lstatSync(cand).isSymbolicLink()) continue;
+        const resolved = fs.realpathSync(cand);
+        const rel = path.relative(realNtRoot, resolved).replace(/\\/g, "/");
+        if (!/^(?:ptt|voice|audio)\/(?:[^/:]+\/)*[^/:]+$/i.test(rel)) {
+          continue;
+        }
+        const st = fs.statSync(resolved);
+        if (!st.isFile() || st.size <= 8 || st.size > voiceCap) continue;
+        const buf = fs.readFileSync(resolved);
+        if (/^[a-f0-9]{32}$/.test(md5Clean)) {
+          const actualMd5 = crypto.createHash("md5").update(buf).digest("hex");
+          if (actualMd5 !== md5Clean) continue;
+        }
+        if (!isValidVoiceAudioMagic(buf)) continue;
+        return buf;
+      } catch {
+        // continue probing
+      }
+    }
+    return null;
+  }
+
   private async callSnowLumaApi(
     endpoint: string,
     payload: Record<string, unknown>,
@@ -478,6 +572,32 @@ export class MediaResolver {
               note: "超长/超大视频已拆解为完整语音音轨与关键帧序列图",
             };
           }
+          if (item.kind === "voice") {
+            const trFile = path.join(cacheDir, `${item.media_id}.transcript.txt`);
+            let cachedTranscript = fs.existsSync(trFile)
+              ? fs.readFileSync(trFile, "utf8").trim()
+              : "";
+            if (!cachedTranscript && resolveVoiceWorkerCommand(this.configMgr.rootDir)) {
+              const rawVoice =
+                this.probeNtqqLocalVoice(item, maxBytes) ??
+                (baseName.endsWith(".wav") ? fs.readFileSync(item.local_path) : null);
+              if (rawVoice) {
+                const trRes = await transcribeLocalVoiceBytes(this.configMgr.rootDir, rawVoice);
+                if (trRes.ok && trRes.transcript) {
+                  cachedTranscript = trRes.transcript;
+                  fs.writeFileSync(trFile, `${cachedTranscript}\n`, "utf8");
+                }
+              }
+            }
+            return {
+              ok: true,
+              localPath: item.local_path,
+              fileName: item.file_name || baseName,
+              sizeBytes: st.size,
+              ...(baseName.endsWith(".transcript.txt") ? { degradedMode: "transcript_only" as const } : {}),
+              ...(cachedTranscript ? { transcript: cachedTranscript } : {}),
+            };
+          }
           return {
             ok: true,
             localPath: item.local_path,
@@ -534,35 +654,96 @@ export class MediaResolver {
       };
     }
 
-    // A. 语音消息：通过 SnowLuma get_record(out_format="mp3") 获取 base64 解码落盘
+    // A. 语音消息：支持 SnowLuma get_record(out_format="mp3") + NTQQ 本地 Ptt 原始 SILK 缓存直读 + 可选本机离线语音转写双轨兜底
     if (item.kind === "voice") {
-      if (!item.file_ref) {
-        return { ok: false, error: "语音缺少 file_ref 标识，无法转码" };
-      }
-      const data = await this.callSnowLumaApi("/get_record", {
-        file: item.file_ref,
-        out_format: "mp3",
-      });
-      if (!data) {
-        return { ok: false, error: "SnowLuma get_record 转码失败或已过期" };
-      }
-      let buf: Buffer | null = null;
-      if (typeof data.base64 === "string" && data.base64.length > 16) {
-        const rawB64 = data.base64.replace(/^data:[^;]+;base64,/, "");
-        buf = Buffer.from(rawB64, "base64");
-      } else if (typeof data.file === "string" && fs.existsSync(data.file)) {
-        const st = fs.statSync(data.file);
-        if (st.size <= maxBytes) {
-          buf = fs.readFileSync(data.file);
+      let mp3Buf: Buffer | null = null;
+      if (item.file_ref) {
+        const data = await this.callSnowLumaApi("/get_record", {
+          file: item.file_ref,
+          out_format: "mp3",
+        });
+        if (data) {
+          if (typeof data.base64 === "string" && data.base64.length > 16) {
+            const rawB64 = data.base64.replace(/^data:[^;]+;base64,/, "");
+            mp3Buf = Buffer.from(rawB64, "base64");
+          } else if (typeof data.file === "string" && fs.existsSync(data.file)) {
+            const st = fs.statSync(data.file);
+            if (st.size <= maxBytes) {
+              mp3Buf = fs.readFileSync(data.file);
+            }
+          }
+          if (mp3Buf && (mp3Buf.length === 0 || mp3Buf.length > maxBytes || !isValidMp3Header(mp3Buf))) {
+            mp3Buf = null;
+          }
         }
       }
-      if (!buf || buf.length === 0 || buf.length > maxBytes || !isValidMp3Header(buf)) {
-        return { ok: false, error: "语音 MP3 数据无效或超出大小上限" };
+
+      let audioOutPath = "";
+      let audioMime = "audio/mpeg";
+      let audioSize = 0;
+      if (mp3Buf) {
+        audioOutPath = path.join(cacheDir, `${item.media_id}.mp3`);
+        fs.writeFileSync(audioOutPath, mp3Buf);
+        audioSize = mp3Buf.length;
       }
-      const outPath = path.join(cacheDir, `${item.media_id}.mp3`);
-      fs.writeFileSync(outPath, buf);
-      this.db.updateMediaLocalPath(item.media_id, scopeKey, outPath);
-      return { ok: true, localPath: outPath, mimeHint: "audio/mpeg", sizeBytes: buf.length };
+
+      let transcript = "";
+      const voiceWorker = resolveVoiceWorkerCommand(this.configMgr.rootDir);
+      if (voiceWorker || !audioOutPath) {
+        const rawSilkBuf = this.probeNtqqLocalVoice(item, maxBytes);
+        const transcribeInput =
+          rawSilkBuf ?? (!voiceWorker?.isBuiltinWorker ? mp3Buf : null);
+        if (voiceWorker && transcribeInput) {
+          const wavCandidate = !audioOutPath
+            ? path.join(cacheDir, `${item.media_id}.wav`)
+            : undefined;
+          const trRes = await transcribeLocalVoiceBytes(this.configMgr.rootDir, transcribeInput, {
+            decodeWavOutPath: wavCandidate,
+          });
+          if (trRes.wavPath && !audioOutPath && fs.existsSync(trRes.wavPath)) {
+            audioOutPath = trRes.wavPath;
+            audioMime = "audio/wav";
+            audioSize = fs.statSync(trRes.wavPath).size;
+          }
+          if (trRes.ok && trRes.transcript) {
+            transcript = trRes.transcript;
+            fs.writeFileSync(
+              path.join(cacheDir, `${item.media_id}.transcript.txt`),
+              `${transcript}\n`,
+              "utf8",
+            );
+          }
+        }
+      }
+
+      if (audioOutPath) {
+        this.db.updateMediaLocalPath(item.media_id, scopeKey, audioOutPath);
+        return {
+          ok: true,
+          localPath: audioOutPath,
+          mimeHint: audioMime,
+          sizeBytes: audioSize,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+
+      if (transcript) {
+        const trPath = path.join(cacheDir, `${item.media_id}.transcript.txt`);
+        this.db.updateMediaLocalPath(item.media_id, scopeKey, trPath);
+        return {
+          ok: true,
+          localPath: trPath,
+          mimeHint: "text/plain",
+          sizeBytes: Buffer.byteLength(transcript, "utf8"),
+          transcript,
+          degradedMode: "transcript_only",
+        };
+      }
+
+      if (!item.file_ref) {
+        return { ok: false, error: "语音缺少 file_ref 标识且未命中本机 NTQQ 语音缓存，无法转码" };
+      }
+      return { ok: false, error: "SnowLuma get_record 转码失败或已过期" };
     }
 
     // B. 短视频 / 大视频消息（支持 150MB 流式下载 + 三级过期复活 + >20MB 自动 ffmpeg 360p 瘦身压片 / 音轨+关键帧兜底）

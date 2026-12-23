@@ -32,6 +32,7 @@ import {
   sanitizeSafeFileName,
   type MediaResolver,
 } from "../qq/media-resolver.ts";
+import { resolveVoiceWorkerCommand } from "../qq/voice-transcriber.ts";
 import {
   sanitizeSocialComment,
   type OneBotClient,
@@ -602,11 +603,15 @@ export class QqMcpService {
 
       if (!sendRes.ok) {
         recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
+        const partialPrefix =
+          sentMsgIds.length > 0
+            ? `前 ${sentMsgIds.length} 条气泡已成功发出 (msg_id=${sentMsgIds.join(",")})，请勿重复发送已成功的前序内容；第 ${sentMsgIds.length + 1} 条`
+            : "";
         return {
           ok: false,
           text: sendRes.definitiveReject
-            ? `消息被协议端明确拒绝（已释放后续发送序号）：${sendRes.error ?? "rejected"}`
-            : `发送未确认（为防止重发刷屏，请勿对同一句话重试）：${sendRes.error ?? "unknown"}`,
+            ? `${partialPrefix}消息被协议端明确拒绝（已释放后续发送序号）：${sendRes.error ?? "rejected"}`
+            : `${partialPrefix}发送未确认（为防止重发刷屏，请勿对同一句话重试）：${sendRes.error ?? "unknown"}`,
         };
       }
 
@@ -806,8 +811,21 @@ export class QqMcpService {
     if (turn.backend === "codex") {
       const item = this.db.getMediaItem(mid, turn.scopeKey);
       if (!item && !mid.startsWith("gen_")) return { ok: false, text: "当前会话中没有此媒体。" };
-      if (item && (item.kind === "voice" || item.kind === "video")) {
+      if (item && item.kind === "video") {
         return { ok: false, text: "当前模型无法直接收听语音或观看视频，请如实说明，不能猜测内容。" };
+      }
+      if (item && item.kind === "voice") {
+        if (!resolveVoiceWorkerCommand(this.configMgr.rootDir)) {
+          return { ok: false, text: "当前模型无法直接收听语音或观看视频，请如实说明，不能猜测内容。" };
+        }
+        const voiceRes = await this.mediaResolver.materializeMedia(mid, turn.scopeKey);
+        if (!voiceRes.ok || !voiceRes.transcript) {
+          return { ok: false, text: "当前语音未能完成本机离线转写，请如实说明无法听清该条语音，不能猜测内容。" };
+        }
+        return {
+          ok: true,
+          text: `当前会话语音（媒体 ID 为 ${mid}）本机离线转写文本（仅供理解语义参考，转写可能存在同音字误差）：\n${voiceRes.transcript}`,
+        };
       }
     }
     const res = await this.mediaResolver.materializeMedia(mid, turn.scopeKey);
@@ -897,6 +915,24 @@ export class QqMcpService {
         text: `媒体已就绪 ${specTag}，请立即使用 read_file 读取以下绝对路径查看真实内容：\n${res.localPath}`,
       };
     }
+    if (res.degradedMode === "transcript_only" && res.transcript) {
+      return {
+        ok: true,
+        text: `语音在线转码已过期，已从本机缓存离线转写为文本内容（媒体 ID: ${mid}，转写可能有同音字误差）：\n${res.transcript}`,
+      };
+    }
+
+    if (res.transcript) {
+      return {
+        ok: true,
+        text: [
+          `语音媒体已就绪，请立即使用 read_file 读取以下绝对路径听取真实原声语气：`,
+          res.localPath,
+          `[本机离线语音转写辅助参考]：${res.transcript}`,
+        ].join("\n"),
+      };
+    }
+
     return {
       ok: true,
       text: `媒体已就绪，请立即使用 read_file 读取以下绝对路径查看/听取真实内容：\n${res.localPath}`,

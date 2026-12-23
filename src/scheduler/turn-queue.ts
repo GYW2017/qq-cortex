@@ -131,6 +131,7 @@ export class TurnQueue {
   private heavyTaskBannerProvider?: (scopeKey: string) => string;
   private turnTimeoutFallback?: (timedOutTurn: ActiveTurnAuth) => Promise<void>;
   private contextRotationNotifier?: (scopeKey: string, contextTokens: number) => void;
+  private foregroundStateNotifier?: () => void;
   private readonly steeredByTurnId = new Map<string, SteeredBatchCheckpoint[]>();
   private alarmTimer: NodeJS.Timeout | null = null;
   private tickingAlarms = false;
@@ -180,6 +181,10 @@ export class TurnQueue {
     fn: ((scopeKey: string, contextTokens: number) => void) | undefined,
   ): void {
     this.contextRotationNotifier = fn;
+  }
+
+  setForegroundStateNotifier(fn: (() => void) | undefined): void {
+    this.foregroundStateNotifier = fn;
   }
 
   /**
@@ -1616,6 +1621,7 @@ export class TurnQueue {
         return true;
       }
     }
+    this.foregroundStateNotifier?.();
     return false;
   }
 

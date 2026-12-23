@@ -575,11 +575,15 @@
           <div class="card memory-list-pane">
             <div class="card-head">
               <span class="card-title">记忆抽屉与黑话索引</span>
-              <button class="btn btn-ghost btn-xs" id="btnNewMemFile">+ 新建</button>
+              <div class="row-gap-8">
+                <button class="btn btn-ghost btn-xs" id="btnScanMemNoise" title="零 Token 扫描并剔除误混入长期记忆的分身任务号、工具报错等施工流水">巡检流水</button>
+                <button class="btn btn-ghost btn-xs" id="btnNewMemFile">+ 新建</button>
+              </div>
             </div>
             <div class="pill-bar" id="memCategoryBar">
               <button class="pill active" data-cat="all">全部</button>
               <button class="pill" data-cat="groups">群记忆</button>
+              <button class="pill" data-cat="diary">群日记</button>
               <button class="pill" data-cat="jargons">群黑话</button>
               <button class="pill" data-cat="people">人物卡</button>
               <button class="pill" data-cat="private">私聊</button>
@@ -602,6 +606,16 @@
                 <button class="btn btn-danger btn-sm" id="btnDeleteMem" disabled>删除</button>
                 <button class="btn btn-primary btn-sm" id="btnSaveMem" disabled>保存修改</button>
               </div>
+            </div>
+            <div id="memHygienePanel" class="hidden" style="margin-bottom:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-soft);">
+              <div class="row-gap-8" style="justify-content:space-between;margin-bottom:6px;">
+                <span class="text-sm" id="memHygieneSummary" style="font-weight:600;">施工流水噪音巡检结果</span>
+                <div class="row-gap-8">
+                  <button class="btn btn-primary btn-xs" id="btnApplyMemHygiene">备份并清理选中行</button>
+                  <button class="btn btn-ghost btn-xs" id="btnCloseMemHygiene">收起</button>
+                </div>
+              </div>
+              <div id="memHygieneList" style="max-height:180px;overflow-y:auto;font-size:12px;"></div>
             </div>
             <textarea id="txtMemContent" class="code-editor tall-editor" spellcheck="false" disabled></textarea>
           </div>

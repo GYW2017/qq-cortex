@@ -1999,6 +1999,83 @@ async function promotePending(target) {
 document.getElementById("btnPromotePublic").addEventListener("click", () => promotePending("public"));
 document.getElementById("btnPromotePrivate").addEventListener("click", () => promotePending("private"));
 
+let lastHygieneReport = null;
+document.getElementById("btnScanMemNoise").addEventListener("click", async () => {
+  try {
+    const r = await api("/api/webui/memory/hygiene");
+    lastHygieneReport = r;
+    const panel = document.getElementById("memHygienePanel");
+    const listBox = document.getElementById("memHygieneList");
+    const summaryEl = document.getElementById("memHygieneSummary");
+    listBox.innerHTML = "";
+    if (!r.files || r.files.length === 0) {
+      panel.classList.add("hidden");
+      toast(`已扫描 ${r.scannedFiles || 0} 个记忆文件，未发现施工流水噪音！`);
+      return;
+    }
+    summaryEl.textContent = `扫描 ${r.scannedFiles} 个记忆抽屉，发现 ${r.files.length} 个文件共 ${r.totalCandidates} 行疑似施工流水噪音`;
+    for (const fileItem of r.files) {
+      for (const cand of fileItem.candidates) {
+        const row = document.createElement("label");
+        row.style.display = "flex";
+        row.style.alignItems = "flex-start";
+        row.style.gap = "6px";
+        row.style.padding = "4px 0";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = true;
+        cb.dataset.relPath = fileItem.relPath;
+        cb.dataset.revision = fileItem.revision;
+        cb.dataset.lineNumber = String(cand.lineNumber);
+        const span = document.createElement("span");
+        span.textContent = `[${fileItem.relPath}:${cand.lineNumber}] ${cand.text}`;
+        row.append(cb, span);
+        listBox.appendChild(row);
+      }
+    }
+    panel.classList.remove("hidden");
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+document.getElementById("btnCloseMemHygiene").addEventListener("click", () => {
+  document.getElementById("memHygienePanel").classList.add("hidden");
+});
+
+document.getElementById("btnApplyMemHygiene").addEventListener("click", async () => {
+  if (!lastHygieneReport) return;
+  const boxes = [...document.querySelectorAll("#memHygieneList input[type='checkbox']:checked")];
+  if (boxes.length === 0) {
+    toast("请至少勾选一行需要清理的流水记录", true);
+    return;
+  }
+  const byFile = new Map();
+  for (const cb of boxes) {
+    const relPath = cb.dataset.relPath;
+    const revision = cb.dataset.revision;
+    const ln = Number(cb.dataset.lineNumber);
+    if (!byFile.has(relPath)) {
+      byFile.set(relPath, { relPath, revision, lineNumbers: [] });
+    }
+    byFile.get(relPath).lineNumbers.push(ln);
+  }
+  try {
+    const res = await api("/api/webui/memory/hygiene", {
+      method: "POST",
+      body: JSON.stringify({ items: [...byFile.values()] }),
+    });
+    document.getElementById("memHygienePanel").classList.add("hidden");
+    toast(`已自动备份并清理 ${res.cleanedFiles} 个文件中的 ${res.removedLines} 行流水噪音`);
+    await loadMemoryList();
+    if (state.memSelectedPath && byFile.has(state.memSelectedPath)) {
+      await openMemoryFile(state.memSelectedPath);
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // TAB 6: Stickers Visual Gallery
 // ---------------------------------------------------------------------------

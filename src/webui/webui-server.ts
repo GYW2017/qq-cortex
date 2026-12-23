@@ -11,6 +11,11 @@ import type { AgentDriver } from "../drivers/types.ts";
 import type { ExtensionRegistry } from "../extensions/registry.ts";
 import type { Local4BGate } from "../gate/local-4b-gate.ts";
 import type { QqMcpService } from "../mcp/qq-mcp.ts";
+import {
+  cleanMemoryOperationalNoise,
+  scanMemoryOperationalNoise,
+  type MemoryNoiseCleanRequestItem,
+} from "../memory/memory-hygiene.ts";
 import { bumpMemoryFileRevision } from "../memory/person-doc.ts";
 import type { MediaResolver } from "../qq/media-resolver.ts";
 import type { OneBotClient } from "../qq/onebot-client.ts";
@@ -1331,6 +1336,51 @@ export class WebUiController {
     // -----------------------------------------------------------------------
     // 5. 记忆抽屉中心 & 群黑话词典
     // -----------------------------------------------------------------------
+    if (pathname === "/api/webui/memory/hygiene") {
+      if (method === "GET") {
+        const report = scanMemoryOperationalNoise(this.memoryRoot);
+        sendJson(res, 200, { ok: true, ...report });
+        return;
+      }
+      if (method === "POST") {
+        const body = await readBodyJson(req);
+        const rawItems = Array.isArray(body.items) ? body.items : [];
+        if (rawItems.length === 0) {
+          sendJson(res, 400, { ok: false, error: "未选择任何待清理条目" });
+          return;
+        }
+        const items: MemoryNoiseCleanRequestItem[] = rawItems.map((it) => {
+          const obj = (it && typeof it === "object" ? it : {}) as Record<string, unknown>;
+          return {
+            relPath: String(obj.relPath ?? ""),
+            revision: String(obj.revision ?? ""),
+            lineNumbers: Array.isArray(obj.lineNumbers)
+              ? obj.lineNumbers.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)
+              : undefined,
+          };
+        });
+        try {
+          const backupRootDir = path.join(this.configMgr.rootDir, "data", "memory_backups");
+          const out = await cleanMemoryOperationalNoise({
+            memoryRoot: this.memoryRoot,
+            backupRootDir,
+            items,
+          });
+          this.activityBus.push({
+            kind: "system",
+            summary: `[记忆巡检] 已备份并清理 ${out.cleanedFiles} 个记忆抽屉中的 ${out.removedLines} 行施工流水噪音`,
+          });
+          sendJson(res, 200, { ok: true, ...out });
+        } catch (err) {
+          sendJson(res, 409, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+    }
+
     if (method === "GET" && pathname === "/api/webui/memory/list") {
       const q = String(urlObj.searchParams.get("q") ?? "").trim().toLowerCase();
       const categoryFilter = String(urlObj.searchParams.get("category") ?? "all");

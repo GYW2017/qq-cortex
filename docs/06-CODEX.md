@@ -60,6 +60,8 @@ Invoke-RestMethod http://127.0.0.1:18790/health | ConvertTo-Json -Depth 5
 
 Codex 的 `app-server` 使用 `environments: []`，禁用动态工具和内置工具。模型只返回结构化 JSON 动作，由本地守护进程验证当前会话、动作白名单和参数后交给受控路由执行。
 
+- **可选本机离线语音条理解**：Codex 模型不直接接收原始音频文件；若在项目目录执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-voice.ps1` 安装离线中文 `Paraformer-zh-small` 组件（存放在已忽略的 `data/voice/` 目录，音频全程不出本机），Codex 模式下调用 `qq_prepare_media` 即可按需获取 QQ 语音条的离线转写文本。
+
 ### 异步分身
 Codex 模式下，群友说「小助手，帮我搜几张小熊猫的照片」时，小助手先引用原消息说「我派分身去找图啦，好了就回你～」，群友可以继续正常聊天；分身完成后，在同一个群里自动引用原消息回图。
 

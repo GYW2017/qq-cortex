@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { scopeToSafeDir } from "../config.ts";
 import { detectValidImageBufferExt } from "../drawing/image-provider.ts";
+import { redactInternalCredentials } from "../guard/outbound-guard.ts";
 
 export type SandboxLanguage = "javascript" | "typescript" | "python";
 
@@ -1039,6 +1040,9 @@ export class ScriptSandboxRunner {
       opts.maxMediaBytes,
     );
 
+    const safeStdout = redactInternalCredentials(execOutcome.stdout);
+    const safeStderr = redactInternalCredentials(execOutcome.stderr);
+
     if (execOutcome.cancelled) {
       return {
         ok: false,
@@ -1046,8 +1050,8 @@ export class ScriptSandboxRunner {
         cancelled: true,
         exitCode: execOutcome.exitCode,
         durationMs,
-        stdout: execOutcome.stdout,
-        stderr: execOutcome.stderr,
+        stdout: safeStdout,
+        stderr: safeStderr,
         runDir: realRunDir,
         generatedImages: [],
         otherFiles: [],
@@ -1062,8 +1066,8 @@ export class ScriptSandboxRunner {
         cancelled: false,
         exitCode: execOutcome.exitCode,
         durationMs,
-        stdout: execOutcome.stdout,
-        stderr: execOutcome.stderr,
+        stdout: safeStdout,
+        stderr: safeStderr,
         runDir: realRunDir,
         generatedImages,
         otherFiles,
@@ -1078,8 +1082,8 @@ export class ScriptSandboxRunner {
         cancelled: false,
         exitCode: null,
         durationMs,
-        stdout: execOutcome.stdout,
-        stderr: execOutcome.stderr,
+        stdout: safeStdout,
+        stderr: safeStderr,
         runDir: realRunDir,
         generatedImages: [],
         otherFiles: [],
@@ -1094,8 +1098,8 @@ export class ScriptSandboxRunner {
       cancelled: false,
       exitCode: execOutcome.exitCode,
       durationMs,
-      stdout: execOutcome.stdout,
-      stderr: execOutcome.stderr,
+      stdout: safeStdout,
+      stderr: safeStderr,
       runDir: realRunDir,
       generatedImages,
       otherFiles,
