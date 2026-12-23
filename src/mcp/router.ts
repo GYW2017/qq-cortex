@@ -575,25 +575,25 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "sandbox_run_script",
     description:
-      "在按当前会话物理隔离的零网络受控沙箱中编写并运行一次性脚本（支持 javascript、typescript 与 python）。适用于：精确数值计算/概率抽卡模拟/大文本统计、绘制数据图表、对本会话图片/表情/头像裁切拼接合成 GIF，以及在私聊中批量读取修改用户发来的 Excel (.xlsx，预装 openpyxl)、Word (.docx，预装 python-docx)、PDF (预装 pypdf)、CSV/JSON/XML/ZIP 等文件（传入 input_media_ids=['fil_xxx']，在当前目录保存新文件后再调 qq_send_private_file 发还用户）。注意：沙箱内已禁网且不可访问工作目录外文件；Python 预装 Pillow、numpy、openpyxl、python-docx、pypdf、csv、zipfile（未装 matplotlib 且禁用 ctypes/pandas，读改表格请用 openpyxl 或标准库 csv，画图表请用 PIL.ImageDraw 加载 'C:/Windows/Fonts/msyh.ttc' 微软雅黑输出 .png/.gif）。",
+      "在按当前会话物理隔离的零网络受控沙箱中编写并运行一次性脚本（支持 javascript、typescript 与 python）。适用于：① 视频精准抠帧截图与画圈标注——传入视频 ID（如 input_media_ids=['vid_xxx' 或 'vid_card_xxx']），用预装的受控 PyAV (import av) 直接一行 img = av.extract_frame(video_path, time_sec=3.5)（或 av.extract_frames(video_path, [1.2, 4.8])，自动对齐关键帧并修正竖屏旋转，返回 RGB PIL.Image），再用 PIL.ImageDraw 画红圈/箭头/加字保存为 .png 后调 qq_send_image 发送（若需从视频抽多帧合成 .gif 动图，请交 qq_dispatch_task 后台分身处理）；② 精确数值计算/概率抽卡模拟/大文本统计与绘制数据图表；③ 对本会话图片/表情/头像裁切拼接合成 GIF；④ 在私聊中批量读取修改用户发来的 Excel (.xlsx，预装 openpyxl)、Word (.docx，预装 python-docx)、PDF (预装 pypdf)、CSV/JSON/XML/ZIP 等文件后调 qq_send_private_file 发还用户。注意：沙箱内已禁网且不可访问工作目录外文件；Python 预装 Pillow、av (PyAV 只读视频解码)、numpy、openpyxl、python-docx、pypdf、csv、zipfile（未装 matplotlib 且禁用 ctypes/pandas，画图写字请用 PIL.ImageDraw 加载 'C:/Windows/Fonts/msyh.ttc' 微软雅黑）。",
     inputSchema: {
       type: "object",
       properties: {
         language: {
           type: "string",
           enum: ["javascript", "typescript", "python"],
-          description: "脚本语言：'javascript' (Node 24)、'typescript' (Node 24 原生 TS) 或 'python' (含 Pillow/numpy/openpyxl/python-docx/pypdf)",
+          description: "脚本语言：'javascript' (Node 24)、'typescript' (Node 24 原生 TS) 或 'python' (含 Pillow/av视频解码/numpy/openpyxl/python-docx/pypdf)",
         },
         code: {
           type: "string",
           description:
-            "完整可独立执行的脚本源码。当前工作目录即为本次沙箱输出目录（直接写相对路径如 'chart.png' 或 'modified.xlsx' 即可）；若传了 input_media_ids，可从环境变量 INPUT_FILES_JSON（JSON 对象：{ media_id: 本地绝对路径 }）读取输入文件路径。",
+            "完整可独立执行的脚本源码。当前工作目录即为本次沙箱输出目录（直接写相对路径如 'frame_marked.png' 或 'modified.xlsx' 即可）；若传了 input_media_ids，可从环境变量 INPUT_FILES_JSON（JSON 对象：{ media_id: 本地绝对路径 }）读取输入文件路径。",
         },
         input_media_ids: {
           type: "array",
           items: { type: "string" },
           description:
-            "可选：需要传入脚本处理的当前会话媒体、历史自绘图、生图草稿或私聊文件 ID 列表（如 ['img_xxx', 'gen_xxx', 'img_draft_xxx', 'avt_u_xxx', 'fil_xxx']，最多 6 个），系统会自动校验并物化后注入 INPUT_FILES_JSON 环境变量",
+            "可选：需要传入脚本处理的当前会话视频、图片、卡片视频、历史自绘图、生图草稿或私聊文件 ID 列表（如 ['vid_xxx', 'vid_card_xxx', 'img_xxx', 'gen_xxx', 'img_draft_xxx', 'avt_u_xxx', 'fil_xxx']，最多 6 个），系统会自动校验并物化后注入 INPUT_FILES_JSON 环境变量",
         },
         timeout_sec: {
           type: "number",

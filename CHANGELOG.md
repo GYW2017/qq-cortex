@@ -2,6 +2,14 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.4.0] - 2026-12-23
+
+### Added & Improved
+- **Sandboxed `PyAV` (`import av`) Video Frame Decoder & Annotation Pipeline (`sandbox_run_script`)**:
+  - Added read-only file-stream `PyAV` (`av`) wrapping in `ScriptSandboxRunner` (`PYTHON_BOOTSTRAP_PY`): completely isolates `libavformat` C-level network/device protocols (`http://`, `tcp://`, `pipe:`, `av.datasets`, `av.device`, write modes) behind Python's audited session-directory read cage without opening `subprocess`, and enforces a per-run decoded frame budget (`48` frames in foreground turns, `240` frames in heavy subagents; `1 GiB` POSIX `RLIMIT_AS`).
+  - Added one-line `av.extract_frame(video_path, time_sec)` and `av.extract_frames(video_path, times_sec)` helpers with accurate GOP keyframe-plus-forward seeking and automatic mobile portrait `displaymatrix` rotation correction (`PIL.Image`).
+  - `qq_inspect_card` now automatically registers downloaded Bilibili / X / YouTube videos as scoped `vid_card_<hash>` media IDs so models can immediately extract frames, draw annotations/circles with Pillow, and send still screenshots via `qq_send_image` in foreground turns while keeping multi-frame video-to-GIF synthesis delegated to `qq_dispatch_task`.
+
 ## [2.3.0] - 2026-12-23
 
 ### Added & Improved

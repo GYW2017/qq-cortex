@@ -22,6 +22,7 @@ export interface RunSandboxScriptOptions {
   inputMedia?: SandboxInputMedia[];
   extraReadRoots?: string[];
   extraEnv?: Record<string, string>;
+  maxDecodedVideoFrames?: number;
   pythonBin?: string;
   nodeBin?: string;
   signal?: AbortSignal;
@@ -52,7 +53,8 @@ export interface RunSandboxScriptResult {
 const MAX_OUTPUT_BYTES = 16 * 1024;
 const MAX_CODE_CHARS = 48 * 1024;
 const MAX_RUN_DISK_BYTES = 64 * 1024 * 1024;
-const MAX_PYTHON_VMEM_BYTES = 512 * 1024 * 1024;
+const MAX_PYTHON_VMEM_BYTES = 1024 * 1024 * 1024;
+const DEFAULT_MAX_VIDEO_FRAMES = 48;
 const MAX_CONCURRENT_SANDBOX_RUNS = 2;
 const RUN_DIR_TTL_MS = 2 * 60 * 60 * 1000;
 const GC_MIN_INTERVAL_MS = 5 * 60 * 1000;
@@ -243,7 +245,24 @@ def _main():
     except Exception:
         pass
 
-    for k in ("SANDBOX_WRITE_DIR", "SANDBOX_MEDIA_DIR", "SANDBOX_EXTRA_READ_DIRS"):
+    _av_mod = None
+    _orig_av_open = None
+    try:
+        import av as _av_loaded
+        import av.container
+        import av.container.core
+        _av_mod = _av_loaded
+        _orig_av_open = _av_loaded.container.core.open
+    except Exception:
+        _av_mod = None
+        _orig_av_open = None
+
+    try:
+        _max_video_frames = max(4, int(os.environ.get("SANDBOX_MAX_VIDEO_FRAMES", "${DEFAULT_MAX_VIDEO_FRAMES}") or "${DEFAULT_MAX_VIDEO_FRAMES}"))
+    except Exception:
+        _max_video_frames = ${DEFAULT_MAX_VIDEO_FRAMES}
+
+    for k in ("SANDBOX_WRITE_DIR", "SANDBOX_MEDIA_DIR", "SANDBOX_EXTRA_READ_DIRS", "SANDBOX_MAX_VIDEO_FRAMES"):
         os.environ.pop(k, None)
 
     BLOCKED_MODS = (
@@ -255,6 +274,7 @@ def _main():
         "poplib", "imaplib", "telnetlib", "xmlrpc", "webbrowser",
         "sqlite3", "_sqlite3", "pty", "tty", "pdb", "bdb",
         "_testcapi", "_testinternalcapi", "_tkinter", "tkinter", "winsound", "_msi",
+        "av.datasets", "av.device",
     )
     for m in BLOCKED_MODS:
         existing = sys.modules.get(m)
@@ -365,6 +385,156 @@ def _main():
 
     def _denied_fn(*a, **kw):
         raise PermissionError("Sandbox security policy: operation disabled")
+
+    # Lock down PyAV (av) to read-only Python file streams inside allowed sandbox roots (blocks libavformat C-level network/device protocols & bounds frame decoding)
+    if _av_mod is not None and _orig_av_open is not None:
+        _vid_budget = [0]
+        _FORBIDDEN_PROTO_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://|^(?:pipe|concat|subfile|fd|tcp|udp|rtp|rtsp|rtmp|http|https|ftp|file|crypto|data):", re.I)
+
+        def _open_validated_video_stream(target):
+            if target is None or ISINSTANCE(target, INT_TYPE):
+                raise PermissionError("Sandbox security policy: invalid video source")
+            if hasattr(target, "read") and hasattr(target, "seek"):
+                return (target, False)
+            if not ISINSTANCE(target, STR_BYTES):
+                raise PermissionError("Sandbox security policy: unsupported video source type")
+            raw_str = FSDECODE(target).strip()
+            if not raw_str or _FORBIDDEN_PROTO_RE.match(raw_str):
+                raise PermissionError("Sandbox security policy: network and protocol URIs are disabled in av.open")
+            if not _is_read_allowed(raw_str):
+                raise PermissionError("Sandbox security policy: video read denied outside session sandbox")
+            rp = REALPATH(ABSPATH(raw_str))
+            return (builtins.open(rp, "rb"), True)
+
+        class _SafeAvContainer:
+            __slots__ = ("_c", "_fh", "_closed")
+
+            def __init__(self, raw_c, fh, owns_fh):
+                object.__setattr__(self, "_c", raw_c)
+                object.__setattr__(self, "_fh", fh if owns_fh else None)
+                object.__setattr__(self, "_closed", False)
+
+            def decode(self, *streams, **kwargs):
+                for frame in self._c.decode(*streams, **kwargs):
+                    _vid_budget[0] += 1
+                    if _vid_budget[0] > _max_video_frames:
+                        self.close()
+                        raise RuntimeError(
+                            f"Sandbox security policy: video frame decode budget exceeded ({_max_video_frames} frames). "
+                            "Use av.extract_frame(path, time_sec) or container.seek() for targeted screenshots, "
+                            "or dispatch multi-frame GIF tasks via qq_dispatch_task."
+                        )
+                    yield frame
+
+            def demux(self, *streams, **kwargs):
+                return self._c.demux(*streams, **kwargs)
+
+            def seek(self, offset, **kwargs):
+                return self._c.seek(offset, **kwargs)
+
+            def close(self):
+                if object.__getattribute__(self, "_closed"):
+                    return
+                object.__setattr__(self, "_closed", True)
+                try:
+                    self._c.close()
+                except Exception:
+                    pass
+                fh = object.__getattribute__(self, "_fh")
+                if fh is not None:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                self.close()
+                return False
+
+            def __getattr__(self, name):
+                if name.startswith("_") or name in ("mux", "mux_one", "add_stream", "add_stream_from_template", "start_encoding"):
+                    raise AttributeError(name)
+                return getattr(self._c, name)
+
+        def _safe_av_open(file, mode="r", **kwargs):
+            if mode is not None and str(mode) != "r":
+                raise PermissionError("Sandbox security policy: av.open only allows read-only mode ('r')")
+            for _forbidden_kw in ("options", "container_options", "stream_options", "format"):
+                if kwargs.get(_forbidden_kw) is not None:
+                    raise PermissionError(f"Sandbox security policy: av.open argument '{_forbidden_kw}' is disabled")
+            fh, owns_fh = _open_validated_video_stream(file)
+            try:
+                raw_c = _orig_av_open(fh, mode="r")
+            except Exception:
+                if owns_fh:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+                raise
+            return _SafeAvContainer(raw_c, fh, owns_fh)
+
+        def _extract_frame(file, time_sec=0.0):
+            if _vid_budget[0] + 1 > _max_video_frames:
+                raise RuntimeError(f"Sandbox security policy: video frame decode budget exceeded ({_max_video_frames} frames)")
+            fh, owns_fh = _open_validated_video_stream(file)
+            raw_c = None
+            try:
+                raw_c = _orig_av_open(fh, mode="r")
+                if not raw_c.streams.video:
+                    raise ValueError("Video file contains no decodable video stream")
+                t = max(0.0, float(time_sec or 0.0))
+                if raw_c.duration:
+                    dur = float(raw_c.duration) / float(_av_mod.time_base)
+                    if dur > 0.05 and t >= dur:
+                        t = max(0.0, dur - 0.05)
+                if t > 0:
+                    raw_c.seek(int(t * _av_mod.time_base), backward=True, any_frame=False)
+                chosen = None
+                steps = 0
+                for f in raw_c.decode(video=0):
+                    chosen = f
+                    steps += 1
+                    if (f.time is not None and float(f.time) >= t - 0.04) or steps >= 300:
+                        break
+                if chosen is None:
+                    raw_c.seek(0)
+                    chosen = next(raw_c.decode(video=0))
+                _vid_budget[0] += 1
+                img = chosen.to_image()
+                rot = int(getattr(chosen, "rotation", 0) or 0) % 360
+                if rot:
+                    img = img.rotate(rot, expand=True)
+                return img
+            finally:
+                if raw_c is not None:
+                    try:
+                        raw_c.close()
+                    except Exception:
+                        pass
+                if owns_fh:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+
+        def _extract_frames(file, times_sec):
+            return [_extract_frame(file, ts) for ts in times_sec]
+
+        for _fn_attr in ("enumerate_input_devices", "enumerate_output_devices"):
+            if hasattr(_av_mod, _fn_attr):
+                try:
+                    setattr(_av_mod, _fn_attr, _denied_fn)
+                except Exception:
+                    pass
+        _av_mod.open = _safe_av_open
+        _av_mod.container.open = _safe_av_open
+        _av_mod.container.core.open = _safe_av_open
+        _av_mod.extract_frame = _extract_frame
+        _av_mod.extract_frames = _extract_frames
 
     for mod in (os, _ll_os):
         try:
@@ -881,6 +1051,9 @@ export class ScriptSandboxRunner {
       fs.writeFileSync(scriptFile, code, "utf8");
 
       cleanEnv.SANDBOX_WRITE_DIR = realRunDir;
+      cleanEnv.SANDBOX_MAX_VIDEO_FRAMES = String(
+        Math.max(4, Math.min(600, Math.floor(opts.maxDecodedVideoFrames ?? DEFAULT_MAX_VIDEO_FRAMES))),
+      );
       if (realScopeMediaDir) {
         cleanEnv.SANDBOX_MEDIA_DIR = realScopeMediaDir;
       }

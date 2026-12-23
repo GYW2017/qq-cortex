@@ -885,7 +885,11 @@ export class QqMcpService {
       const compLabel = res.sizeBytes ? formatHumanBytes(res.sizeBytes) : "轻量版";
       return {
         ok: true,
-        text: `媒体已就绪 [大视频自动瘦身: 原片 ${origLabel} -> 360p 音画合一版 ${compLabel}]，请立即使用 read_file 读取以下绝对路径同时观看画面并收听语音：\n${res.localPath}`,
+        text: [
+          `媒体已就绪 [大视频自动瘦身: 原片 ${origLabel} -> 360p 音画合一版 ${compLabel}]，请立即使用 read_file 读取以下绝对路径同时观看画面并收听语音：`,
+          res.localPath,
+          `[视频抠帧截图/画圈标注提示] 看清内容后若需将某秒画面截成静态图、画圈标注或拼多帧对比图并发出，可调用 sandbox_run_script(language="python", input_media_ids=[${JSON.stringify(mid)}])，用 import av; img = av.extract_frame(video_path, time_sec=秒数) 一行取出 RGB PIL.Image 处理保存后调 qq_send_image 发送！`,
+        ].join("\n"),
       };
     }
 
@@ -980,6 +984,17 @@ export class QqMcpService {
           `语音媒体已就绪，请立即使用 read_file 读取以下绝对路径听取真实原声语气：`,
           res.localPath,
           `[本机离线语音转写辅助参考]：${res.transcript}`,
+        ].join("\n"),
+      };
+    }
+
+    if (res.localPath.toLowerCase().endsWith(".mp4")) {
+      return {
+        ok: true,
+        text: [
+          `视频媒体已就绪，请立即使用 read_file 读取以下绝对路径同时观看连续画面并收听真实声音：`,
+          res.localPath,
+          `[视频抠帧截图/画圈标注提示] 看清内容后若需将某秒画面截成静态图、画红圈/箭头标注或拼多帧对比图并发出，可调用 sandbox_run_script(language="python", input_media_ids=[${JSON.stringify(mid)}])，用 import av; img = av.extract_frame(video_path, time_sec=秒数) 一行取出 RGB PIL.Image，再用 PIL.ImageDraw 处理保存为 .png 后调 qq_send_image 发送！`,
         ].join("\n"),
       };
     }
@@ -2116,7 +2131,42 @@ export class QqMcpService {
         ...(res.extraImagePaths ? { extraImagePaths: res.extraImagePaths } : {}),
       };
     }
-    return { ok: res.ok, text: res.text };
+
+    let finalText = res.text;
+    if (res.ok && res.videoLocalPath && fs.existsSync(res.videoLocalPath)) {
+      try {
+        const st = fs.statSync(res.videoLocalPath);
+        const cardVidHash = crypto
+          .createHash("sha1")
+          .update(`${turn.scopeKey}::${path.basename(res.videoLocalPath)}`)
+          .digest("hex")
+          .slice(0, 12);
+        const cardVidId = `vid_card_${cardVidHash}`;
+        this.db.upsertMediaItem({
+          media_id: cardVidId,
+          scope_key: turn.scopeKey,
+          kind: "video",
+          md5: "",
+          file_ref: "",
+          file_name: path.basename(res.videoLocalPath),
+          file_hash: "",
+          url: targetUrl,
+          package_id: "",
+          emoji_id: "",
+          sub_type: 0,
+          size_bytes: st.size,
+          duration_sec: 0,
+          local_path: res.videoLocalPath,
+          source_msg_id: msgId,
+          source_forward_id: "",
+          created_ms: Date.now(),
+        });
+        finalText += `\n[视频抠帧截图/画圈标注编号] 已为该卡片视频分配当前会话媒体编号：${cardVidId}。看完视频后若用户要求截取某秒画面、画圈标注或做对比图，可直接调用 sandbox_run_script(language="python", input_media_ids=[${JSON.stringify(cardVidId)}])，用 import av; img = av.extract_frame(video_path, time_sec=秒数) 取出高清静图处理后调 qq_send_image 发送！`;
+      } catch {
+        /* non-fatal registration failure */
+      }
+    }
+    return { ok: res.ok, text: finalText };
   }
 
   private async resolveMusicTrackAndCard(args: {
@@ -3344,10 +3394,11 @@ export class QqMcpService {
           meta.width * meta.height >= 2_000_000;
         return isAnim || isBig;
       });
+      const hasNonVideoInput = inputMedia.some((it) => !it.localPath.toLowerCase().endsWith(".mp4"));
       const isGifOrGridSlicingCode =
         (/(?:save_all\s*=\s*True|\.gif['"]|n_frames)/i.test(code) &&
           (inputMedia.length > 0 || /Image\.open/i.test(code))) ||
-        (inputMedia.length > 0 && /\.crop\s*\(/i.test(code));
+        (hasNonVideoInput && /\.crop\s*\(/i.test(code));
       const isRepeatedGroupMediaScript = turn.isGroup && usedCount >= 1 && inputMedia.length > 0;
 
       if (hasHeavyInput || isGifOrGridSlicingCode || isRepeatedGroupMediaScript) {
@@ -3401,6 +3452,7 @@ export class QqMcpService {
       maxMediaBytes: cfg.limits.max_media_bytes,
       inputMedia,
       extraReadRoots,
+      maxDecodedVideoFrames: turn.isHeavyBackgroundWorker ? 240 : 48,
       pythonBin: sbxCfg.python_bin,
       signal: turn.background?.signal,
       isCancelled: () => drawCancelled(turn),

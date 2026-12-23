@@ -1,4 +1,4 @@
-# `qq-cortex`（v2.3.0）技术架构深度解析与安全白皮书
+# `qq-cortex`（v2.4.0）技术架构深度解析与安全白皮书
 
 > **核心技术栈**：Node.js 24 LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
 
@@ -127,7 +127,7 @@ flowchart TB
 | **Layer 2：`PreToolUse` 默认拒绝白名单** | `agent-home/.agents/hooks.json` -> `pre-tool-check.mjs` -> `PreToolGuard` | 1. **Fail-Closed**：守护进程未响应、密钥不匹配或轮次已结束一律返回 `deny`<br>2. **Default-Deny 白名单**：除显式放行的工具与 `bot-agy` MCP 命名空间外一律拒绝<br>3. **`read_file` / `view_file` 真实路径牢笼**：经 `fs.realpathSync` 解析软硬链接后，严格限制仅可读取当前会话专属目录 `agent-home/media_cache/<safeScope>/*`<br>4. **子代理与重工具配额锁**：内存原子执行单轮搜索上限、任务前置报信锁与群聊冷却 |
 | **Layer 3：同进程不可伪造世代鉴权** | `daemon-mcp-bridge.mjs` -> `POST /internal/mcp` | 子进程启动时由父进程注入随机 32 字节 `BOT_AGY_IPC_SECRET`、固定 `BOT_AGY_SCOPE_KEY` 与唯一进程世代号 `BOT_AGY_PROC_GEN`；模型参数中**不存在 `scope_key` 字段**，无法伪造跨群或跨私聊调用 |
 | **Layer 4：记忆读写与双缓冲蒸馏物理分桶** | `MemoryMcpService` + `SleepRunner` | 1. 群聊请求访问 `memory/private/**`、`memory/review_pending/**` 或其他群 `public/groups/<other>.md`、`public/diary/<other>/**` 时直接拒绝；非主人私聊禁止访问任何 `public/groups/**`、`public/diary/**` 及他人印象卡<br>2. 睡眠蒸馏按 `scope_key` 独立执行且校验通过+乐观并发锁匹配后才按精确 `batchIds` 推进游标：私聊仅写 `private/<uid>/notes.md`，群聊按群分桶写 `public/groups/<gid>.md` 与 `public/diary/<gid>/<date>.md`，实现 **0% 跨群串台与 0% 私聊隐私外溢** |
-| **Layer 5：受控脚本沙箱与本地 WebUI 防护** | `ScriptSandboxRunner` + `WebUiController` (`127.0.0.1:18790`) | 1. **脚本沙箱**：零外网、环境变量脱敏、POSIX `RLIMIT_AS` (512MB) / `RLIMIT_FSIZE` (64MB) + 父进程 64MB 实时磁盘配额巡检、并发信号量、弹出式 `_main()` 零特权栈帧 + `sys._getframe` 调用源白名单、可选 `owner_only` 门禁<br>2. **WebUI & IPC**：强制仅绑定本机回环网卡，`crypto.timingSafeEqual` 校验 IPC Bearer，WebUI 强制校验 `Host`、`Origin`、`Sec-Fetch-Site`、持久化于 `data/state/webui_csrf.token` 的 `X-BotAgy-Token`（防 CSRF）及严格 CSP 响应头 |
+| **Layer 5：受控脚本沙箱与本地 WebUI 防护** | `ScriptSandboxRunner` + `WebUiController` (`127.0.0.1:18790`) | 1. **脚本沙箱**：零外网（含 `PyAV` 只读文件流包装锁死 `libavformat` 原生网络协议与单次解码帧数上限）、环境变量脱敏、POSIX `RLIMIT_AS` (1GB) / `RLIMIT_FSIZE` (64MB) + 父进程 64MB 实时磁盘配额巡检、并发信号量、弹出式 `_main()` 零特权栈帧 + `sys._getframe` 调用源白名单、可选 `owner_only` 门禁<br>2. **WebUI & IPC**：强制仅绑定本机回环网卡，`crypto.timingSafeEqual` 校验 IPC Bearer，WebUI 强制校验 `Host`、`Origin`、`Sec-Fetch-Site`、持久化于 `data/state/webui_csrf.token` 的 `X-BotAgy-Token`（防 CSRF）及严格 CSP 响应头 |
 
 ---
 

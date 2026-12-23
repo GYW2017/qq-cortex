@@ -51,7 +51,7 @@ flowchart LR
   - 或 Codex CLI（`backend = "codex"`，通过 `node scripts/codex-account.ts --login` 在隔离 `data/codex-home` 下登录）
    - **可选组件**：
      - 本地注意力门控：`llama-server` + `Qwen3.5-4B-Q4_K_M.gguf`（监听 `127.0.0.1:18791`）
-     - Python 3（带 Pillow 等库，供 `sandbox_run_script` 图像处理与 GIF 合成使用）
+     - Python 3（带 `Pillow`、可选 `av` [`PyAV`] 等库，供 `sandbox_run_script` 图像处理、视频精准抠帧截图画圈标注与 GIF 合成使用）
      - 本机离线中文语音识别（可选执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-voice.ps1` 安装至 `data/voice/`，基于 `silk-wasm` + `sherpa-onnx-node` `Paraformer-zh-small`，为 `agy` 提供离线转写参考并为 `codex` 后端解锁 QQ 语音条理解）
      - 外链视频二级兜底组件 `yt-dlp`（可选执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-ytdlp.ps1` 或在 Python 环境中 `pip install yt-dlp`；X/Twitter 视频与多图默认无需此组件即可免登录直连解析，安装后可额外作为 X 二级保底并解锁 YouTube / Shorts / TikTok 短视频观看）
 

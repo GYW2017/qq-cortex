@@ -1,6 +1,6 @@
-# `qq-cortex`（v2.3.0）完整功能说明书与使用手册
+# `qq-cortex`（v2.4.0）完整功能说明书与使用手册
 
-> **版本状态**：`v2.3.0` 正式开源版  
+> **版本状态**：`v2.4.0` 正式开源版  
 > **示例机器人名称**：**小助手**（可在 `config/config.toml` 中自定义名称、别称与专属人设卡）  
 > **示例绑定账号**：机器人 QQ `100000002` ｜ 主人 QQ `100000001`（部署时替换为真实账号）  
 > **本地控制台**：`http://127.0.0.1:18790/`
@@ -42,7 +42,7 @@
 | **合并转发、X 视频多图与分享卡片深度解析** | 入站自动递归展开合并转发；`qq_inspect_card` 原生支持 **X / Twitter (`x.com` / `t.co`) 推文视频（含声音）、动图与多图免登录双源直拉**、**B 站视频音画直看**，以及可选 `yt-dlp` 驱动的 **YouTube / Shorts / TikTok 短视频**（超体积视频自动 `360p` 瘦身，`codex` 模式自动生成 `2×2` 视频关键帧拼图） | 严格校验 `msg_id` 归属当前群/私聊作用域；海外媒体域名按需走本地代理并锁定官方 CDN 白名单（`*.twimg.com` / `*.bilivideo.com`）与逐跳 SSRF 拦截 |
 | **本地语义表情包库** | 1. **入站秒懂**：已知表情包通过 MD5 毫秒级匹配情绪与画面语义标签（0 识图开销）<br>2. **出站斗图**：按当下气氛检索发送契合表情包 (`qq_send_sticker`)<br>3. **自主收图**：看清好玩新梗图后自动打标签入库 (`qq_collect_sticker`) | 支持 `is_nsfw=1` 分级标记，在配置了 `nsfw_sticker_blocked_groups`（如 `200000001`）的群聊由系统硬拦截过滤 |
 | **戳一戳互动** | 感知群友双击头像“戳了戳机器人”，也可主动回戳群友 (`qq_poke`) | 强制校验目标属于当前私聊对象或当前群成员，禁止戳同群其他机器人；独立负序号账本防连戳且不占用文本气泡序号 |
-| **受控无网脚本沙箱 (`sandbox_run_script`)** | 按群友需求现场编写并运行 Python / TypeScript / JavaScript 脚本（数据统计、图表渲染、Pillow 图像处理与 GIF 合成） | 零网络、环境变量脱敏、512MB 内存 / 64MB 实时磁盘配额、并发信号量与弹出式零特权栈帧隔离；支持 `script_sandbox.access_mode`（`"all"` 或 `"owner_only"`） |
+| **受控无网脚本沙箱 (`sandbox_run_script`)** | 按群友需求现场编写并运行 Python / TypeScript / JavaScript 脚本（数据统计、图表渲染、**群视频与卡片视频 `PyAV` 按秒抠帧截图 + Pillow 画圈标注**、GIF 合成） | 零网络（含 `PyAV` C 层协议锁死，仅喂受控只读文件流）、环境变量脱敏、解码帧数与 1GB 内存 / 64MB 实时磁盘配额、并发信号量与弹出式零特权栈帧隔离；支持 `script_sandbox.access_mode`（`"all"` 或 `"owner_only"`） |
 | **私聊文件修改回传 (`qq_prepare_file` / `qq_send_private_file`)** | 私聊接收用户发送的文本、代码、Excel (`.xlsx`) 或 Word (`.docx`) 文件，按对话需求修改后直接发还成品文件 | 严格按 `private:<QQ>` 会话目录隔离、动态上传超时，发送前对高达 24MB 文件执行 `256KB` 流式分块私钥/凭据防泄漏扫描 |
 | **实时联网与 X 动态搜索** | `search_web` 查网页事实，`qq_search_x` 走本机 Grok CLI 查 X (Twitter) 实时动态 | 群聊单轮搜索次数受 `group_max_web_search_per_turn` 原子限制，参数经凭据/私网脱敏门禁过滤 |
 | **AI 绘画、改图与 GIF 动图工坊** | 1. **多通道生图链 (`qq_draw_fallback`)**：支持 Grok CLI 套餐优先 + OpenAI 兼容 / Gemini 原生 API 备用链（自动检测退回原图并顺延）<br>2. **内置/本地生图**：`agy` 原生 `generate_image` 或本地 Forge/A1111/ComfyUI (`qq_draw_local`) | 严格锁定当轮会话沙箱目录防任意文件外发；支持群冷却与 `strict_sfw_groups`（如 `200000001`）全年龄提示词过滤；作品自动归档至 WebUI 画廊 |
