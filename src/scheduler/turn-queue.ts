@@ -9,7 +9,12 @@ import { schedulingMode, type AgentDriver, type TurnExecutionResult } from "../d
 import { TurnTrace, describeTurnError, wakeReasons } from "./turn-trace.ts";
 import { HardGuard } from "../gate/hard-guard.ts";
 import type { GateMode, GateStatsSnapshot, Local4BGate } from "../gate/local-4b-gate.ts";
-import { prefersDirectBuiltinDraw, type ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import {
+  evaluateSmartDrawPolicy,
+  isImageLikeMediaId,
+  prefersDirectBuiltinDraw,
+  type ActiveTurnAuth,
+} from "../guard/pre-tool-hook.ts";
 import {
   buildCompactPersonWakeSummary,
   rollbackRecalledMessageFromMemory,
@@ -1138,9 +1143,59 @@ export class TurnQueue {
     });
 
     const turnId = trace.turnId;
-    const explicitBuiltinDraw = batch.items.some(
-      (it) => !it.targetIsPeerBot && prefersDirectBuiltinDraw(it.msg.rawText || it.msg.renderedText),
+    const cfg = this.configMgr.snapshot.config;
+    const humanItems = batch.items.filter((it) => !it.targetIsPeerBot);
+    const combinedUserText = humanItems
+      .map((it) => it.msg.rawText || it.msg.renderedText)
+      .filter(Boolean)
+      .join("\n");
+    const explicitBuiltinDraw = humanItems.some((it) =>
+      prefersDirectBuiltinDraw(it.msg.rawText || it.msg.renderedText),
     );
+
+    const batchImageMediaSet = new Set<string>();
+    for (const it of humanItems) {
+      if (Array.isArray(it.msg.mediaIds)) {
+        for (const mid of it.msg.mediaIds) {
+          if (isImageLikeMediaId(mid)) batchImageMediaSet.add(mid);
+        }
+      }
+      if (it.msg.replyToMsgId && typeof this.db.getMessageByPlatformId === "function") {
+        const quoted = this.db.getMessageByPlatformId(scopeKey, it.msg.replyToMsgId);
+        if (quoted && !quoted.is_recalled && typeof quoted.media_json === "string") {
+          try {
+            const qMedia = JSON.parse(quoted.media_json);
+            if (Array.isArray(qMedia)) {
+              for (const qm of qMedia) {
+                if (typeof qm === "string" && isImageLikeMediaId(qm)) {
+                  batchImageMediaSet.add(qm);
+                }
+              }
+            }
+          } catch {
+            /* ignore malformed media_json */
+          }
+        }
+      }
+    }
+    const referencedBuiltinGen =
+      typeof this.db.getGeneratedImageById === "function" &&
+      [...batchImageMediaSet].some(
+        (mid) => mid.startsWith("gen_") && this.db.getGeneratedImageById(mid)?.provider === "agy_builtin",
+      );
+    const recentScopeGen =
+      typeof this.db.getLatestGeneratedImageInScope === "function"
+        ? this.db.getLatestGeneratedImageInScope(scopeKey, Date.now() - 30 * 60_000)
+        : undefined;
+    const smartDraw = evaluateSmartDrawPolicy({
+      text: combinedUserText,
+      imageRefCount: batchImageMediaSet.size,
+      referencedBuiltinGen,
+      recentScopeProvider: recentScopeGen?.provider,
+    });
+    const smartEscalate =
+      cfg.drawing?.smart_escalate_to_builtin !== false && smartDraw.shouldEscalateBuiltin;
+
     const turnAuth: ActiveTurnAuth = {
       isMainChatTurn: true,
       scopeKey,
@@ -1151,13 +1206,15 @@ export class TurnQueue {
       isGroup: batch.isGroup,
       triggerMsgId: triggerItem.msg.platformMsgId,
       triggerSenderId: triggerItem.msg.senderId,
-      taskSources: batch.items.filter(it => !it.targetIsPeerBot).map(it => ({
+      taskSources: humanItems.map(it => ({
         msgId: it.msg.platformMsgId, senderId: it.msg.senderId, direct: it.isDirect, humanAt: it.triggeredByHumanAt,
         replyToMsgId: it.msg.replyToMsgId, replyToSelf: it.replyToSelf,
       })),
       quotaMode,
       explicitBuiltinDraw,
-      unlockedBuiltinFallback: explicitBuiltinDraw,
+      smartEscalatedDraw: !explicitBuiltinDraw && smartEscalate,
+      isDrawReworkTurn: smartDraw.isRework,
+      unlockedBuiltinFallback: explicitBuiltinDraw || smartEscalate,
       triggeredByHumanAt: Boolean(humanAtItem),
       targetIsPeerBot: allFromPeerBot,
       hasHeavyTaskManager: this.driver.backend !== "codex" && Boolean(this.heavyTaskBannerProvider),
@@ -1520,7 +1577,7 @@ export class TurnQueue {
       !opts.browserCallbackNote &&
       !opts.heavyCallbackNote &&
       !opts.alarmNote
-        ? `【大活直接派分身 · 接活先报信 · 闲聊单气泡】① 凡遇到信息量大或易超时的任务（动图拆帧/做GIF/修GIF、高清大图/长截图/多张图细看、长合并转发深读、需多轮搜X+搜网页交叉深查、长时段漫游记录汇总、复杂文档处理），**严禁在主会话硬看硬跑（必卡 90s 超时），一律第一时间调用 qq_dispatch_task 并填入 ack_text 一步完成接单派发即收**（哪怕前一个分身还在忙，系统也会自动排入后台队列接力）；② 仅预计一两步就能快查快办的轻量工具任务，在主会话动手前先用 qq_send_message 跟对方说一声“收到我去查/画/处理啦”（可与工具同轮并行发出），办完再发成果气泡；③ 日常闲聊或秒答请用单条消息直接回完（${opts.isGroup ? `群聊正文上限 ${cfg.limits.group_max_chars} 字` : "无需拆条"}）。`
+        ? `【大活直接派分身 · 接活先报信 · 闲聊单气泡】① 凡遇到信息量大、需精细自审或易超时的任务（动图拆帧/做GIF/修GIF、多参考图融合/局部不对称改图/含精确文字生图/群友反馈“画错了或画反了”返工重画、高清大图/长截图/多张图细看、长合并转发深读、需多轮搜X+搜网页交叉深查、长时段漫游记录汇总、复杂文档处理），**严禁在主会话硬看硬跑或闭眼盲发（必卡 90s 超时或出废图），一律第一时间调用 qq_dispatch_task 并填入 ack_text（带齐相关 img_xxx / gen_xxx 的 media_ids）一步完成接单派发即收**（哪怕前一个分身还在忙，系统也会自动排入后台队列接力）；② 仅预计一两步就能快查快办的轻量工具任务（如纯随机单主体简单快图），在主会话动手前先用 qq_send_message 跟对方说一声“收到我去查/画/处理啦”（可与工具同轮并行发出），办完再发成果气泡；③ 日常闲聊或秒答请用单条消息直接回完（${opts.isGroup ? `群聊正文上限 ${cfg.limits.group_max_chars} 字` : "无需拆条"}）。`
         : opts.isGroup && !opts.browserCallbackNote && !opts.heavyCallbackNote
           ? `【群聊回复】本轮文字合计最多 ${cfg.limits.group_max_chars} 字。日常闲聊用一条消息答完；若接下群友任务，信息量大直接调 qq_dispatch_task(ack_text=...) 交分身，轻活先回一句收到再处理。`
           : opts.isGroup

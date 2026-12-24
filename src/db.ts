@@ -948,6 +948,18 @@ export class RuntimeDB {
       .get(genId) as unknown as GeneratedImageRow | undefined;
   }
 
+  getLatestGeneratedImageInScope(scopeKey: string, sinceMs = 0): GeneratedImageRow | undefined {
+    if (!scopeKey) return undefined;
+    return this.db
+      .prepare(
+        `SELECT * FROM generated_images
+         WHERE scope_key = ? AND created_ms >= ?
+         ORDER BY created_ms DESC
+         LIMIT 1`,
+      )
+      .get(scopeKey, sinceMs) as unknown as GeneratedImageRow | undefined;
+  }
+
   /** 只读跨群统计：仅查询 group:* 且未撤回消息，绝不触碰任何 private:* 会话 */
   listGroupDigestStats(
     sinceMs: number,

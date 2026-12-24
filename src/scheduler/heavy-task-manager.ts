@@ -8,7 +8,12 @@ import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { HeavyTaskLedgerStatus, RuntimeDB } from "../db.ts";
 import { detectValidImageBufferExt } from "../drawing/image-provider.ts";
 import { redactInternalCredentials } from "../guard/outbound-guard.ts";
-import { prefersDirectBuiltinDraw, type ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import {
+  evaluateSmartDrawPolicy,
+  isImageLikeMediaId,
+  prefersDirectBuiltinDraw,
+  type ActiveTurnAuth,
+} from "../guard/pre-tool-hook.ts";
 import type { BackgroundResourceScheduler } from "./background-resources.ts";
 import type { TurnTrace } from "./turn-trace.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
@@ -40,6 +45,7 @@ export interface CompletedHeavyTaskRecord {
   status: "completed" | "timed_out";
   reportSnippet: string;
   stagedImagePaths: string[];
+  explicitBuiltinDraw?: boolean;
   unlockedBuiltinFallback?: boolean;
   finishedAtMs: number;
 }
@@ -148,10 +154,20 @@ tools:
    - **漫游聊天记录深翻与跨群汇总**：查当前会话更早的双向漫游记录调 \`qq_fetch_history\`（支持 \`before_msg_id\` 连续深翻、\`keyword\` / \`sender_qq\` / \`hours\` 过滤）；在主人私聊中可额外用 \`qq_fetch_history\`（\`list_sessions=true\` / \`target_group\` / \`target_user\`）调阅任意群或好友漫游记录，或调 \`qq_cross_group_digest\` + \`memory_search\` / \`memory_read\` 做跨群动态汇总。
    - **深度查资料 / 实时搜 X**：灵活组合 \`qq_search_x\`（查 X 最新推文/额度重置/官号动态）与 \`search_web\`（查网页百科/攻略数据），附带核实过的关键时间与来源链接。
    - **私聊复杂文件改写**：调 \`qq_prepare_file\` + \`sandbox_run_script\` 生成修改后的新文件，校验无误后在最终报告里明确写出**生成文件的完整本地路径**与修改摘要，供主会话调 \`qq_send_private_file\` 发还。
-   - **生图 / 改图 / GIF 动图制作**：
-     - 普通静态生图/改图：默认优先调 \`qq_draw_fallback\`（支持传入历史自绘图 \`gen_xxx\`、聊天图 \`img_xxx\` 或本会话沙箱图片路径作参考；失败解锁后调 \`generate_image\` + \`qq_send_image\`），系统会自动捕获生成的图片交由主会话回送。
-     - **点名大香蕉（内置 \`generate_image\`）直出铁律**：当任务单明确指示使用大香蕉 / 内置 \`generate_image\`（或已标注“本任务已直接解锁内置 generate_image”）时，直接调用 \`generate_image\` 并用 \`read_file\` 验收后调 \`qq_send_image\` 提交。**硬上限注意**：内置 \`generate_image\` 的 \`ImagePaths\` 最多只允许传入 **3 张**参考图（\`maxItems: 3\`）！若任务提供了 4 张或更多参考图，必须先精选最核心的 3 张传入，严禁传 4 张报错；且若生图工具被前置钩子策略拦截，必须立即结束并在报告中原样如实说明拦截原因，**严禁改写复杂的 Python 像素脚本试图手工修画角色五官硬撑（必卡单步超时）**！
-     - **制作 GIF 动图标准三步**：① 先调 \`qq_draw_fallback(..., save_only=true)\` 生成背景固定、角色位置统一的 \`2×2\`（或 \`3×2\`）多格连续动作/表情精灵图草稿（\`save_only=true\` 只存本地并返回 \`img_draft_xxx\` 与路径，绝不会把未切开的网格原图发到聊天里；若只有单张静态基准图 \`gen_xxx\` 需要做眨眼/弹跳/摇摆特效，也可直接传进脚本处理）；② 调 \`sandbox_run_script(language="python", input_media_ids=["img_draft_xxx"])\` 用 Pillow 切分各格、按主体像素质心/边界对齐消除抖动并按合适帧间隔导出 \`.gif\`；③ 用 \`read_file\` 抽检确认画面无错位后，**对最终成品 \`.gif\` 调 \`qq_send_image\`** 交由主会话回送！
+   - **生图 / 改图 / GIF 动图制作（智能画师五步闭环，严禁闭眼盲发）**：
+     1. **按难度选通道 & 先出草稿**：
+        - 当任务单标注“本任务已直接解锁内置 generate_image（大香蕉接口）”（多图异构融合、左右不对称特征、含指定文字数字、返工纠偏）时，**直接调用 \`generate_image\`**（硬上限 \`ImagePaths\` 最多只允许传 **3 张**参考图，若提供 ≥4 张请先精选最核心的 3 张；若被前置钩子拦截则原样汇报拦截原因，严禁写超长复杂像素手绘五官脚本卡单步超时）。
+        - 常规单图简单改图/文生图调 \`qq_draw_fallback\` 时，凡带参考图或细节约束一律传 \`save_only=true\` 先出 \`img_draft_xxx\` 草稿验货，绝不把未经核验的半成品盲发出去！
+     2. **3D 视角预判与反“粉红大象”提示词纪律**：
+        - **先判朝向再定左右**：读角色设定参考图时，先分辨是正脸还是 **3/4 侧脸（注意远侧角/耳是否被头颅遮挡）**；生图提示词严禁裸写含糊的 left/right，必须统一换算为 **\`viewer's left\`（画面左侧） / \`viewer's right\`（画面右侧）**！头顶龙角/兽角必须锚定 **\`rooted on the top-back skull crown deep inside the hair/mane\`**，严禁出现 \`forehead\`（脑门/额头），否则必把角吸到眉心变独角兽！
+        - **纯正向特征隔离（反粉红大象）**：当 A 角色/单侧拥有特殊特征（如菱形发光瞳、霓虹断角）而 B 角色/另一侧没有时，B 段落**绝对禁止写该特征词的否定句**（严禁写 \`NO diamonds\`、\`NOT glowing\`，写否定词反而激活扩散注意力导致全员串色传染），一律只写纯粹的正向物理外观（如 \`solid dark round pupils\`、\`intact matte white horn\`）！
+     3. **强制 2.5x 局部放大质检（\`qq_inspect_draft_image\` + \`read_file\`）**：
+        - 拿到草稿后**严禁只扫一眼缩略全图就自我催眠交卷**！必须调用 \`qq_inspect_draft_image(draft_image=..., focus_regions=[...])\`（如 \`["head_crown", "hands_prop"]\` 或 \`["left_subject", "right_subject"]\`）生成单张并排质检板 \`qa_board_*.jpg\`，并用 \`read_file\` 逐项核对：① 生长解剖位置与顶部 \`<-L 画面左 / 画面右 R->\` 标尺左右是否 100% 准确；② 单侧特殊瞳纹/发光有无串台传染；③ 放大特写里的文字/数字（如 \`502\` vs \`50Z\`）是否清晰无拼错！
+     4. **空间垫图绝招前置（Pillow Visual Guide + 大香蕉无缝润色）**：
+        - 遇到“挪动角/部件位置、左右局部对调、修正胶水瓶 \`502\` 等短文字”，一旦第 1 版草稿出现位置漂移或文字畸变，**严禁纯靠改提示词原地盲抽三四遍**！立刻调 \`sandbox_run_script(language="python")\` 用 Pillow 花 1 秒拼一张**像素坐标与文字 100% 准确的粗定位底图（Visual Guide）**（例如直接裁切角部贴到正确颅顶白毛坐标、或用 \`ImageDraw\` 加载微软雅黑把规整的 \`502\` 印在瓶身上存为 \`visual_guide.jpg\`），再把 \`visual_guide.jpg\` 传给 \`generate_image\` 做低幅度光影无缝融合润色，一发锁死空间坐标与文字！
+     5. **制作 GIF 动图与最终提交**：
+        - 做 GIF 动图：① \`qq_draw_fallback(..., save_only=true)\`（或 \`generate_image\`）出背景固定的 \`2×2\`/\`3×2\` 多格精灵图草稿；② \`sandbox_run_script\` 用 Pillow 切分、质心对齐防抖导出 \`.gif\`；③ \`read_file\` 抽检无错位后调 \`qq_send_image\`。
+        - 所有生图/改图任务最终只对**放大质检 3 项全合格的那一张成品原图**调用 \`qq_send_image\` 提交回送（严禁把 \`qa_board_*\` 质检拼图或废稿传给 \`qq_send_image\`）！
 3. **最终输出格式**：直接输出结构清晰、干货完整的中文分析结论（保留关键数据、具体建议、必要链接或产出文件路径），无需写客套寒暄套话。
 `;
 
@@ -831,13 +847,40 @@ export class HeavyTaskManager {
     const procGen = `hvpg_${crypto.randomBytes(8).toString("hex")}`;
     const ac = new AbortController();
     const capturedImages: string[] = [];
+    const cfg = this.configMgr.snapshot.config;
     const explicitBuiltin =
       Boolean(turn.explicitBuiltinDraw) ||
-      Boolean(turn.unlockedBuiltinFallback) ||
       Boolean(args.prefer_builtin_draw) ||
-      Boolean(resumedRecord?.unlockedBuiltinFallback) ||
+      Boolean(resumedRecord?.explicitBuiltinDraw) ||
       prefersDirectBuiltinDraw(brief) ||
       prefersDirectBuiltinDraw(contextHint);
+
+    const imageRefCount = rawMediaIds.filter((m) => isImageLikeMediaId(m)).length;
+    const referencedBuiltinGen = Boolean(
+      typeof this.db?.getGeneratedImageById === "function" &&
+        rawMediaIds.some(
+          (mid) =>
+            mid.startsWith("gen_") && this.db?.getGeneratedImageById(mid)?.provider === "agy_builtin",
+        ),
+    );
+    const recentScopeGen =
+      typeof this.db?.getLatestGeneratedImageInScope === "function"
+        ? this.db.getLatestGeneratedImageInScope(turn.scopeKey, Date.now() - 30 * 60_000)
+        : undefined;
+    const smartDraw = evaluateSmartDrawPolicy({
+      text: `${brief}\n${contextHint}`,
+      imageRefCount,
+      referencedBuiltinGen,
+      recentScopeProvider: recentScopeGen?.provider,
+    });
+    const smartEscalate =
+      cfg.drawing?.smart_escalate_to_builtin !== false &&
+      (Boolean(turn.smartEscalatedDraw) || smartDraw.shouldEscalateBuiltin);
+    const unlockBuiltin =
+      explicitBuiltin ||
+      Boolean(turn.unlockedBuiltinFallback) ||
+      Boolean(resumedRecord?.unlockedBuiltinFallback) ||
+      smartEscalate;
 
     const bgTurnAuth: ActiveTurnAuth = {
       backend: "agy",
@@ -858,7 +901,9 @@ export class HeavyTaskManager {
       triggerMsgId: turn.triggerMsgId,
       triggerSenderId: turn.triggerSenderId,
       explicitBuiltinDraw: explicitBuiltin,
-      unlockedBuiltinFallback: explicitBuiltin,
+      smartEscalatedDraw: !explicitBuiltin && unlockBuiltin,
+      isDrawReworkTurn: Boolean(turn.isDrawReworkTurn || smartDraw.isRework),
+      unlockedBuiltinFallback: unlockBuiltin,
       triggeredByHumanAt: turn.triggeredByHumanAt,
       targetIsPeerBot: false,
       webSearchCount: 0,
@@ -1092,7 +1137,10 @@ export class HeavyTaskManager {
         ? `- 关联会话媒体/文件 ID: ${task.mediaIds.join(", ")}（看图/听音请先调 qq_prepare_media，私聊文件请调 qq_prepare_file）`
         : "",
       task.turnAuth.unlockedBuiltinFallback
-        ? `- 生图通道授权: 本任务已直接解锁内置 generate_image（大香蕉接口），可直接调用 generate_image（注意 ImagePaths 硬上限最多 3 张参考图，若超过 3 张请精选最关键的 3 张）并调 qq_send_image 回传，无需先调 qq_draw_fallback`
+        ? `- 生图通道授权: 本任务已直接解锁内置 generate_image（大香蕉接口），可直接调用 generate_image（注意 ImagePaths 硬上限最多 3 张参考图，若超过 3 张请精选最关键的 3 张），无需先调 qq_draw_fallback！出图后必须先调 qq_inspect_draft_image + read_file 做 2.5x 局部放大质检（核查解剖位置与画面左右、无特征串色、文字如 502 无拼错）；若首版位置漂移或字形有误，请立即用 sandbox_run_script (Pillow) 做空间定位底图 (Visual Guide) 再喂给 generate_image 润色，100% 合格后再调 qq_send_image 提交`
+        : "",
+      task.turnAuth.isDrawReworkTurn
+        ? `- 返工纠偏重点警示: 本次为针对前序翻车成图的返工修正任务！动笔前务必先用 read_file 看清原设定图的 3D 朝向（正脸 vs 3/4 侧脸远侧遮挡），提示词统一用 viewer's left / viewer's right 锚定且禁用否定特征词与 forehead（脑门）；交卷前必须通过 qq_inspect_draft_image 局部放大特写严格自审，绝不把老毛病带回聊天！`
         : "",
       contextHint ? `- 补充背景提示: ${contextHint}` : "",
       `请立即开始调用所需只读/沙箱/检索/生图工具彻底完成任务，并在最终回复中给出完整详实的中文结果（严禁调用 qq_send_message 等出站工具）。`,
@@ -1198,6 +1246,7 @@ export class HeavyTaskManager {
         status,
         reportSnippet: reportText.slice(0, 1500),
         stagedImagePaths: [...stagedImages],
+        explicitBuiltinDraw: Boolean(task.turnAuth.explicitBuiltinDraw),
         unlockedBuiltinFallback: Boolean(task.turnAuth.unlockedBuiltinFallback),
         finishedAtMs: Date.now(),
       });
@@ -1247,28 +1296,38 @@ export class HeavyTaskManager {
     const rawFiles: string[] = [...task.capturedImages];
 
     // 同时检查 heavy-worker 在 brain/<workerConvId>/ 下是否直接由内置 generate_image 生成了未显式调 qq_send_image 的新图
+    // （排除质检拼图与垫图草稿，并按修改时间倒序仅取最新的一张精修终稿，防止早期废稿被误排在首位发出）
     if (rawFiles.length === 0 && workerConvId && /^[a-zA-Z0-9_-]{8,}$/.test(workerConvId)) {
       const bases = [
         path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
         path.join(os.homedir(), ".gemini", "antigravity", "brain"),
         ...(this.extraBrainRoot ? [this.extraBrainRoot] : []),
       ];
+      const fallbackHits: Array<{ full: string; mtimeMs: number }> = [];
       for (const b of bases) {
         const dir = path.join(b, workerConvId);
         if (!fs.existsSync(dir)) continue;
         try {
           for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (ent.isFile() && /\.(?:png|jpe?g|webp|gif)$/i.test(ent.name)) {
+            if (
+              ent.isFile() &&
+              /\.(?:png|jpe?g|webp|gif)$/i.test(ent.name) &&
+              !/^(?:qa_board_|visual_guide|draft_guide)/i.test(ent.name)
+            ) {
               const full = path.join(dir, ent.name);
               const st = fs.statSync(full);
               if (st.mtimeMs >= task.startedAtMs - 3000) {
-                rawFiles.push(full);
+                fallbackHits.push({ full, mtimeMs: st.mtimeMs });
               }
             }
           }
         } catch {
           /* ignore */
         }
+      }
+      if (fallbackHits.length > 0) {
+        fallbackHits.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        rawFiles.push(fallbackHits[0]!.full);
       }
     }
 

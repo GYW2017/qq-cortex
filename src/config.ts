@@ -141,6 +141,8 @@ const ConfigSchema = z.object({
       provider: z
         .enum(["grok_first", "agy_builtin", "local_sdwebui", "local_openai", "local_comfyui"])
         .default("grok_first"),
+      smart_escalate_to_builtin: z.boolean().default(true),
+      auto_draft_on_complex_draw: z.boolean().default(true),
       group_cooldown_sec: z.number().int().min(0).default(240),
       pause_group_on_stepdown: z.boolean().default(true),
       disabled_groups: z.array(z.string()).default([]),

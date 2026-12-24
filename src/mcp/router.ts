@@ -61,13 +61,13 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_send_image",
     description:
-      "将你本轮通过内置 generate_image 或沙箱脚本 sandbox_run_script 生成的图片文件（PNG/JPG/GIF/WEBP）真正发送到当前 QQ 聊天窗口（只生成不调此工具时对方看不见图片；改图场景若内置生图偷懒退回原图，本工具会自动拦截并切换备用 Grok 套餐/外部 Key 重画后发出）。可附带一句简短配文。",
+      "将你本轮通过内置 generate_image、沙箱脚本 sandbox_run_script 或 save_only 草稿模式（经 qq_inspect_draft_image 放大质检合格后）生成的图片文件（PNG/JPG/GIF/WEBP）真正发送到当前 QQ 聊天窗口（只生成不调此工具时对方看不见图片；严禁传入 qa_board_* 质检拼图本身）。可附带一句简短配文。",
     inputSchema: {
       type: "object",
       properties: {
         image_path: {
           type: "string",
-          description: "generate_image 或 sandbox_run_script 返回的完整本地图片保存路径",
+          description: "generate_image、sandbox_run_script 或 img_draft_* 草稿的完整本地图片保存路径（切勿传 qa_board_* 质检板路径）",
         },
         caption: {
           type: "string",
@@ -84,7 +84,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_draw_fallback",
     description:
-      "【首选 Grok 套餐生图/改图与多级兜底工具（支持 save_only 草稿素材模式）】当前生图顺序默认「Grok 套餐优先 → 反重力内置 generate_image → 其他外部 API Key」：收到画图或看图改图请求时，请优先直接调用本工具（默认 save_only=false 一键走官方 Grok CLI 生图/改图并自动发至当前 QQ 窗口，调用成功后无需再调 qq_send_image）！若正在制作多帧 GIF 动图（需先画 2x2/3x2 多格表情/动作精灵图再用 sandbox_run_script 切帧对齐合成 .gif），请务必传 save_only=true，此时图片仅保存至当前会话本地缓存并返回 img_draft_xxx 媒体 ID 与路径，不会将未切开的网格原图发到聊天或塞入分身回送队列。若第 1 顺位 Grok 套餐失败，本工具会自动为你解锁第 2 顺位内置 generate_image；若内置生图也失败或退回原图，自动顺延第 3 顺位外部备用 Key 兜底。",
+      "【Grok 套餐生图/简单改图与多级兜底工具（支持 save_only 草稿验货模式）】日常简单单主体文生图或普通单图换风格时优先调用本工具。重要防翻车规范：① 凡带角色参考图的精细改图、多角色/左右不对称特征、图中含文字数字或返工重修，务必传 save_only=true（系统在复杂/返工场景也会自动转为草稿保护），先拿 img_draft_xxx 调 qq_inspect_draft_image + read_file 放大验货，100% 合格后再调 qq_send_image 发群，绝不闭眼盲发；② 若本轮已自动解锁内置大香蕉 generate_image（多图融合/局部不对称/精确文字/返工纠偏/首版 Grok 草稿质检未过），请直接调用 generate_image 精修，无需再调本工具死磕 Grok！",
     inputSchema: {
       type: "object",
       properties: {
@@ -111,10 +111,37 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
         },
         save_only: {
           type: "boolean",
-          description: "可选：设为 true 时开启「草稿素材模式」——仅将生成图保存到当前会话本地缓存并返回 img_draft_xxx 编号与本地路径，不直接发到 QQ 且不进入分身自动回送队列（专门用于生成待 sandbox_run_script 切帧合成 GIF 的多格精灵图或中间素材；默认 false 直接发送）",
+          description: "可选：设为 true 时开启「草稿验货/素材模式」——仅将生成图保存到当前会话本地缓存并返回 img_draft_xxx 编号与本地路径，不直接发到 QQ（推荐在角色改图、细节控制或制作 GIF 精灵图时设为 true，配合 qq_inspect_draft_image 局部放大核验合格后再发送）",
         },
       },
       required: ["prompt"],
+    },
+  },
+  {
+    name: "qq_inspect_draft_image",
+    description:
+      "【生图防翻车必选：原图并排 + 画面左右标尺 + 2.5x 局部高倍放大质检板】对 generate_image、qq_draw_fallback(save_only=true) 或 sandbox_run_script 生成的待检草稿图，1 秒生成单张并排质检板 qa_board_*.jpg（左侧附原设定参考图与 <-L 画面左 / 画面右 R-> 标尺，中间标取样框，右侧给出关键细节 2.5x 高清放大特写）。调用后只需 1 次 read_file 读取返回的质检板，即可打破看缩略全图的脑补幻觉，精准核查：① 头顶角根/耳朵解剖位置是否贴错到脑门、左右是否反了；② 单侧发光/菱形瞳是否传染给另一侧；③ 图中文字数字（如 '502' vs '50Z'）是否拼错。质检合格后对原草稿调 qq_send_image 发送！",
+    inputSchema: {
+      type: "object",
+      properties: {
+        draft_image: {
+          type: "string",
+          description:
+            "必填：待核验的草稿媒体编号（如 'img_draft_xxx'）或本轮 generate_image / sandbox_run_script 产出的完整本地图片路径",
+        },
+        reference_media_id: {
+          type: "string",
+          description:
+            "可选：用于并排比对的原角色设定图/参考图媒体 ID（如 'img_xxx'、'gen_xxx'、'avt_u_xxx'；不填时默认自动使用本轮最近一次生图的第 1 张参考图）",
+        },
+        focus_regions: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "可选：需要 2.5x 高倍放大特写的重点部位列表（最多 3 个）。内置语义预设：'head_crown'（头顶颅冠/龙角生长点）、'eyes'（双眼瞳孔纹样）、'hands_prop'（手部动作与手持胶水瓶等道具）、'text_label'（局部文字/数字拼写）、'left_subject'（画面左侧主体）、'right_subject'（画面右侧主体）、'center_detail'（中心细节）；也支持传归一化坐标字符串如 '胶水文字:0.35,0.45,0.68,0.78'。不传默认放大 ['head_crown', 'center_detail']。",
+        },
+      },
+      required: ["draft_image"],
     },
   },
   {
@@ -754,7 +781,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_dispatch_task",
     description:
-      "【非阻塞通用后台重活分身工具（信息量大必选 · 支持同群后台排队 · 内置 ack_text 一步“接话+派单” · 支持 resume_task_id 追问续接）】凡遇到信息量大或预计 >20 秒的任务，严禁在主会话硬啃（主会话限时 90s 且会阻塞群聊），必须第一时间调用本工具交后台分身处理：① 动图 GIF 拆帧排查、仿画或合成/精修 GIF 动图；② 高清大图、超长竖图或多张图（≥2张）逐一细看对比；③ 长合并转发深读或长视频卡片解析；④ 多轮搜 X + 搜网页深度交叉调研；⑤ 跨群/长时段漫游聊天大汇总或复杂文档脚本改写。调用时直接填入 ack_text（系统先代发引用接话确认送达再入队启动分身，就算当前已有前序分身在跑也会自动排入后台队列接力，一次调用即可结束本轮）！若 30 分钟内用户追问或微调刚完成的分身结果，传 resume_task_id 直接续接原分身现场。",
+      "【非阻塞通用后台重活与精修画师分身工具（信息量大/精细改图必选 · 支持同群后台排队 · 内置 ack_text 一步“接话+派单” · 支持 resume_task_id 追问续接）】凡遇到信息量大、需多步放大质检或预计 >20 秒的任务，严禁在主会话硬啃（主会话限时 90s 且会阻塞群聊），必须第一时间调用本工具交后台分身处理：① 多图异构融合（≥2张参考图）、左右不对称局部精修、含精确文字数字（如 502 字样）生图、群友反馈“画错了/画反了/位置不对”返工重修，以及 GIF 动图拆帧/合成/精修（分身内置大香蕉自动升档 + 2.5x 局部放大质检 + Pillow 空间垫图闭环）；② 高清大图、超长竖图或多张图逐一细看对比；③ 长合并转发深读或长视频卡片解析；④ 多轮搜 X + 搜网页深度交叉调研；⑤ 跨群/长时段漫游聊天大汇总或复杂文档脚本改写。调用时直接填入 ack_text 与相关 media_ids（含原设定图 img_xxx 及上一版自绘图 gen_xxx），一次调用即可结束本轮！",
     inputSchema: {
       type: "object",
       properties: {
@@ -786,7 +813,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
         prefer_builtin_draw: {
           type: "boolean",
           description:
-            "可选：当用户明确点名要求用“大香蕉 / Nano Banana / 内置 generate_image / 不用 Grok”画图或改图时设为 true，直接为后台分身解锁内置 generate_image（注意内置 generate_image 的 ImagePaths 硬上限最多支持 3 张参考图，若参考图超过 3 张请在 task_brief 中选定最核心的 3 张）",
+            "可选：当用户点名要求用“大香蕉 / Nano Banana / 内置 generate_image / 不用 Grok”，或遇到多图融合、左右不对称细节控制、精确文字渲染及返工纠偏画图任务时设为 true，直接为后台分身解锁内置 generate_image（注意内置 generate_image 的 ImagePaths 硬上限最多支持 3 张参考图，若参考图超过 3 张请在 task_brief 中选定最核心的 3 张）",
         },
       },
       required: ["task_brief"],
@@ -920,6 +947,13 @@ export class DaemonMcpRouter {
         const r = await this.qqMcp.drawWithFallbackChain(
           turn,
           rawArgs as Parameters<QqMcpService["drawWithFallbackChain"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_inspect_draft_image": {
+        const r = await this.qqMcp.inspectDraftImage(
+          turn,
+          rawArgs as Parameters<QqMcpService["inspectDraftImage"]>[1],
         );
         return { isError: !r.ok, text: r.text };
       }

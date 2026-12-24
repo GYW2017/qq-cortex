@@ -2,6 +2,18 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.6.0] - 2026-12-24
+
+### Added & Improved
+- **Difficulty-Tiered Smart Drawing Escalation & Subagent Channel Inheritance (`PreToolGuard` / `TurnQueue` / `HeavyTaskManager`)**:
+  - Added `evaluateSmartDrawPolicy`, `isDrawReworkRequest`, `hasPrecisionDrawSignal`, and `drawing.smart_escalate_to_builtin` (`default = true`): simple single-subject generation and simple single-image style edits remain on `grok_first` to save built-in quota, while multi-reference heterogeneous fusions (`>= 2` reference images), asymmetric left/right feature isolation, exact in-image text/digits rendering, rework/correction turns, and 2nd-attempt retries after an initial Grok draft automatically escalate to built-in Nano Banana (`generate_image`).
+  - Added `RuntimeDB.getLatestGeneratedImageInScope` and automatic `gen_*` provider inheritance across main turns and `qq_dispatch_task` heavy subagents so follow-up reworks of `agy_builtin` artworks never downgrade back to Grok, and updated `HeavyTaskManager.stageTaskImages` fallback scanning to pick only the newest refined output while ignoring intermediate `qa_board_*` / `visual_guide*` files.
+- **Anti-Blind-Send Auto-Draft Guard & `qq_inspect_draft_image` 2.5x Zoom-Crop QA Board (`src/drawing/draft-qa-board.ts` / `QqMcpService`)**:
+  - Added `drawing.auto_draft_on_complex_draw` (`default = true`): complex, multi-reference, asymmetric, text-bearing, or rework calls to `qq_draw_fallback` without explicit `save_only` are automatically staged as local `img_draft_*` drafts (preserving true provider attribution on final `qq_send_image` delivery) and blocked from blind outbound sending until visually inspected.
+  - Added MCP tool `qq_inspect_draft_image` (`buildDraftInspectionBoard`): stitches a single compact side-by-side QA board (`qa_board_*.jpg`) combining the reference character sheet, full draft stamped with explicit `<- L 画面左 (Viewer's Left)` / `画面右 (Viewer's Right) R ->` orientation rulers, and 2.5x Lanczos magnified zoom-crop tiles (`head_crown`, `eyes`, `hands_prop`, `text_label`, `left_subject`, `right_subject`, or custom normalized boxes) readable in a single `read_file` step, while blocking accidental outbound sending of `qa_board_*` files.
+- **Smart Artist 5-Step SOP: Pillow Visual Guide Spatial Lock & Anti-"Pink Elephant" Prompt Discipline**:
+  - Upgraded `heavy-worker` and main-turn drawing workflows with 3D profile orientation rules (`viewer's left / right`, anchoring horns on `top-back skull crown` without `forehead`), positive-only per-subject feature anchoring (eliminating negative-keyword attribute contagion), and immediate 1-second Python Pillow **Visual Guide** compositing (`sandbox_run_script` -> `generate_image` polish) whenever spatial placement or short in-image text drifts on draft #1.
+
 ## [2.5.1] - 2026-12-24
 
 ### Fixed & Improved

@@ -32,6 +32,20 @@ export interface ActiveTurnAuth {
   unlockedBuiltinFallback?: boolean;
   /** 用户原话或分身任务单明确点名直接使用内置大香蕉 (generate_image) / 跳过 Grok */
   explicitBuiltinDraw?: boolean;
+  /** 按任务难度（多图异构融合/局部不对称特征/精确文字/返工纠偏）自动升级解锁内置大香蕉 */
+  smartEscalatedDraw?: boolean;
+  /** 当前轮次属于生图返工纠偏局（用户反馈画错/画反/位置偏移/串色要求重修） */
+  isDrawReworkTurn?: boolean;
+  /** 本轮已由 Grok 产出的草稿次数（>=1 时若质检未达标重画，自动解锁内置大香蕉） */
+  grokDraftCount?: number;
+  /** 本地草稿绝对路径 -> 实际生图通道标识（如 fallback:grok_cli_direct） */
+  draftProviderByPath?: Record<string, string>;
+  /** 本轮已通过 read_file 或局部质检板查看核验过的图片绝对路径 */
+  inspectedImagePaths?: string[];
+  /** qa_board_*.jpg 绝对路径 -> 对应的原始待检草稿绝对路径 */
+  qaBoardToDraftPath?: Record<string, string>;
+  /** 由防盲发保护自动转为草稿、尚未经视觉放大质检核验的待检图片绝对路径 */
+  uninspectedAutoDraftPaths?: string[];
   failedFallbackIds?: string[];
   triggeredByHumanAt: boolean;
   targetIsPeerBot: boolean;
@@ -182,6 +196,102 @@ const DIRECT_BUILTIN_DRAW_RE =
 /** 识别用户原话或分身任务单是否明确点名要求直调内置大香蕉 (generate_image) 而跳过 Grok */
 export function prefersDirectBuiltinDraw(text: string): boolean {
   return DIRECT_BUILTIN_DRAW_RE.test(String(text ?? ""));
+}
+
+const IMAGE_MEDIA_ID_RE = /^(?:img|gen|avt|stk|img_draft)_[a-zA-Z0-9_-]+$/i;
+
+export function isImageLikeMediaId(mediaId: string): boolean {
+  return IMAGE_MEDIA_ID_RE.test(String(mediaId ?? "").trim());
+}
+
+const DRAW_OR_EDIT_INTENT_RE =
+  /(?:画(?:一?[张幅个只条]?|出|图|成|上|好)|绘(?:制|图|画)|生图|出图|改图|修图|[pP]图|重画|返工|融[合图]|合[成图]|换(?:个|成)?(?:画风|背景|衣服|姿势|表情|颜色)|加(?:一?[个顶只双对条根]|上)|贴上|涂上|配图|\b(?:draw|paint|illustrate|render|img2img|inpaint|redraw|edit\s+(?:the\s+|this\s+)?image|generate\s+an?\s+image)\b)/iu;
+
+export function isDrawOrEditIntent(text: string): boolean {
+  return DRAW_OR_EDIT_INTENT_RE.test(String(text ?? ""));
+}
+
+const DRAW_REWORK_RE =
+  /(?:画(?:错|反|歪|偏|崩|漏|多|少|劈|糊)|又(?:画错|错了|反了|不对)|还是(?:不对|错了|反了|双|两个都)|左右(?:反了|颠倒|搞反|弄反|互换|对调)|搞反了|弄反了|位置(?:不对|错了|偏了)|(?:角|耳朵?|眼睛?|字|手).{0,10}(?:反了|错了|不对|歪了)|(?:长在|贴在|粘在|画在|跑到).{0,8}(?:脑门|额头|眉心)|(?:串色|串台|染上)|(?:两只|两个|两边|双)(?:角|眼|瞳|耳|狼|龙|人).{0,8}都(?:是|成了|变成|发光|菱形)|重画|重新画|返工|再画一版|修一下(?:刚才|上一?张)|改一下(?:刚才|上一?张)|上一?张.{0,10}(?:不对|错了|反了)|(?:字|数字|502).{0,8}(?:写错|拼错|写成|成了\s*50[zZ])|\b(?:wrong\s+(?:side|position|horn|eye|pupil|hand|text|spelling)|left\s+and\s+right\s+(?:swapped|reversed|flipped)|horns?\s+on\s+(?:the\s+)?forehead|rework|redraw)\b)/iu;
+
+/** 识别用户或分身任务单是否处于“生图翻车后的返工纠偏局” */
+export function isDrawReworkRequest(text: string): boolean {
+  return DRAW_REWORK_RE.test(String(text ?? ""));
+}
+
+const PRECISION_ASYMMETRIC_ZH_RE =
+  /(?:左(?:边|侧|眼|瞳|角|耳|手|翼|狼|龙|狗|猫|人|角色)[\s\S]{0,48}右(?:边|侧|眼|瞳|角|耳|手|翼|狼|龙|狗|猫|人|角色)|右(?:边|侧|眼|瞳|角|耳|手|翼|狼|龙|狗|猫|人|角色)[\s\S]{0,48}左(?:边|侧|眼|瞳|角|耳|手|翼|狼|龙|狗|猫|人|角色)|一(?:只|根|侧|边)(?:角|眼|瞳|耳|翼|手)?[\s\S]{0,36}另一(?:只|根|侧|边)|一(?:白|黑|正常|完好|普通)[\s\S]{0,20}一(?:霓虹|发光|断|碎|菱形|异色)|(?:断掉?|折断|粘住?|修补)(?:了|的)?(?:自己)?(?:其中)?一(?:只|根|侧)角|(?:只有|仅|唯独|单侧|其中一(?:只|根|侧|个))(?:左|右|前|后|另一)?(?:边|侧|那只|那个)?[\s\S]{0,16}(?:角|眼|瞳|菱形|发光|断|碎|狼|龙|狗|猫|人|角色))/iu;
+
+const PRECISION_MULTI_REF_ROLE_RE =
+  /(?:(?:图\s*[1一]|第一张图?|参考图?\s*1)[\s\S]{0,90}(?:图\s*[2二]|第二张图?|参考图?\s*2)|\b(?:image|reference|ref)\s*#?1\b[\s\S]{0,140}\b(?:image|reference|ref)\s*#?2\b)/iu;
+
+const PRECISION_ASYMMETRIC_EN_RE =
+  /(?:\bviewer'?s\s+left\b[\s\S]{0,200}\bviewer'?s\s+right\b|\bviewer'?s\s+right\b[\s\S]{0,200}\bviewer'?s\s+left\b|\bonly\s+(?:the\s+)?(?:viewer'?s\s+)?(?:left|right|one)\s+(?:wolf|dragon|dog|cat|character|subject|figure|horn|eye|pupil|ear|wing|hand)\b|\bone\s+(?:intact|unbroken|broken|severed|normal|glowing|matte\s+white|white|neon)\s+(?:horn|eye|pupil|ear|wing)\b[\s\S]{0,120}\b(?:other|second)\s+(?:horn|eye|pupil|ear|wing)?\b|\bleft\s+(?:wolf|dragon|character|subject|horn|eye)\b[\s\S]{0,120}\bright\s+(?:wolf|dragon|character|subject|horn|eye)\b)/iu;
+
+const PRECISION_EXACT_TEXT_RE =
+  /(?:(?:写着|印着|标着|写上|印上|刻着|字样|标签|瓶身|包装|牌子|招牌|屏幕显示)[\s:："'“”]{0,8}[0-9A-Za-z\u4e00-\u9fa5]{2,16}|\b502\b[\s\S]{0,12}(?:胶|瓶|水|glue)|(?:胶水|胶瓶)[\s\S]{0,12}\b502\b|\b(?:exact\s+text|printed\s+text|clear\s+text|legible\s+text|label\s+reading|text\s+reading|reads\s+["'][A-Za-z0-9]{2,16}["']|spelled\s+["'][A-Za-z0-9]{2,16}["'])\b)/iu;
+
+/**
+ * 识别 Grok 极易产生对称特征传染或文字畸变的高难控制信号：
+ * ① 左右不对称 / 单侧特征隔离（如“左狼普通眼右狼菱形眼”“一只白角完好另一只断角粘502”）；
+ * ② 多图异构角色分工（“图1构图 + 图2左角色 + 图3右角色”）；
+ * ③ 图中精确文字/数字标牌（如“502 胶水瓶文字”）。
+ */
+export function hasPrecisionDrawSignal(text: string): boolean {
+  const s = String(text ?? "");
+  if (!s) return false;
+  return (
+    PRECISION_ASYMMETRIC_ZH_RE.test(s) ||
+    PRECISION_MULTI_REF_ROLE_RE.test(s) ||
+    PRECISION_ASYMMETRIC_EN_RE.test(s) ||
+    PRECISION_EXACT_TEXT_RE.test(s)
+  );
+}
+
+export interface SmartDrawPolicyResult {
+  isComplexDraw: boolean;
+  shouldEscalateBuiltin: boolean;
+  isRework: boolean;
+  reasons: string[];
+}
+
+export function evaluateSmartDrawPolicy(opts: {
+  text: string;
+  imageRefCount?: number;
+  referencedBuiltinGen?: boolean;
+  recentScopeProvider?: string;
+}): SmartDrawPolicyResult {
+  const text = String(opts.text ?? "");
+  const refCount = Math.max(0, Math.floor(opts.imageRefCount ?? 0));
+  const reasons: string[] = [];
+
+  const isRework = isDrawReworkRequest(text);
+  const hasPrecision = hasPrecisionDrawSignal(text);
+  const drawIntent = isDrawOrEditIntent(text) || isRework || hasPrecision;
+
+  if (refCount >= 2 && drawIntent) {
+    reasons.push(`multi_ref(${refCount})`);
+  }
+  if (isRework) {
+    reasons.push("rework_correction");
+  }
+  if (hasPrecision) {
+    reasons.push("precision_asymmetric_or_text");
+  }
+  if (opts.referencedBuiltinGen && drawIntent) {
+    reasons.push("inherit_referenced_builtin_gen");
+  } else if (isRework && opts.recentScopeProvider === "agy_builtin") {
+    reasons.push("inherit_recent_scope_builtin");
+  }
+
+  const shouldEscalateBuiltin = reasons.length > 0;
+  const isComplexDraw = shouldEscalateBuiltin;
+  return {
+    isComplexDraw,
+    shouldEscalateBuiltin,
+    isRework,
+    reasons,
+  };
 }
 
 export function checkAndNoteUpfrontTaskAck(
@@ -532,6 +642,31 @@ export class PreToolGuard {
             "安全边界拦截：文件读取仅限当前会话已物化的 media_cache 媒体或本轮生成图片，记忆读写请使用 memory-mcp",
         };
       }
+      try {
+        const candidate = path.isAbsolute(rawPath)
+          ? path.resolve(rawPath)
+          : path.resolve(this.agentHomeDir, rawPath);
+        if (fs.existsSync(candidate)) {
+          const realRead = fs.realpathSync(candidate);
+          const inspected = (turn.inspectedImagePaths ??= []);
+          if (!inspected.includes(realRead)) inspected.push(realRead);
+          const mappedDraft = turn.qaBoardToDraftPath?.[realRead];
+          if (mappedDraft) {
+            if (!inspected.includes(mappedDraft)) inspected.push(mappedDraft);
+            if (turn.uninspectedAutoDraftPaths) {
+              turn.uninspectedAutoDraftPaths = turn.uninspectedAutoDraftPaths.filter(
+                (p) => p !== mappedDraft && p !== realRead,
+              );
+            }
+          } else if (turn.uninspectedAutoDraftPaths) {
+            turn.uninspectedAutoDraftPaths = turn.uninspectedAutoDraftPaths.filter(
+              (p) => p !== realRead,
+            );
+          }
+        }
+      } catch {
+        /* ignore realpath tracking error */
+      }
       // 主会话防超时硬护栏：拦截超大动图/超清原图直接灌入持久主会话，以及单轮连读 >=3 张图片硬啃
       if (
         !turn.isHeavyBackgroundWorker &&
@@ -638,7 +773,25 @@ export class PreToolGuard {
         }
       }
 
-      // Grok 套餐优先模式：只要本轮尚未尝试过首选 Grok CLI、用户未显式点名大香蕉且 Grok 通道启用，优先拦截并引导先调 qq_draw_fallback
+      const promptStr = String(args.Prompt ?? args.prompt ?? "");
+
+      // 智能难度升档：当开启 smart_escalate_to_builtin 且命中以下任一情况时，自动解锁内置大香蕉跳过 Grok：
+      // ① 本轮 Grok 已出过至少 1 版草稿但质检未过重画 (grokDraftCount >= 1)；
+      // ② 提示词含左右不对称特征隔离、多参考图角色分工、精确文字渲染或返工纠偏信号。
+      if (
+        config.drawing.provider === "grok_first" &&
+        config.drawing.smart_escalate_to_builtin !== false &&
+        !turn.unlockedBuiltinFallback &&
+        !turn.explicitBuiltinDraw &&
+        ((turn.grokDraftCount ?? 0) >= 1 ||
+          hasPrecisionDrawSignal(promptStr) ||
+          isDrawReworkRequest(promptStr))
+      ) {
+        turn.unlockedBuiltinFallback = true;
+        turn.smartEscalatedDraw = true;
+      }
+
+      // Grok 套餐优先模式：只要本轮尚未尝试过首选 Grok CLI、用户未显式点名大香蕉、未触发高难自动升档且 Grok 通道启用，优先拦截并引导先调 qq_draw_fallback
       if (
         config.drawing.provider === "grok_first" &&
         !turn.unlockedBuiltinFallback &&
@@ -648,11 +801,9 @@ export class PreToolGuard {
         return {
           decision: "deny",
           reason:
-            "当前生图优先级已设为「Grok 套餐优先」：请先调用 MCP 工具 qq_draw_fallback（常规直发无需再调 qq_send_image；若需画多格精灵图草稿用于切帧合成 GIF 动图，请传 save_only=true 仅存本地不直发）；仅当 qq_draw_fallback 返回失败解锁后，再改调内置 generate_image 兜底",
+            "当前生图优先级已设为「Grok 套餐优先」：日常简单生图/普通单图换风格请先调用 MCP 工具 qq_draw_fallback（带角色参考图改图建议传 save_only=true 先出草稿并用 qq_inspect_draft_image 放大核验后再调 qq_send_image 发送）；当 qq_draw_fallback 失败或首版草稿质检不达标后，系统将自动解锁内置 generate_image 升档精修",
         };
       }
-
-      const promptStr = String(args.Prompt ?? args.prompt ?? "");
       const ackGate = checkAndNoteUpfrontTaskAck(turn, toolName, args, config);
       if (ackGate.block) {
         return { decision: "deny", reason: ackGate.reason! };

@@ -13,6 +13,7 @@ import type {
   HeavyTaskManager,
 } from "../scheduler/heavy-task-manager.ts";
 import type { RuntimeDB, StoredMessage } from "../db.ts";
+import { buildDraftInspectionBoard } from "../drawing/draft-qa-board.ts";
 import { detectValidImageBufferExt, type DrawingManager } from "../drawing/image-provider.ts";
 import {
   grokSearchX,
@@ -22,6 +23,7 @@ import {
 } from "../drivers/grok-search.ts";
 import { sanitizeAndValidateOutbound, type OutboundLengthExceeded } from "../guard/outbound-guard.ts";
 import {
+  evaluateSmartDrawPolicy,
   isAuthorizedForCrossGroupDigest,
   isAuthorizedForOwnerPrivateOnly,
   type ActiveTurnAuth,
@@ -2643,6 +2645,19 @@ export class QqMcpService {
         break;
       }
     }
+    if (turn.backend !== "codex" && /^qa_board_[a-zA-Z0-9_-]+\./i.test(path.basename(realTarget))) {
+      const realMediaRoot = fs.existsSync(scopeMediaCacheDir)
+        ? fs.realpathSync(scopeMediaCacheDir)
+        : scopeMediaCacheDir;
+      const relBoard = path.relative(realMediaRoot, realTarget);
+      if (insideAllowed || (relBoard !== "" && !relBoard.startsWith("..") && !path.isAbsolute(relBoard))) {
+        return {
+          ok: false,
+          notSent: true,
+          text: "参数拦截：qa_board_* 是仅供你自己 read_file 放大审阅的内部质检拼图，严禁直接发到 QQ 聊天！请把质检过关的那张原始成品/草稿图片路径传给 qq_send_image 发送。",
+        };
+      }
+    }
     if (!insideAllowed && turn.backend !== "codex" && /^img_draft_[a-zA-Z0-9_-]+\./i.test(path.basename(realTarget))) {
       const realMediaRoot = fs.existsSync(scopeMediaCacheDir)
         ? fs.realpathSync(scopeMediaCacheDir)
@@ -2656,6 +2671,14 @@ export class QqMcpService {
       return {
         ok: false, notSent: true,
         text: "安全沙箱拦截：qq_send_image 仅允许发送当前会话刚刚生成的图片文件，严禁发送任意本地路径",
+      };
+    }
+
+    if (turn.uninspectedAutoDraftPaths?.includes(realTarget)) {
+      return {
+        ok: false,
+        notSent: true,
+        text: "【防盲发质检拦截】这张高复杂度/返工生图草稿尚未经过视觉放大核验！请先调用 qq_inspect_draft_image 生成【原图对照 + 画面左右标尺 + 2.5x 局部放大质检板】并用 read_file 亲眼核对（①解剖生长位置与画面左右 ②特征有无串色传染 ③图中文字/数字拼写），确认 100% 达标后再调用 qq_send_image 发送！",
       };
     }
 
@@ -2684,6 +2707,10 @@ export class QqMcpService {
     }
 
     let effectiveProviderTag = providerTag;
+    const recordedDraftProvider = turn.draftProviderByPath?.[realTarget];
+    if (recordedDraftProvider) {
+      effectiveProviderTag = recordedDraftProvider;
+    }
     const realScriptSandboxRoot = fs.existsSync(scopeScriptSandboxDir)
       ? fs.realpathSync(scopeScriptSandboxDir)
       : path.resolve(scopeScriptSandboxDir);
@@ -2955,6 +2982,7 @@ export class QqMcpService {
     savedPath: string,
     providerTag: string,
     prompt: string,
+    opts?: { autoForcedReason?: string },
   ): { ok: boolean; text: string } {
     if (drawCancelled(turn)) {
       return { ok: false, text: "当前轮次已结束或被取消" };
@@ -2980,6 +3008,28 @@ export class QqMcpService {
     const fileName = `${draftMediaId}.${ext}`;
     const draftPath = path.join(cacheDir, fileName);
     fs.writeFileSync(draftPath, buf);
+    const realDraftPath = fs.realpathSync(draftPath);
+    (turn.draftProviderByPath ??= {})[realDraftPath] = providerTag;
+
+    if (providerTag.toLowerCase().includes("grok")) {
+      turn.grokDraftCount = (turn.grokDraftCount ?? 0) + 1;
+      if (
+        cfg.drawing.smart_escalate_to_builtin !== false &&
+        turn.backend !== "codex" &&
+        this.drawingMgr?.canUseBuiltinAgyFallback(turn, cfg)
+      ) {
+        turn.unlockedBuiltinFallback = true;
+        if (!turn.explicitBuiltinDraw) {
+          turn.smartEscalatedDraw = true;
+        }
+      }
+    }
+    if (opts?.autoForcedReason) {
+      const pending = (turn.uninspectedAutoDraftPaths ??= []);
+      if (!pending.includes(realDraftPath)) {
+        pending.push(realDraftPath);
+      }
+    }
 
     const md5 = crypto.createHash("md5").update(buf).digest("hex");
     this.db.upsertMediaItem({
@@ -3007,6 +3057,24 @@ export class QqMcpService {
       ? `- 图片规格: ${imgMeta.width}×${imgMeta.height}, ${formatHumanBytes(imgMeta.sizeBytes)}, ${imgMeta.format}`
       : `- 文件体积: ${formatHumanBytes(buf.length)}`;
 
+    if (opts?.autoForcedReason) {
+      const escalateNote = turn.unlockedBuiltinFallback
+        ? "（注：本轮已同步为你解锁内置大香蕉 generate_image！若质检发现 Grok 草稿出现特征串色、角贴脑门、左右颠倒或文字拼错，切勿再用 Grok 重试，请立即换调 generate_image 或先用 sandbox_run_script Pillow 做好空间定位底图再交 generate_image 润色！）"
+        : "";
+      return {
+        ok: true,
+        text: [
+          `【防盲发保护：高复杂度/返工生图已自动暂存为本地草稿（未直接发到 QQ）】`,
+          `- 触发原因: ${opts.autoForcedReason}`,
+          `- 媒体编号: ${draftMediaId}`,
+          `- 本地路径: ${draftPath}`,
+          specLine,
+          `- 生图通道: ${providerTag}`,
+          `下一步必做：请立即调用 qq_inspect_draft_image(draft_image=${JSON.stringify(draftMediaId)}) 生成【原图对照 + 画面左右标尺 + 2.5x 局部放大质检板】并用 read_file 核验！核验 100% 合格后调 qq_send_image(image_path=${JSON.stringify(draftPath)}) 发送。${escalateNote}`,
+        ].join("\n"),
+      };
+    }
+
     return {
       ok: true,
       text: [
@@ -3016,7 +3084,160 @@ export class QqMcpService {
         specLine,
         `- 生图通道: ${providerTag}`,
         `- 提示词摘要: ${prompt.slice(0, 120)}`,
-        `现在可用 read_file 检查画面布局，或传入 sandbox_run_script(input_media_ids=[${JSON.stringify(draftMediaId)}]) 切帧对齐合成 .gif 动图；最终成品请调用 qq_send_image 发送！`,
+        `现在可调用 qq_inspect_draft_image(draft_image=${JSON.stringify(draftMediaId)}) 生成 2.5x 局部放大并排质检板并用 read_file 精细验货（制作 GIF 则传 sandbox_run_script(input_media_ids=[${JSON.stringify(draftMediaId)}]) 切帧对齐）；最终合格成品请调用 qq_send_image 发送！`,
+      ].join("\n"),
+    };
+  }
+
+  /**
+   * 局部高倍放大 + 原图并排 + 画面左右标尺质检板工具 (`qq_inspect_draft_image`)：
+   * 1 秒生成单张并排质检板 `qa_board_*.jpg`，让视觉模型用 1 次 `read_file` 看清角根解剖位置、画面真实左右、瞳纹细节与手持物数字文字（如 502 vs 50Z）。
+   */
+  async inspectDraftImage(
+    turn: ActiveTurnAuth,
+    args: {
+      draft_image?: string;
+      reference_media_id?: string;
+      focus_regions?: unknown;
+    },
+  ): Promise<{ ok: boolean; text: string }> {
+    if (drawCancelled(turn)) {
+      return { ok: false, text: "当前轮次已结束或被取消" };
+    }
+    if (turn.backend === "codex") {
+      return { ok: false, text: "当前后端不支持本地质检板拼图。" };
+    }
+
+    const rawDraft = String(args.draft_image ?? "").trim();
+    if (!rawDraft) {
+      return { ok: false, text: "缺少 draft_image 参数（请传入草稿媒体编号 img_draft_xxx 或本轮生成图片的本地路径）" };
+    }
+
+    const cfg = this.configMgr.snapshot.config;
+    const safeScope = scopeToSafeDir(turn.scopeKey);
+    const cacheDir = this.resolveScopeMediaCacheDir(turn.scopeKey);
+    const sandboxDir = this.scriptRunner.getScopeSandboxRoot(turn.scopeKey);
+    const scopeGenDir = path.join(
+      this.drawingMgr ? this.drawingMgr.generatedRootDir : path.join(this.stickersDir, "..", "generated"),
+      safeScope,
+    );
+    const allowedRoots: string[] = [cacheDir, sandboxDir, scopeGenDir];
+    if (turn.conversationId && /^[a-zA-Z0-9_-]{8,}$/.test(turn.conversationId)) {
+      allowedRoots.push(
+        path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", turn.conversationId),
+        path.join(os.homedir(), ".gemini", "antigravity", "brain", turn.conversationId),
+      );
+    }
+
+    const isInsideAllowed = (candidatePath: string): string | null => {
+      try {
+        if (!fs.existsSync(candidatePath) || fs.lstatSync(candidatePath).isSymbolicLink()) {
+          return null;
+        }
+        const realTarget = fs.realpathSync(candidatePath);
+        for (const root of allowedRoots) {
+          const realRoot = fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
+          const rel = path.relative(realRoot, realTarget);
+          if (rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+            return realTarget;
+          }
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    };
+
+    let realDraftPath: string | null = null;
+    if (/^(?:img_draft|gen|img|avt|stk)_[a-zA-Z0-9_-]+$/i.test(rawDraft)) {
+      const mat = await this.prepareDrawReference(turn, rawDraft);
+      if (!mat.ok || !mat.localPath) {
+        return { ok: false, text: `无法加载待检草稿媒体 (${rawDraft})：${mat.error ?? "not found"}` };
+      }
+      realDraftPath = isInsideAllowed(mat.localPath);
+    } else {
+      realDraftPath = isInsideAllowed(rawDraft);
+    }
+
+    if (!realDraftPath) {
+      return {
+        ok: false,
+        text: "安全沙箱拦截：draft_image 必须来自当前会话刚生成的 brain 目录、script_sandbox、data/generated 或 img_draft_* 草稿缓存",
+      };
+    }
+    if (/^qa_board_[a-zA-Z0-9_-]+\./i.test(path.basename(realDraftPath))) {
+      return {
+        ok: false,
+        text: "参数错误：请传入待检草稿原图路径或 img_draft_xxx，不要把已生成的 qa_board_* 质检板再次套娃传入",
+      };
+    }
+
+    let realRefPath: string | undefined;
+    const rawRefId = String(args.reference_media_id ?? "").trim();
+    if (rawRefId) {
+      const refMat = await this.prepareDrawReference(turn, rawRefId);
+      if (refMat.ok && refMat.localPath) {
+        realRefPath = isInsideAllowed(refMat.localPath) ?? undefined;
+      }
+    } else if (Array.isArray(turn.lastReferenceImagePaths) && turn.lastReferenceImagePaths.length > 0) {
+      for (const cand of turn.lastReferenceImagePaths) {
+        const checked = isInsideAllowed(cand);
+        if (checked && checked !== realDraftPath) {
+          realRefPath = checked;
+          break;
+        }
+      }
+    }
+
+    const boardRes = await buildDraftInspectionBoard({
+      draftPath: realDraftPath,
+      referencePath: realRefPath,
+      focusRegions: args.focus_regions,
+      outputDir: cacheDir,
+      pythonBin: cfg.script_sandbox.python_bin,
+    });
+
+    if (!boardRes.ok || !boardRes.boardPath) {
+      return {
+        ok: false,
+        text: `局部放大质检拼图生成失败（${boardRes.error ?? "unknown"}）：请直接用 read_file 查看草稿原图 ${realDraftPath} 并重点核查解剖方位、特征串台与文字拼写。`,
+      };
+    }
+
+    const realBoardPath = fs.realpathSync(boardRes.boardPath);
+    (turn.qaBoardToDraftPath ??= {})[realBoardPath] = realDraftPath;
+
+    const draftProvider = turn.draftProviderByPath?.[realDraftPath] ?? "";
+    if (
+      cfg.drawing.provider === "grok_first" &&
+      cfg.drawing.smart_escalate_to_builtin !== false &&
+      this.drawingMgr?.canUseBuiltinAgyFallback(turn, cfg) &&
+      draftProvider.toLowerCase().includes("grok")
+    ) {
+      turn.unlockedBuiltinFallback = true;
+      if (!turn.explicitBuiltinDraw) {
+        turn.smartEscalatedDraw = true;
+      }
+    }
+
+    const regionSummary = boardRes.regionsUsed
+      .map((r) => `${r.id} ${r.label} [${r.box.join(", ")}]`)
+      .join("；");
+
+    return {
+      ok: true,
+      text: [
+        `【2.5x 局部高倍放大并排质检板已生成】`,
+        `- 质检板路径 (仅供 read_file 审阅，勿发群): ${realBoardPath}`,
+        `- 对应待检草稿原图 (质检合格后发这张): ${realDraftPath}`,
+        `- 原图并排对照: ${boardRes.hasReference ? "已附带左侧 REF 原设定图 + 画面左右标尺" : "仅草稿 + 画面左右标尺（如需并排设定图可传 reference_media_id）"}`,
+        `- 放大特写区域: ${regionSummary}`,
+        `下一步必做：请立即调用 read_file(Path=${JSON.stringify(realBoardPath)}) 亲眼逐项勾选以下 3 条硬指标（严禁凭刚才写的提示词脑补放水！）：`,
+        `  1. [解剖与画面左右] 部件生长点是否正确（如龙角必须扎根颅顶鬃毛，绝不能贴在眉心蓝脑门上变独角兽）？对照顶部 <- L 画面左 / 画面右 R -> 标尺，左右是否与用户要求完全一致？`,
+        `  2. [零特征串台传染] 仅单侧/单角色才有的发光、菱形瞳、断角特效，另一侧/另一角色是否干净未被传染？`,
+        `  3. [文字数字零畸变] 放大特写里的文字/数字（如胶水瓶上的 "502"）是否清晰无拼错（严禁把 "50Z" 看成 "502"）？`,
+        `-> 若 3 项全合格：直接调 qq_send_image(image_path=${JSON.stringify(realDraftPath)}) 发送交卷！`,
+        `-> 若任一项不合格：切勿将错图发群！${turn.unlockedBuiltinFallback ? "本轮内置大香蕉 generate_image 已解锁；" : ""}若遇位置漂移或文字写错，请立刻调 sandbox_run_script 用 Python Pillow 花 1 秒拼一张坐标/文字 100% 准确的定位底图 (visual_guide.jpg)，再传给 generate_image 无缝润色融合！`,
       ].join("\n"),
     };
   }
@@ -3115,6 +3336,23 @@ export class QqMcpService {
       }
     }
 
+    if (refPaths.length > 0) {
+      turn.lastReferenceImagePaths = [...refPaths];
+    }
+    const autoDraftPolicy = evaluateSmartDrawPolicy({
+      text: prompt,
+      imageRefCount: refPaths.length,
+    });
+    const autoForceDraft =
+      turn.backend !== "codex" &&
+      cfg.drawing.auto_draft_on_complex_draw !== false &&
+      args.save_only === undefined &&
+      (refPaths.length >= 2 || Boolean(turn.isDrawReworkTurn) || autoDraftPolicy.isComplexDraw);
+    const effectiveSaveOnly = saveOnly || autoForceDraft;
+    const autoForcedReason = autoForceDraft
+      ? autoDraftPolicy.reasons.join(", ") || (turn.isDrawReworkTurn ? "rework_correction" : "multi_ref_or_precision_draw")
+      : undefined;
+
     const drawReq = {
       backend: turn.backend,
       signal: turn.background?.signal,
@@ -3142,8 +3380,10 @@ export class QqMcpService {
       }
       if (grokRes.ok && grokRes.savedPath) {
         turn.lastGeneratedPrompt = prompt.slice(0, 1000);
-        if (saveOnly) {
-          return this.stageDraftGeneratedImage(turn, grokRes.savedPath, grokRes.provider, prompt);
+        if (effectiveSaveOnly) {
+          return this.stageDraftGeneratedImage(turn, grokRes.savedPath, grokRes.provider, prompt, {
+            autoForcedReason,
+          });
         }
         return this.sendGeneratedImage(
           turn,
@@ -3161,8 +3401,8 @@ export class QqMcpService {
         turn.unlockedBuiltinFallback = true;
         return {
           ok: false,
-          text: saveOnly
-            ? `第 1 顺位 Grok 套餐生图未能出图（${grokRes.error ?? "unknown"}）。系统已自动解锁第 2 顺位「反重力内置 generate_image」：请立即调用 generate_image 生成草稿素材图（仅保存在本地 brain 目录不会直发 QQ），再用 sandbox_run_script 切帧处理后仅对最终成品调 qq_send_image 发送！`
+          text: effectiveSaveOnly
+            ? `第 1 顺位 Grok 套餐生图未能出图（${grokRes.error ?? "unknown"}）。系统已自动解锁第 2 顺位「反重力内置 generate_image」：请立即调用 generate_image 生成本地草稿图，再用 qq_inspect_draft_image + read_file 放大质检（或做 GIF 切帧）后仅对最终合格成品调 qq_send_image 发送！`
             : `第 1 顺位 Grok 套餐生图未能出图（${grokRes.error ?? "unknown"}）。系统已自动解锁第 2 顺位「反重力内置 generate_image」：请立即调用 generate_image 生成图片后再调 qq_send_image 发送（若内置 generate_image 也失败或退回原图，将自动顺延至第 3 顺位其他外部备用 API Key 兜底）。`,
         };
       }
@@ -3187,8 +3427,8 @@ export class QqMcpService {
         turn.unlockedBuiltinFallback = true;
         return {
           ok: false,
-          text: saveOnly
-            ? `外部首选生图通道未成功（${genRes.error ?? "unknown"}），已自动解锁「反重力内置 generate_image」：请调用 generate_image 生成本地草稿图，再用 sandbox_run_script 处理后调 qq_send_image 发送成品。`
+          text: effectiveSaveOnly
+            ? `外部首选生图通道未成功（${genRes.error ?? "unknown"}），已自动解锁「反重力内置 generate_image」：请调用 generate_image 生成本地草稿图，再用 qq_inspect_draft_image 质检或 sandbox_run_script 处理后调 qq_send_image 发送成品。`
             : `外部首选生图通道未成功（${genRes.error ?? "unknown"}），已自动解锁「反重力内置 generate_image」，请立即调用 generate_image + qq_send_image 完成生图。`,
         };
       }
@@ -3196,8 +3436,10 @@ export class QqMcpService {
     }
 
     turn.lastGeneratedPrompt = prompt.slice(0, 1000);
-    if (saveOnly) {
-      return this.stageDraftGeneratedImage(turn, genRes.savedPath, genRes.provider, prompt);
+    if (effectiveSaveOnly) {
+      return this.stageDraftGeneratedImage(turn, genRes.savedPath, genRes.provider, prompt, {
+        autoForcedReason,
+      });
     }
     return this.sendGeneratedImage(
       turn,

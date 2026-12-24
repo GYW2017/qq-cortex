@@ -128,6 +128,10 @@ poll_interval_sec = 30
 [drawing]
 enabled = true
 provider = "grok_first"
+# 按难度智能分级路由：日常简单快图优先走 Grok 套餐省配额；多图异构融合 (>=2 张)、局部不对称特征/图中精确文字、返工纠偏自动升级内置大香蕉
+smart_escalate_to_builtin = true
+# 防盲发保护：多参考图、返工纠偏或含精细方位/文字约束的生图调用 qq_draw_fallback 时自动先存本地草稿待放大质检，禁止未经核验盲发公屏
+auto_draft_on_complex_draw = true
 group_cooldown_sec = 10
 pause_group_on_stepdown = true
 disabled_groups = []
