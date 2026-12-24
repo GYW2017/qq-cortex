@@ -9,6 +9,7 @@ import {
   resolveVoiceWorkerCommand,
   transcribeLocalVoiceBytes,
 } from "./voice-transcriber.ts";
+import { SingleFlight } from "./single-flight.ts";
 
 export interface InboundMediaDescriptor {
   kind: "image" | "sticker" | "voice" | "video" | "file";
@@ -139,6 +140,20 @@ export class MediaResolver {
   private readonly directVideoMaxBytes: number;
   private readonly compressedVideoMaxBytes: number;
   private cachedFfmpegExe: string | null = null;
+  private readonly mediaFlights = new SingleFlight<string, MaterializedMediaResult>();
+  private readonly avatarFlights = new SingleFlight<
+    string,
+    {
+      ok: boolean;
+      mediaId?: string;
+      localPath?: string;
+      avatarUrl?: string;
+      ext?: string;
+      sizeBytes?: number;
+      cached?: boolean;
+      error?: string;
+    }
+  >();
 
   constructor(opts: {
     configMgr: ConfigManager;
@@ -516,8 +531,21 @@ export class MediaResolver {
     }
   }
 
-  /** Stage 1: 按需物化媒体到当前会话专属 media_cache/<safeScope>/ 并校验真实魔数与体积上限 */
+  /** Stage 1: 按需物化媒体到当前会话专属 media_cache/<safeScope>/ 并校验真实魔数与体积上限（并发请求经 SingleFlight 合并且支持独立取消） */
   async materializeMedia(
+    mediaId: string,
+    scopeKey: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MaterializedMediaResult> {
+    const flightKey = `${scopeKey}|${mediaId}`;
+    return await this.mediaFlights.run(
+      flightKey,
+      () => this.materializeMediaCore(mediaId, scopeKey),
+      opts?.signal,
+    );
+  }
+
+  private async materializeMediaCore(
     mediaId: string,
     scopeKey: string,
   ): Promise<MaterializedMediaResult> {
@@ -801,6 +829,31 @@ export class MediaResolver {
    * 校验真实图片魔数后落盘至当前会话专属 media_cache/<safeScope>/，并登记 media_id 供 read_file / 改图 / 点歌封面复用。
    */
   async materializeAvatar(opts: {
+    scopeKey: string;
+    targetKind: "user" | "group";
+    targetId: string;
+    hd?: boolean;
+    refresh?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{
+    ok: boolean;
+    mediaId?: string;
+    localPath?: string;
+    avatarUrl?: string;
+    ext?: string;
+    sizeBytes?: number;
+    cached?: boolean;
+    error?: string;
+  }> {
+    const flightKey = `${opts.scopeKey}|${opts.targetKind}|${String(opts.targetId ?? "").trim()}|${Boolean(opts.hd)}|${Boolean(opts.refresh)}`;
+    return await this.avatarFlights.run(
+      flightKey,
+      () => this.materializeAvatarCore(opts),
+      opts.signal,
+    );
+  }
+
+  private async materializeAvatarCore(opts: {
     scopeKey: string;
     targetKind: "user" | "group";
     targetId: string;

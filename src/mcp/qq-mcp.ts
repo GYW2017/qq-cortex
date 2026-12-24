@@ -15,6 +15,7 @@ import type {
 import type { RuntimeDB, StoredMessage } from "../db.ts";
 import { buildDraftInspectionBoard } from "../drawing/draft-qa-board.ts";
 import { detectValidImageBufferExt, type DrawingManager } from "../drawing/image-provider.ts";
+import { PendingDrawDeliveryStore } from "../drawing/pending-draw-delivery.ts";
 import {
   grokSearchX,
   sanitizeXHandles,
@@ -408,6 +409,7 @@ export class QqMcpService {
   private readonly xSearchGroupLastRunMs = new Map<string, number>();
   private readonly historySyncGroupLastRunMs = new Map<string, number>();
   private readonly pendingDrawings = new Map<string, PendingDrawing>();
+  readonly pendingDrawDeliveries = new PendingDrawDeliveryStore();
   private activityBus?: ActivityBus;
   private browserTasks?: BrowserTaskManager;
   private heavyTasks?: HeavyTaskManager;
@@ -2963,7 +2965,26 @@ export class QqMcpService {
 
     if (!sendRes.ok) {
       recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
-      return { ok: false, text: `图片发送未确认（请勿重试）：${sendRes.error ?? "unknown"}` };
+      let retainedHint = "";
+      if (generated && (fittedImages[0] ?? images[0])) {
+        const retained = this.pendingDrawDeliveries?.retain({
+          scopeKey: turn.scopeKey,
+          senderId: turn.triggerSenderId ?? "",
+          triggerMsgId: turn.triggerMsgId,
+          genId,
+          provider: generated.provider,
+          ext: generated.ext,
+          caption: cleanCaption,
+          imageBuffer: fittedImages[0] ?? images[0]!,
+        });
+        if (retained) {
+          retainedHint = `（成品图已暂存进 1 小时免重画补领箱 [${retained.id}]，本轮请勿盲目重发；原发起人稍后要求补发时可直接调 qq_resend_pending_image 秒级免重画补送）`;
+        }
+      }
+      return {
+        ok: false,
+        text: `图片发送未确认（请勿重试）：${sendRes.error ?? "unknown"}${retainedHint}`,
+      };
     }
 
     this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "confirmed", sendRes.messageId);
@@ -4838,5 +4859,139 @@ export class QqMcpService {
     });
 
     return { ok: res.ok, text: res.text };
+  }
+
+  forgetPendingDrawByRecalledMsg(scopeKey: string, platformMsgId: string): void {
+    this.pendingDrawDeliveries.forgetByTriggerMsg(scopeKey, platformMsgId);
+  }
+
+  /**
+   * 零算力免重画补发工具 (`qq_resend_pending_image`)：
+   * 当生图/脚本图已渲染完成但因 OneBot 超时/闪断未发出时，仅允许原请求发起人本人（或主人）在 1 小时内在同会话触发补发，
+   * 0 算力秒级直发缓存成品字节，且不重复扣减 AI 绘画群冷却。
+   */
+  async resendPendingImage(
+    turn: ActiveTurnAuth,
+    args: { pending_id?: string; caption?: string } = {},
+  ): Promise<{ ok: boolean; text: string }> {
+    const policy = evaluateLiveOutboundPolicy(this.configMgr, turn);
+    if (!policy.ok) {
+      return { ok: false, text: policy.text };
+    }
+    const cfg = policy.cfg;
+    const entry = this.pendingDrawDeliveries.findForRequester({
+      scopeKey: turn.scopeKey,
+      requesterId: turn.triggerSenderId,
+      ownerQq: cfg.bot.owner_qq,
+      pendingId: args.pending_id,
+    });
+    if (!entry) {
+      return {
+        ok: false,
+        text: "当前会话下未找到归属该发起人的待补发成品图片（可能已成功发出、已超过 1 小时有效期，或非原发起人/主人请求）",
+      };
+    }
+
+    const rawCaption =
+      typeof args.caption === "string" && args.caption.trim()
+        ? args.caption.trim()
+        : entry.caption;
+    let cleanCaption = "";
+    if (rawCaption) {
+      const effectiveCharsSent =
+        turn.ranForegroundTaskTool && (turn.upfrontAckChars ?? 0) > 0
+          ? Math.max(0, turn.outboundChars - (turn.upfrontAckChars ?? 0))
+          : turn.outboundChars;
+      const capCheck = sanitizeAndValidateOutbound(
+        [rawCaption],
+        turn.isGroup,
+        { charsSent: effectiveCharsSent, bubblesSent: turn.outboundBubbles },
+        cfg.limits.group_max_chars,
+        cfg.limits.group_max_bubbles,
+      );
+      if (!capCheck.ok) {
+        return { ok: false, text: `补发配文被护栏拦截：${capCheck.reason}` };
+      }
+      cleanCaption = capCheck.segments[0] ?? "";
+    }
+
+    const segmentIdx = nextOutboundSegmentIdx(turn);
+    if (
+      !this.db.registerOutboundAttempt(
+        turn.turnId,
+        segmentIdx,
+        turn.scopeKey,
+        `[resend_pdraw:${entry.id}]`,
+      )
+    ) {
+      return { ok: false, text: "宁漏勿重拦截：本轮该补发请求已登记，请勿重复调用" };
+    }
+
+    const obSegments: OneBotSegment[] = [];
+    const quoteId =
+      turn.isGroup &&
+      !turn.targetIsPeerBot &&
+      turn.outboundBubbles === 0 &&
+      turn.triggerMsgId &&
+      !turn.triggerMsgId.startsWith("poke_") &&
+      !this.db.isMessageRecalled(turn.scopeKey, turn.triggerMsgId)
+        ? turn.triggerMsgId
+        : "";
+    if (quoteId) {
+      obSegments.push({ type: "reply", data: { id: quoteId } });
+    }
+    if (cleanCaption) {
+      obSegments.push({ type: "text", data: { text: cleanCaption + "\n" } });
+    }
+    obSegments.push({
+      type: "image",
+      data: { file: `base64://${entry.imageBuffer.toString("base64")}`, subType: 0 },
+    });
+
+    const sendRes = turn.isGroup
+      ? await this.onebot.sendGroupSegments(turn.scopeKey.slice("group:".length), obSegments)
+      : await this.onebot.sendPrivateSegments(turn.scopeKey.slice("private:".length), obSegments);
+
+    if (!sendRes.ok) {
+      recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
+      return {
+        ok: false,
+        text: `补发图片仍未获协议端确认（成品继续保留在补领箱 [${entry.id}] 中）：${sendRes.error ?? "unknown"}`,
+      };
+    }
+
+    this.pendingDrawDeliveries.removeById(entry.id);
+    this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "confirmed", sendRes.messageId);
+    turn.outboundBubbles += 1;
+    turn.outboundChars += [...cleanCaption].length;
+    turn.pendingTaskResultAfterAck = false;
+
+    const imgTokens: string[] = [];
+    if (entry.genId) imgTokens.push(entry.genId);
+    if (quoteId) imgTokens.push(`reply:${quoteId}`);
+    this.db.insertMessage({
+      scope_key: turn.scopeKey,
+      platform_msg_id: sendRes.messageId || `self_resend_${turn.turnId}_${segmentIdx}`,
+      sender_id: cfg.bot.self_qq,
+      sender_name: cfg.bot.primary_name,
+      is_bot: 1,
+      is_self: 1,
+      raw_text: cleanCaption || "[补发AI绘画图片]",
+      rendered_text:
+        (cleanCaption ? `${cleanCaption} ` : "") +
+        `[发出AI绘画(${entry.genId || entry.id}): 免重画补发]`,
+      media_json: JSON.stringify(imgTokens),
+      ts_ms: Date.now(),
+    });
+    this.activityBus?.push({
+      kind: "outbound",
+      scopeKey: turn.scopeKey,
+      summary: `${cfg.bot.primary_name} 免重画补发暂存图片 (${entry.genId || entry.id})`,
+    });
+
+    return {
+      ok: true,
+      text: `已零算力秒级补发暂存成品图 (msg_id=${sendRes.messageId}, gen_id=${entry.genId || entry.id}, provider=${entry.provider})`,
+    };
   }
 }

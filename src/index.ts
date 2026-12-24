@@ -359,6 +359,7 @@ async function main(): Promise<void> {
   onebot.on("recall", (evt) => {
     try {
       heavyTasks?.cancelByRecalledMsg(evt.scopeKey, evt.platformMsgId);
+      qqMcp.forgetPendingDrawByRecalledMsg(evt.scopeKey, evt.platformMsgId);
     } catch (err) {
       console.warn(`[OneBot] cancelByRecalledMsg error:`, err);
     }
@@ -369,6 +370,9 @@ async function main(): Promise<void> {
       );
     });
   });
+  turnQueue.setRecallSideEffectHandler((scopeKey, platformMsgId) => {
+    qqMcp.forgetPendingDrawByRecalledMsg(scopeKey, platformMsgId);
+  });
   onebot.on("socialRequest", (evt) => {
     void qqMcp.notifyOwnerSocialRequest(evt).catch((err) => {
       console.warn(`[OneBot] Failed to notify socialRequest: ${err instanceof Error ? err.message : String(err)}`);
@@ -377,6 +381,37 @@ async function main(): Promise<void> {
 
   // 启动内部受控 IPC HTTP 服务与本地 WebUI 控制面板 (127.0.0.1:18790)
   const startedAtMs = Date.now();
+  const instanceId = crypto.randomUUID();
+  const startScriptPath = path.join(ROOT_DIR, "scripts", "start-bot-agy.ps1");
+  const allowChildSpawn =
+    typeof (process as unknown as { permission?: { has?: (s: string) => boolean } }).permission?.has ===
+    "function"
+      ? Boolean(
+          (process as unknown as { permission: { has: (s: string) => boolean } }).permission.has(
+            "child",
+          ),
+        )
+      : true;
+  let triggerGracefulRestart: (() => Promise<void>) | undefined;
+  if (process.platform === "win32" && allowChildSpawn && fs.existsSync(startScriptPath)) {
+    triggerGracefulRestart = async () => {
+      const { spawn } = await import("node:child_process");
+      const psCmd = `Start-Sleep -Milliseconds 1800; & '${startScriptPath.replace(/'/g, "''")}' -SkipTunnel -RootDir '${ROOT_DIR.replace(/'/g, "''")}'`;
+      const helper = spawn(
+        "powershell.exe",
+        ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", psCmd],
+        {
+          cwd: ROOT_DIR,
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+        },
+      );
+      helper.unref();
+      void shutdown("WEBUI_RESTART");
+    };
+  }
+
   const webUi = new WebUiController({
     rootDir: ROOT_DIR,
     memoryRoot,
@@ -396,6 +431,12 @@ async function main(): Promise<void> {
     qqMusic,
     activityBus,
     startedAtMs,
+    instanceId,
+    getInFlightExtra: () => ({
+      heavyTasks: heavyTasks ? heavyTasks.listPublicTasks().length : 0,
+      browserGameActive: browserTasks ? Boolean(browserTasks.getPublicSnapshot().active) : false,
+    }),
+    restartHandler: triggerGracefulRestart,
   });
 
   const ipcServer = http.createServer((req, res) => {
@@ -411,6 +452,7 @@ async function main(): Promise<void> {
           res.end(
             JSON.stringify({
               ok: true,
+              instanceId,
               bot: configMgr.snapshot.config.bot.primary_name,
               selfQq: configMgr.snapshot.config.bot.self_qq,
               uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),

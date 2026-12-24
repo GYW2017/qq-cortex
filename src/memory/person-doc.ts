@@ -1,5 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  parseReplyPreferencesSection,
+  rollbackRecalledMsgFromPreferences,
+  serializeReplyPreferencesSection,
+} from "./reply-preferences.ts";
 
 export interface PersonFrontmatterMeta {
   name: string;
@@ -273,13 +278,20 @@ export function buildCompactPersonWakeSummary(
 ): string {
   const filtered = filterPersonMarkdownForScope(raw, scopeKey);
   if (!filtered) return "";
-  const { meta, body } = parsePersonFrontmatter(filtered);
+  const { meta, sections, bodyPreamble } = splitLevel2Sections(filtered);
   const metaHints: string[] = [];
   if (meta.name) metaHints.push(meta.name);
   if (meta.relation) metaHints.push(`关系:${meta.relation}`);
   if (meta.aliases.length > 0) metaHints.push(`常称:${meta.aliases.slice(0, 4).join("/")}`);
 
-  const cleanBody = body
+  const nonPrefBody = [
+    bodyPreamble,
+    ...sections
+      .filter((s) => s.heading !== "回复偏好")
+      .map((s) => `## ${s.heading}\n${s.body}`),
+  ].join("\n");
+
+  const cleanBody = nonPrefBody
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(
@@ -312,11 +324,13 @@ export function extractPersonExistingForDistill(
   meta: PersonFrontmatterMeta;
   basicImpression: string;
   scopeNote: string;
+  replyPreferencesRaw: string;
 } {
   const cleanScope = scopeKey.trim().toLowerCase();
   const { meta, bodyPreamble, sections } = splitLevel2Sections(raw);
   let basicImpression = "";
   let scopeNote = "";
+  let replyPreferencesRaw = "";
   const legacyNonEmpty: string[] = [];
 
   // 保留引言里手写的关键属性行（如 "- 固定关系：..."）
@@ -333,6 +347,10 @@ export function extractPersonExistingForDistill(
       if (secScope === cleanScope) {
         scopeNote = pruneExpiredRecentTopicsInText(sec.body, nowMs);
       }
+      continue;
+    }
+    if (sec.heading === "回复偏好") {
+      replyPreferencesRaw = sec.body.trim();
       continue;
     }
     if (sec.heading === "基本印象") {
@@ -352,7 +370,7 @@ export function extractPersonExistingForDistill(
     basicImpression = [...new Set(legacyNonEmpty)].join("\n").slice(0, 800);
   }
 
-  return { meta, basicImpression, scopeNote };
+  return { meta, basicImpression, scopeNote, replyPreferencesRaw };
 }
 
 /**
@@ -368,6 +386,7 @@ export function splicePersonScopeSection(opts: {
   scopeKey: string;
   nextBasicImpression?: string | null;
   nextScopeNote?: string | null;
+  nextReplyPreferencesSection?: string | null;
 }): string {
   const cleanScope = opts.scopeKey.trim().toLowerCase();
   if (!SCOPE_KEY_RE.test(cleanScope)) {
@@ -390,7 +409,7 @@ export function splicePersonScopeSection(opts: {
     // 已蒸馏出合并后的基本印象时，清理旧版迁移留下的空壳模板小节（保留自定义非模板小节与其他群小节）
     sections = sections.filter((s) => {
       if (parseHeadingScopeKey(s.heading)) return true;
-      if (s.heading === "基本印象") return true;
+      if (s.heading === "基本印象" || s.heading === "回复偏好") return true;
       return !LEGACY_BOILERPLATE_HEADINGS.has(s.heading);
     });
     const idx = sections.findIndex((s) => s.heading === "基本印象");
@@ -398,6 +417,23 @@ export function splicePersonScopeSection(opts: {
       sections[idx]!.body = cleanBasic;
     } else {
       sections.unshift({ heading: "基本印象", body: cleanBasic });
+    }
+  }
+
+  if (opts.nextReplyPreferencesSection !== undefined) {
+    const cleanPref =
+      opts.nextReplyPreferencesSection === null ? "" : opts.nextReplyPreferencesSection.trim();
+    const prefIdx = sections.findIndex((s) => s.heading === "回复偏好");
+    if (cleanPref) {
+      if (prefIdx >= 0) {
+        sections[prefIdx]!.body = cleanPref;
+      } else {
+        const basicIdx = sections.findIndex((s) => s.heading === "基本印象");
+        const insertAt = basicIdx >= 0 ? basicIdx + 1 : 0;
+        sections.splice(insertAt, 0, { heading: "回复偏好", body: cleanPref });
+      }
+    } else if (prefIdx >= 0 && opts.nextReplyPreferencesSection === null) {
+      sections.splice(prefIdx, 1);
     }
   }
 
@@ -465,9 +501,37 @@ export async function rollbackRecalledMessageFromMemory(opts: {
     if (!fs.existsSync(absPath)) continue;
     await withMemoryPathLock(absPath, () => {
       if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) return;
-      const raw = fs.readFileSync(absPath, "utf8");
-      const lines = raw.replace(/\r\n/g, "\n").split("\n");
+      let raw = fs.readFileSync(absPath, "utf8");
       let fileChanged = false;
+
+      // 对人物卡 `## 回复偏好` 先执行结构化证据回滚：多证据 `inferred` 撤回其中 1 条后平滑降级回 `pending` 而非误删剩余合法证据
+      if (raw.includes("## 回复偏好")) {
+        const split = splitLevel2Sections(raw);
+        const prefSecIdx = split.sections.findIndex((s) => s.heading === "回复偏好");
+        if (prefSecIdx >= 0) {
+          const parsedPrefs = parseReplyPreferencesSection(split.sections[prefSecIdx]!.body);
+          const rb = rollbackRecalledMsgFromPreferences(parsedPrefs, cleanMsgId);
+          if (rb.changed) {
+            fileChanged = true;
+            removedCount += 1;
+            const serialized = serializeReplyPreferencesSection(rb.next);
+            if (serialized) {
+              split.sections[prefSecIdx]!.body = serialized;
+            } else {
+              split.sections.splice(prefSecIdx, 1);
+            }
+            const rebuilt: string[] = [];
+            if (split.frontmatterBlock) rebuilt.push(split.frontmatterBlock);
+            if (split.bodyPreamble) rebuilt.push(split.bodyPreamble);
+            for (const sec of split.sections) {
+              rebuilt.push(sec.body ? `## ${sec.heading}\n\n${sec.body}` : `## ${sec.heading}`);
+            }
+            raw = `${rebuilt.join("\n\n").trim()}\n`;
+          }
+        }
+      }
+
+      const lines = raw.replace(/\r\n/g, "\n").split("\n");
       const kept: string[] = [];
 
       for (const line of lines) {

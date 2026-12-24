@@ -19,6 +19,8 @@ import {
   buildCompactPersonWakeSummary,
   rollbackRecalledMessageFromMemory,
 } from "../memory/person-doc.ts";
+import { extractActiveReplyGuidanceFromPersonRaw } from "../memory/reply-preferences.ts";
+import { TopicThreadTracker } from "../gate/topic-thread-tracker.ts";
 import { formatAlarmRepeatLabel, parseAlarmRepeatRule } from "./alarm-timing.ts";
 import type { ParsedInboundMessage, RecallNoticeEvent } from "../qq/onebot-client.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
@@ -123,6 +125,9 @@ export class TurnQueue {
   private readonly replyExchanges = new Map<string, { count: number; lastPeerAt: number }>();
   /** scopeKey -> consecutive unaddressed P2 hot replies without any P1 direct summon */
   private readonly passiveHotStreaks = new Map<string, number>();
+  /** 按单条机器人已确认消息引用链追踪话题分支衰减与自然收尾 (windDown) */
+  readonly topicTracker = new TopicThreadTracker();
+  private recallSideEffectHandler?: (scopeKey: string, platformMsgId: string) => void;
   /** scopeKey -> last timestamp (ms) when P3 cold wake actually sent a bubble */
   private readonly coldLastSpokeMs = new Map<string, number>();
   /** scopeKey -> last timestamp (ms) when P3 cold wake peeked silently without sending */
@@ -178,6 +183,12 @@ export class TurnQueue {
 
   setHeavyTaskBannerProvider(fn: ((scopeKey: string) => string) | undefined): void {
     this.heavyTaskBannerProvider = fn;
+  }
+
+  setRecallSideEffectHandler(
+    fn: ((scopeKey: string, platformMsgId: string) => void) | undefined,
+  ): void {
+    this.recallSideEffectHandler = fn;
   }
 
   setTurnTimeoutFallbackHandler(
@@ -762,7 +773,9 @@ export class TurnQueue {
       }
     }
 
-    // 同步清理排队中归属该已撤回消息的重活分身回传与网页游戏引用
+    // 同步清理排队中归属该已撤回消息的重活分身回传、网页游戏引用、话题链锚点与待补发生图
+    this.topicTracker.forgetMessage(evt.scopeKey, evt.platformMsgId);
+    this.recallSideEffectHandler?.(evt.scopeKey, evt.platformMsgId);
     const heavyQueue = this.pendingHeavyCallbacks.get(evt.scopeKey);
     if (heavyQueue && heavyQueue.length > 0) {
       const keptHeavy = heavyQueue.filter((cb) => {
@@ -1161,6 +1174,40 @@ export class TurnQueue {
     const pinnedSet = new Set(directItems.map((x) => x.msg.platformMsgId));
     if (focusedItem) pinnedSet.add(focusedItem.msg.platformMsgId);
 
+    const humanItems = batch.items.filter((it) => !it.targetIsPeerBot);
+    const combinedUserText = humanItems
+      .map((it) => it.msg.rawText || it.msg.renderedText)
+      .filter(Boolean)
+      .join("\n");
+    const recentSelfMsgs = this.db
+      .getRecentMessages(scopeKey, 18)
+      .filter((m) => m.is_self === 1)
+      .map((m) => ({ id: m.platform_msg_id, tsMs: m.ts_ms }));
+    const explicitHumanAtOrName =
+      Boolean(humanAtItem) ||
+      directItems.some((it) => !it.replyToSelf && !it.targetIsPeerBot);
+    const hasMediaOrCard = humanItems.some(
+      (it) =>
+        (Array.isArray(it.msg.mediaIds) && it.msg.mediaIds.length > 0) ||
+        /https?:\/\/|\[(?:合并转发|分享卡片)/i.test(it.msg.renderedText),
+    );
+    const topicPlan = this.topicTracker.planTurn({
+      scopeKey,
+      isGroup: batch.isGroup,
+      explicitHumanAtOrName,
+      quotedMsgId: triggerItem.msg.replyToMsgId,
+      combinedUserText,
+      hasMediaOrCard,
+      recentSelfMsgs,
+    });
+
+    if (batch.isGroup && effectiveTier === 2 && !hasDirect && topicPlan.shouldRestClosedThread) {
+      trace.event("话题已收尾", "该话题引用链已自然收尾且无新实质问题，保持静默", {
+        status: "silent",
+      });
+      return;
+    }
+
     const prompt = this.buildWakePrompt({
       scopeKey,
       isGroup: batch.isGroup,
@@ -1179,15 +1226,11 @@ export class TurnQueue {
       newMsgIds: new Set(batch.items.map((x) => x.msg.platformMsgId)),
       pinnedIds: [...pinnedSet],
       lastSenderId: triggerItem.msg.senderId,
+      topicWindDownTurns: topicPlan.windDown ? topicPlan.turns + 1 : undefined,
     });
 
     const turnId = trace.turnId;
     const cfg = this.configMgr.snapshot.config;
-    const humanItems = batch.items.filter((it) => !it.targetIsPeerBot);
-    const combinedUserText = humanItems
-      .map((it) => it.msg.rawText || it.msg.renderedText)
-      .filter(Boolean)
-      .join("\n");
     const explicitBuiltinDraw = humanItems.some((it) =>
       prefersDirectBuiltinDraw(it.msg.rawText || it.msg.renderedText),
     );
@@ -1362,6 +1405,11 @@ export class TurnQueue {
     if (turnAuth.outboundBubbles > 0) {
       this.lastSelfReplyCache.set(scopeKey, finishedMs);
       if (batch.isGroup) {
+        const sentIds = this.db
+          .getRecentMessages(scopeKey, 6)
+          .filter((m) => m.is_self === 1 && m.ts_ms >= started - 50)
+          .map((m) => m.platform_msg_id);
+        topicPlan.noteDeliveredReplyIds(sentIds);
         if (effectiveTier === 1) {
           this.passiveHotStreaks.set(scopeKey, 0);
         } else if (effectiveTier === 2) {
@@ -1424,6 +1472,7 @@ export class TurnQueue {
     newMsgIds: Set<string>;
     pinnedIds?: string[];
     lastSenderId: string;
+    topicWindDownTurns?: number;
     alarmNote?: string;
     browserCallbackNote?: string;
     heavyCallbackNote?: string;
@@ -1461,17 +1510,27 @@ export class TurnQueue {
       const speakerPath = path.join(this.memoryRoot, "public", "people", `${opts.lastSenderId}.md`);
       if (fs.existsSync(speakerPath)) {
         try {
+          const rawSpeakerMd = fs.readFileSync(speakerPath, "utf8");
           const speakerNote = buildCompactPersonWakeSummary(
-            fs.readFileSync(speakerPath, "utf8"),
+            rawSpeakerMd,
             opts.scopeKey,
             180,
           );
           if (speakerNote) {
             snapshotParts.push(`[当前说话人(${opts.lastSenderId})印象] ${speakerNote}`);
           }
+          const replyGuidance = extractActiveReplyGuidanceFromPersonRaw(rawSpeakerMd, 150);
+          if (replyGuidance) {
+            snapshotParts.push(`[当前说话人(${opts.lastSenderId})回复偏好] ${replyGuidance}`);
+          }
         } catch {
           // ignore
         }
+      }
+      if (opts.topicWindDownTurns && opts.topicWindDownTurns >= 2 && !opts.targetIsPeerBot) {
+        snapshotParts.push(
+          `[话题自然收尾提示] 当前这支同话题引用链已连续来回 ${opts.topicWindDownTurns} 轮，本轮解答或回应完核心要点后请顺势自然收住话头，切勿再抛新话茬或顺延追问（若对方本条已无实质问题需要回答，也可直接留内心独白不发气泡）。`,
+        );
       }
       if (opts.focusedMsgId) {
         snapshotParts.push(

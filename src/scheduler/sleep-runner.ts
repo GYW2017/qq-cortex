@@ -17,6 +17,14 @@ import {
   verifySpeakerUtteranceEvidence,
   withMemoryPathLock,
 } from "../memory/person-doc.ts";
+import {
+  isValidReplyPreferenceTopic,
+  mergeReplyPreferenceUpdates,
+  parseReplyPreferencesSection,
+  REPLY_PREFERENCE_TOPICS,
+  serializeReplyPreferencesSection,
+  type ReplyPreferenceDistillInput,
+} from "../memory/reply-preferences.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
 
 interface GroupSleepDistillResult {
@@ -28,6 +36,12 @@ interface GroupSleepDistillResult {
     group_note?: string;
     recent_topic?: string;
     evidence_excerpt?: string;
+    reply_preferences?: Array<{
+      topic: string;
+      basis: "explicit" | "inferred";
+      text: string;
+      evidence_excerpt?: string;
+    }>;
     impression_markdown?: string;
   }>;
   diary_entry: string;
@@ -67,6 +81,34 @@ const GROUP_DISTILL_SCHEMA: Record<string, unknown> = {
           evidence_excerpt: {
             type: "string",
             description: "必填防幻觉依据：从【新增群聊记录】中该群友本人发言里原样摘录的一小段逐字原话（4~60字），用于核验确实是本人所说而非他人转述",
+          },
+          reply_preferences: {
+            type: "array",
+            description: "可选：该群友对机器人回复方式的偏好反馈（仅在本人明确提出要求或有清晰反馈时填写，无则省略或空数组）",
+            items: {
+              type: "object",
+              properties: {
+                topic: {
+                  type: "string",
+                  enum: [...REPLY_PREFERENCE_TOPICS],
+                  description: "回复偏好维度",
+                },
+                basis: {
+                  type: "string",
+                  enum: ["explicit", "inferred"],
+                  description: "explicit=本人明确要求（如'以后回我别铺垫直接给代码'，一次即生效）；inferred=从互动反应中推断的习惯偏好（需跨两次独立发言佐证才生效）",
+                },
+                text: {
+                  type: "string",
+                  description: "具体回复偏好描述（40字内精炼说明）",
+                },
+                evidence_excerpt: {
+                  type: "string",
+                  description: "可选：佐证该偏好的本人逐字原话片段（不填则默认复用外层 evidence_excerpt 校验）",
+                },
+              },
+              required: ["topic", "basis", "text"],
+            },
           },
         },
         required: ["qq", "display_name", "group_note", "evidence_excerpt"],
@@ -701,7 +743,41 @@ export class SleepRunner {
                   );
                 }
 
-                if (!validScopeNote && !validBasic) {
+                const verifiedPrefUpdates: ReplyPreferenceDistillInput[] = [];
+                if (Array.isArray(p.reply_preferences) && p.reply_preferences.length > 0) {
+                  for (const pref of p.reply_preferences) {
+                    if (
+                      !pref ||
+                      !isValidReplyPreferenceTopic(pref.topic) ||
+                      (pref.basis !== "explicit" && pref.basis !== "inferred") ||
+                      !String(pref.text ?? "").trim()
+                    ) {
+                      continue;
+                    }
+                    const prefExcerpt = String(pref.evidence_excerpt ?? p.evidence_excerpt ?? "").trim();
+                    const prefCheck = verifySpeakerUtteranceEvidence(speakerMsgs, prefExcerpt);
+                    if (prefCheck.ok && prefCheck.matchedMsgId) {
+                      verifiedPrefUpdates.push({
+                        topic: pref.topic,
+                        basis: pref.basis,
+                        text: String(pref.text).trim(),
+                        msgId: prefCheck.matchedMsgId,
+                      });
+                    }
+                  }
+                }
+
+                let nextReplyPreferencesSection: string | undefined;
+                if (verifiedPrefUpdates.length > 0) {
+                  const existingPrefs = parseReplyPreferencesSection(prevParts.replyPreferencesRaw);
+                  const mergedPrefs = mergeReplyPreferenceUpdates(existingPrefs, verifiedPrefUpdates);
+                  const serializedPrefs = serializeReplyPreferencesSection(mergedPrefs);
+                  if (serializedPrefs !== prevParts.replyPreferencesRaw.trim()) {
+                    nextReplyPreferencesSection = serializedPrefs;
+                  }
+                }
+
+                if (!validScopeNote && !validBasic && nextReplyPreferencesSection === undefined) {
                   return;
                 }
 
@@ -712,6 +788,7 @@ export class SleepRunner {
                   scopeKey,
                   nextBasicImpression: validBasic,
                   nextScopeNote: validScopeNote,
+                  nextReplyPreferencesSection,
                 });
                 atomicWriteUtf8(personPath, spliced);
               });

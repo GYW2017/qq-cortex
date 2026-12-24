@@ -85,6 +85,7 @@
           <span class="model-badge" id="topActiveModel">正在读取模型…</span>
           <span class="tag hidden" id="topCodexAvailability" role="status"></span>
           <span class="tag tag-warn hidden" id="topRestartNotice" role="status"></span>
+          <button type="button" class="btn btn-ghost btn-xs hidden" id="btnOpenRestartModal" title="盘点当前在途任务并平滑热重启守护进程（保持 4B 门控显存热态）">平滑重启</button>
           <label class="switch-wrap" title="关闭后机器人仅旁听归档，不向任何群或私聊发出消息">
             <input type="checkbox" id="chkGlobalOutbound" checked />
             <span class="switch-label" id="lblGlobalOutbound">全局发言已开启</span>
@@ -769,6 +770,24 @@
       <button type="button" class="img-lightbox-close" id="btnCloseLightbox" title="关闭预览 (Esc)">✕</button>
       <img id="imgLightboxTarget" src="" alt="大图预览" />
       <div id="imgLightboxCaption" class="img-lightbox-caption"></div>
+    </div>
+  </div>
+
+  <div id="restartModal" class="img-lightbox hidden" role="dialog" aria-modal="true" aria-label="平滑重启守护进程">
+    <div class="restart-modal-card">
+      <div class="card-head">
+        <span class="card-title">平滑热重启守护进程</span>
+        <span class="tag" id="lblRestartInstanceTag">instance</span>
+      </div>
+      <div class="text-sm mt-8" id="restartWorkSummary">正在读取在途任务状态…</div>
+      <div class="text-muted text-xs mt-8" id="restartHintText">
+        热重启仅重启主守护进程（:18790），本地 4B 门控模型（:18791）保持显存热态不断线；确认新实例 instanceId 上线后页面将自动刷新。
+      </div>
+      <div class="text-sm mt-12 hidden" id="restartLiveStatus" role="status"></div>
+      <div class="row-gap-8 mt-16" style="justify-content:flex-end">
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCancelRestart">取消</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnConfirmRestart">确认重启</button>
+      </div>
     </div>
   </div>
 

@@ -2,6 +2,21 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.9.0] - 2026-12-24
+
+### Added & Improved
+- **Two-Stage Evidence-Promoted Reply Preferences (`src/memory/reply-preferences.ts` / `SleepRunner` / `TurnQueue`)**:
+  - Added structured reply-preference tracking across 8 dimensions (`篇幅 | 语气 | 结构 | 举例 | 解释深度 | 互动 | 语言 | 称呼`) in `memory/public/people/<qq>.md` (`## 回复偏好`) backed by verbatim utterance evidence verification (`msg:<id>`).
+  - Explicit user requests (`explicit`) activate immediately and resist automatic downgrade, whereas implicit preferences (`inferred`) stay staged as private `pending` candidates until confirmed by `>= 2` distinct message IDs (and smoothly downgrade back to `pending` if a supporting message is recalled).
+- **Topic-Chain Interest Decay & Natural `windDown` Closure (`src/gate/topic-thread-tracker.ts` / `TurnQueue`)**:
+  - Added per-group `TopicThreadTracker` anchored on confirmed outbound bot message IDs (coalescing an upfront task acknowledgment + final result bubble into a single conversational turn), applying deterministic multi-turn decay, injecting `[话题自然收尾提示]` (`windDown`) before exhaustion, and resting closed passive P2 continuation threads while honoring explicit `@` new questions.
+- **Zero-Cost Undelivered Artwork Recovery Box (`PendingDrawDeliveryStore` / `qq_resend_pending_image`)**:
+  - When an AI artwork or sandbox image renders cleanly (`gen_*`) but OneBot upload fails or times out, the rendered bytes are retained for 1 hour (`<= 32 MiB` / `32` items) bound to `(scopeKey, senderId)` and purged on recall; the original requester (or owner) can trigger instant 0-token, 0-cooldown re-delivery via `qq_resend_pending_image`.
+- **Cancel-Isolated `SingleFlight` Concurrent Media & Avatar Deduplication (`src/qq/single-flight.ts` / `MediaResolver`)**:
+  - Deduplicated concurrent `materializeMedia` and `materializeAvatar` downloads so simultaneous lookups share a single underlying transfer, while individual caller `AbortSignal` cancellations exit immediately without aborting other active waiters unless all waiters abort.
+- **WebUI In-Flight Work Audit & Graceful Hot-Restart Panel (`WebUiController` / `/api/webui/ops/restart`)**:
+  - Added process `instanceId` and live `inFlightWork` counts (`activeScopes`, `pendingScopes`, `pendingCallbacks`, `heavyTasks`, `browserGameActive`, `codexTasks`) to `/health` and `/api/webui/overview`, plus a CSRF-protected `POST /api/webui/ops/restart` (`HTTP 202`) modal in the WebUI that audits in-flight tasks, restarts the daemon while keeping `BotAgy_Gate4B` warm on VRAM, and auto-reloads once the new `instanceId` comes online.
+
 ## [2.8.0] - 2026-12-24
 
 ### Added & Improved

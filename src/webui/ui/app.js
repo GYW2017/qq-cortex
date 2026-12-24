@@ -27,6 +27,10 @@ const state = {
   stickerPage: 1,
   stickerTotalPages: 1,
   selectedSticker: null,
+  instanceId: "",
+  canRestart: false,
+  inFlightWork: null,
+  restartBusy: false,
 };
 
 function toast(msg, isError = false) {
@@ -328,6 +332,14 @@ async function loadOverview() {
   document.getElementById("ovUptimeInfo").textContent =
     `已运行 ${fmtUptime(d.uptimeSec)} | 配置 v${d.configVersion}` +
     (tasks ? ` | 分身 排队 ${tasks.pending} · 执行 ${tasks.running} · 回送 ${tasks.delivering}` : "");
+
+  state.instanceId = d.instanceId || "";
+  state.canRestart = Boolean(d.canRestart);
+  state.inFlightWork = d.inFlightWork || null;
+  const restartBtn = document.getElementById("btnOpenRestartModal");
+  if (restartBtn) {
+    restartBtn.classList.toggle("hidden", !state.canRestart);
+  }
 
   const memTotal = Object.values(d.stats.memoryCounts || {}).reduce((a, b) => a + b, 0);
   document.getElementById("stMsgs").textContent = `${d.stats.msgs24h} / ${d.stats.totalMsgs}`;
@@ -2668,6 +2680,107 @@ document.getElementById("btnReloadExtensions")?.addEventListener("click", async 
     toast(`已热重载扩展目录（共 ${(r.extensions || []).length} 个扩展）`);
   } catch (err) {
     toast(err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Graceful Daemon Hot-Restart Modal (In-Flight Work Audit + instanceId Polling)
+// ---------------------------------------------------------------------------
+function formatInFlightWorkSummary(w) {
+  if (!w) return "当前状态：未读取到队列指标";
+  const busyItems = [
+    w.activeScopes > 0 ? `执行中主聊 ${w.activeScopes} 项` : "",
+    w.pendingScopes > 0 ? `防抖排队批次 ${w.pendingScopes} 项` : "",
+    w.pendingCallbacks > 0 ? `待回传分身回调 ${w.pendingCallbacks} 项` : "",
+    w.heavyTasks > 0 ? `运行/排队重活分身 ${w.heavyTasks} 项` : "",
+    w.codexTasks > 0 ? `Codex 异步任务 ${w.codexTasks} 项` : "",
+    w.browserGameActive ? "活跃网页游戏 1 场" : "",
+  ].filter(Boolean);
+  return busyItems.length > 0
+    ? `⚠️ 当前有在途工作：${busyItems.join("、")}（立即重启可能中断在途轮次，建议等空闲后再点确认）。`
+    : "✅ 当前所有会话与后台分身均处于空闲状态，可零损平滑热重启。";
+}
+
+async function pollUntilNewInstanceOnline(previousInstanceId) {
+  const deadline = Date.now() + 35_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 450));
+    try {
+      const resp = await fetch("/health", {
+        cache: "no-store",
+        signal: AbortSignal.timeout(2000),
+      });
+      if (!resp.ok) continue;
+      const h = await resp.json();
+      if (h && h.ok && h.instanceId && h.instanceId !== previousInstanceId) {
+        return h.instanceId;
+      }
+    } catch {
+      // Listener briefly offline while restarting
+    }
+  }
+  throw new Error("等待新实例上线超时（35 秒），请手动刷新页面或检查本地服务状态。");
+}
+
+const restartModal = document.getElementById("restartModal");
+const btnOpenRestartModal = document.getElementById("btnOpenRestartModal");
+const btnCancelRestart = document.getElementById("btnCancelRestart");
+const btnConfirmRestart = document.getElementById("btnConfirmRestart");
+
+btnOpenRestartModal?.addEventListener("click", async () => {
+  if (state.restartBusy) return;
+  try {
+    await loadOverview();
+  } catch {}
+  document.getElementById("lblRestartInstanceTag").textContent = state.instanceId
+    ? `#${state.instanceId.slice(0, 8)}`
+    : "local";
+  document.getElementById("restartWorkSummary").textContent = formatInFlightWorkSummary(
+    state.inFlightWork,
+  );
+  const liveStatus = document.getElementById("restartLiveStatus");
+  liveStatus.classList.add("hidden");
+  liveStatus.textContent = "";
+  restartModal?.classList.remove("hidden");
+});
+
+btnCancelRestart?.addEventListener("click", () => {
+  if (state.restartBusy) return;
+  restartModal?.classList.add("hidden");
+});
+
+btnConfirmRestart?.addEventListener("click", async () => {
+  if (state.restartBusy || !state.canRestart) return;
+  state.restartBusy = true;
+  btnConfirmRestart.disabled = true;
+  btnCancelRestart.disabled = true;
+  const liveStatus = document.getElementById("restartLiveStatus");
+  liveStatus.classList.remove("hidden");
+  liveStatus.textContent = "正在提交平滑重启指令…";
+  try {
+    const resp = await fetch("/api/webui/ops/restart", {
+      method: "POST",
+      headers: {
+        "X-BotAgy-Token": CSRF_TOKEN,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status !== 202 || !data.restarting || !data.instanceId) {
+      throw new Error(data.error || "服务未确认接受重启请求");
+    }
+    liveStatus.textContent = "守护进程正在重启，等待新实例上线并握手 OneBot…";
+    await pollUntilNewInstanceOnline(data.instanceId);
+    liveStatus.textContent = "新实例已就绪，正在刷新控制台…";
+    window.location.reload();
+  } catch (err) {
+    liveStatus.textContent = `重启遇到异常：${err.message}`;
+    toast(err.message, true);
+    state.restartBusy = false;
+    btnConfirmRestart.disabled = false;
+    btnCancelRestart.disabled = false;
   }
 });
 

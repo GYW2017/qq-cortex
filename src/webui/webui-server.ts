@@ -111,6 +111,15 @@ function guessImageMime(ext: string): string {
   }
 }
 
+export interface InFlightWorkSummary {
+  pendingScopes: number;
+  activeScopes: number;
+  pendingCallbacks: number;
+  heavyTasks: number;
+  browserGameActive: boolean;
+  codexTasks: number;
+}
+
 export class WebUiController {
   private readonly rootDir: string;
   private readonly memoryRoot: string;
@@ -130,6 +139,10 @@ export class WebUiController {
   private readonly qqMusic: QqMusicService;
   private readonly activityBus: ActivityBus;
   private readonly startedAtMs: number;
+  readonly instanceId: string;
+  private readonly getInFlightExtra?: () => { heavyTasks: number; browserGameActive: boolean };
+  private readonly restartHandler?: () => Promise<void> | void;
+  private restartRequested = false;
   readonly csrfToken: string;
   private readonly sseClients = new Set<http.ServerResponse>();
 
@@ -152,6 +165,9 @@ export class WebUiController {
     qqMusic?: QqMusicService;
     activityBus: ActivityBus;
     startedAtMs: number;
+    instanceId?: string;
+    getInFlightExtra?: () => { heavyTasks: number; browserGameActive: boolean };
+    restartHandler?: () => Promise<void> | void;
   }) {
     this.rootDir = path.resolve(opts.rootDir);
     this.memoryRoot = path.resolve(opts.memoryRoot);
@@ -171,6 +187,9 @@ export class WebUiController {
     this.qqMusic = opts.qqMusic ?? new QqMusicService(path.join(this.rootDir, "data", "state"));
     this.activityBus = opts.activityBus;
     this.startedAtMs = opts.startedAtMs;
+    this.instanceId = opts.instanceId ?? crypto.randomUUID();
+    this.getInFlightExtra = opts.getInFlightExtra;
+    this.restartHandler = opts.restartHandler;
     this.csrfToken = this.loadOrCreatePersistentCsrfToken();
 
     this.activityBus.on("activity", (evt: ActivityEvent) => {
@@ -375,6 +394,33 @@ export class WebUiController {
     counts.private = safeCount("private");
     counts.review_pending = safeCount("review_pending");
     return counts;
+  }
+
+  private canTriggerRestart(): boolean {
+    if (typeof this.restartHandler !== "function") return false;
+    const perm = (process as unknown as { permission?: { has?: (scope: string) => boolean } }).permission;
+    if (typeof perm?.has === "function" && !perm.has("child")) {
+      return false;
+    }
+    return true;
+  }
+
+  private collectInFlightWork(): InFlightWorkSummary {
+    const extra = this.getInFlightExtra?.() ?? { heavyTasks: 0, browserGameActive: false };
+    const codexStats = this.driver.tasks?.pool.stats();
+    const codexTasks = codexStats
+      ? Number(codexStats.pending ?? 0) +
+        Number(codexStats.running ?? 0) +
+        Number(codexStats.delivering ?? 0)
+      : 0;
+    return {
+      pendingScopes: this.turnQueue?.pendingScopeCount ?? 0,
+      activeScopes: this.turnQueue?.activeScopeCount ?? 0,
+      pendingCallbacks: this.turnQueue?.pendingCallbackCount ?? 0,
+      heavyTasks: extra.heavyTasks,
+      browserGameActive: extra.browserGameActive,
+      codexTasks,
+    };
   }
 
   // 运行中的驱动在启动时确定。保存设置后，配置与实际运行的后端可能暂时不同。
@@ -748,9 +794,14 @@ export class WebUiController {
       );
       const sessions = this.db.listAllScopeSessions();
       const alarms = this.db.listPendingAlarms();
+      const inFlightWork = this.collectInFlightWork();
 
       sendJson(res, 200, {
         ok: true,
+        instanceId: this.instanceId,
+        canRestart: this.canTriggerRestart(),
+        restarting: this.restartRequested,
+        inFlightWork,
         bot: cfg.bot,
         uptimeSec: Math.floor((now - this.startedAtMs) / 1000),
         configVersion: snap.version,
@@ -780,6 +831,7 @@ export class WebUiController {
         queue: {
           pendingScopes: this.turnQueue.pendingScopeCount,
           activeScopes: this.turnQueue.activeScopeCount,
+          pendingCallbacks: this.turnQueue.pendingCallbackCount,
           tasks: this.driver.tasks?.pool.stats(),
         },
         attention: this.turnQueue.getAttentionSnapshot(now),
@@ -1822,6 +1874,40 @@ export class WebUiController {
     if (method === "POST" && pathname === "/api/webui/ops/sync-grok") {
       await this.grokSync.forceSyncNow();
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/ops/restart") {
+      if (!this.canTriggerRestart() || !this.restartHandler) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "当前运行环境不支持从管理台自重启，请在宿主终端执行重启脚本。",
+        });
+        return;
+      }
+      const inFlightWork = this.collectInFlightWork();
+      if (!this.restartRequested) {
+        this.restartRequested = true;
+        this.activityBus.push({
+          kind: "system",
+          summary: `[控制台热重启] 已收到守护进程平滑重启请求 (instance=${this.instanceId.slice(0, 8)})`,
+        });
+        setTimeout(() => {
+          void Promise.resolve(this.restartHandler?.()).catch((err) => {
+            this.restartRequested = false;
+            console.error(
+              "[WebUI] Restart handler failed:",
+              err instanceof Error ? err.message : String(err),
+            );
+          });
+        }, 120);
+      }
+      sendJson(res, 202, {
+        ok: true,
+        restarting: true,
+        instanceId: this.instanceId,
+        inFlightWork,
+      });
       return;
     }
 

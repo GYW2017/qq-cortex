@@ -895,6 +895,24 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ["url"],
     },
   },
+  {
+    name: "qq_resend_pending_image",
+    description:
+      "【零算力免重画补领发送工具】当上一轮 AI 绘画或沙箱生成图已渲染成功、但因网络抖动或 OneBot 超时导致图片未能发出时，系统会将成品暂存 1 小时（绑定原发起人）。当原发起人（或主人）在当前会话说“刚才的图没发出来/重发一下刚才画的图”时，直接调用本工具即可 0 算力秒级补发原成品图，无需重新生图，也不扣绘图冷却！",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pending_id: {
+          type: "string",
+          description: "可选：指定待补发暂存编号（如 'pdraw_xxx' 或 'gen_xxx'；不填默认补发该发起人在当前会话最新一张未送达成品图）",
+        },
+        caption: {
+          type: "string",
+          description: "可选：随补发图片附带的一句简短说明（不填则沿用原配文）",
+        },
+      },
+    },
+  },
 ];
 
 export class DaemonMcpRouter {
@@ -1193,6 +1211,13 @@ export class DaemonMcpRouter {
         const r = await this.qqMcp.probeRemoteMcp(
           turn,
           rawArgs as Parameters<QqMcpService["probeRemoteMcp"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_resend_pending_image": {
+        const r = await this.qqMcp.resendPendingImage(
+          turn,
+          rawArgs as Parameters<QqMcpService["resendPendingImage"]>[1],
         );
         return { isError: !r.ok, text: r.text };
       }

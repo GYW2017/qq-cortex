@@ -871,6 +871,23 @@ body {
   display: none;
 }
 
+.restart-modal-card {
+  width: min(92vw, 460px);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.45);
+}
+
+.mt-8 {
+  margin-top: 8px;
+}
+
+.mt-12 {
+  margin-top: 12px;
+}
+
 .img-lightbox-inner {
   position: relative;
   max-width: min(92vw, 1100px);
