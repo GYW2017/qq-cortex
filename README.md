@@ -106,9 +106,6 @@ npm run check:privacy
 
 ## 详细文档导航
 
-- [完整功能说明书与使用手册](./docs/03-FEATURES-GUIDE.md)
-- [技术架构深度解析与安全白皮书](./docs/04-TECHNICAL-ARCHITECTURE.md)
-- [双后端（Antigravity CLI / Codex CLI）配置与运维手册](./docs/06-CODEX.md)
 - [自定义扩展插件开发指南](./extensions/README.md)
 - [版本变更日志 (CHANGELOG)](./CHANGELOG.md)
 

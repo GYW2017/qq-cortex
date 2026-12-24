@@ -14,14 +14,9 @@
 /config/persona/*
 !/config/persona/*.example.md
 
-# Local-only migration scripts and private operational logs / changelogs
+# Local-only migration scripts and local documentation directory (entire docs/ stays local-only)
 /scripts/local/
-/docs/internal/
-/docs/00-ARCHITECTURE-PLAN.md
-/docs/01-ARCHITECTURE-ISSUES.md
-/docs/02-IMPROVEMENT-PLAN.md
-/docs/05-HANDOFF-CHANGELOG-20261212.md
-/docs/07-CHANGELOG.md
+/docs/
 
 # Defensive secret & database file patterns anywhere in tree
 *.sqlite

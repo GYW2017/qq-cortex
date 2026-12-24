@@ -123,20 +123,9 @@ const FORBIDDEN_REL_PATH_PATTERNS: Array<{ label: string; test: (rel: string) =>
       /(?:^|\/)\.env(?:\..+)?$/i.test(rel),
   },
   {
-    label: "Runtime / Data / Memory / Agent-Home / Local Script directory",
+    label: "Runtime / Data / Memory / Agent-Home / Docs / Local Script directory",
     test: (rel) =>
-      /^(?:data|memory|logs|agent-home|runtime|scripts\/local|docs\/internal)\//i.test(rel),
-  },
-  {
-    label: "Internal local changelog or architecture note",
-    test: (rel) =>
-      [
-        "docs/00-ARCHITECTURE-PLAN.md",
-        "docs/01-ARCHITECTURE-ISSUES.md",
-        "docs/02-IMPROVEMENT-PLAN.md",
-        "docs/05-HANDOFF-CHANGELOG-20261212.md",
-        "docs/07-CHANGELOG.md",
-      ].includes(rel),
+      /^(?:data|memory|logs|agent-home|runtime|docs|scripts\/local)\//i.test(rel),
   },
 ];
 
@@ -169,15 +158,9 @@ function listCandidateFiles(stagedOnly: boolean): string[] {
     "memory",
     "agent-home",
     "runtime",
+    "docs",
   ]);
-  const ignoredExact = new Set([
-    "config/config.toml",
-    "docs/00-ARCHITECTURE-PLAN.md",
-    "docs/01-ARCHITECTURE-ISSUES.md",
-    "docs/02-IMPROVEMENT-PLAN.md",
-    "docs/05-HANDOFF-CHANGELOG-20261212.md",
-    "docs/07-CHANGELOG.md",
-  ]);
+  const ignoredExact = new Set(["config/config.toml"]);
 
   const results: string[] = [];
   const walk = (dir: string) => {
