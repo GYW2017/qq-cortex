@@ -2,6 +2,14 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.8.0] - 2026-12-24
+
+### Added & Improved
+- **Owner-Private Remote MCP Online Probe & Protocol Inspector (`qq_probe_mcp` / `src/mcp/remote-mcp-probe.ts`)**:
+  - Added `qq_probe_mcp` (strictly gated to `private:<owner_qq>` at both `PreToolGuard` and `QqMcpService`) to test remote MCP endpoints on demand without opening network access in `ScriptSandboxRunner` or bloating the permanent tool catalog.
+  - Supports automatic protocol negotiation across modern **Streamable HTTP** (`StreamableHTTPClientTransport`, including clean `DELETE` session teardown) and **Legacy HTTP+SSE** (`SSEClientTransport`), running `initialize` handshake timing, `tools/list` schema compliance and prompt-injection description auditing, optional `resources/list` / `prompts/list` discovery, and optional live `tools/call` verification.
+  - Enforces socket `lookup`-pinned single-pass public DNS validation (blocking loopback, LAN, CGNAT, link-local/cloud-metadata, and DNS Rebinding), strict same-origin locking across redirects and SSE `event: endpoint` callbacks (preventing cross-origin `Authorization: Bearer` leakage), `512 KiB` streaming response caps, automatic `runtime.sqlite` message masking (`[REDACTED_MCP_TOKEN]`) of temporary private-chat tokens, and `redactInternalCredentials` scrubbing in `SleepRunner.compactTranscriptForMemoryDistill`.
+
 ## [2.7.0] - 2026-12-24
 
 ### Fixed & Hardened

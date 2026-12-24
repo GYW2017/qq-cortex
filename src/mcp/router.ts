@@ -847,6 +847,54 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: "qq_probe_mcp",
+    description:
+      "【仅限主人私聊专用 · 远程 MCP 在线联调与协议合规体检工具】当主人在私聊中发来远程 HTTP/SSE MCP 服务地址（及可选的 Bearer Token / 自定义 Header），要求测试连通性、查看暴露的工具清单或试调某个远程 MCP 工具时调用。底层自带单次公网 DNS 强绑定防内网 SSRF 与同源防重定向泄漏，自动兼容 Streamable HTTP 与 Legacy SSE 双协议完成 initialize 握手 -> tools/list Schema 合规审计 -> 可选 tools/call 实调，并自动对私聊传入的 Bearer Token 执行内存即焚与本地聊天记录落库掩码脱敏。严禁在群聊或非主人会话调用，也严禁在汇报中复述原始 Token 明文。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "待联调的远程公网 MCP 服务地址（如 'https://example.com/mcp' 或 'https://example.com/sse'，严禁填 localhost 或局域网内网地址）",
+        },
+        bearer_token: {
+          type: "string",
+          description: "可选：主人私聊提供的 Authorization Bearer Token（无需加 'Bearer ' 前缀，工具会自动携带并原地脱敏，绝不落盘明文）",
+        },
+        custom_headers: {
+          type: "object",
+          description: "可选：额外自定义认证请求头键值对（如 { 'X-API-Key': '...' }）",
+        },
+        transport: {
+          type: "string",
+          enum: ["auto", "streamable_http", "sse"],
+          description: "可选：传输协议模式，默认 'auto'（自动优先探测 Streamable HTTP 并智能回退 Legacy SSE）",
+        },
+        call_tool_name: {
+          type: "string",
+          description: "可选：完成握手与 tools/list 后顺带实调验证的某个具体远程工具名",
+        },
+        call_arguments: {
+          type: "object",
+          description: "可选：传给 call_tool_name 的 JSON 入参对象（默认 {}）",
+        },
+        call_arguments_json: {
+          type: "string",
+          description: "可选：传给 call_tool_name 的 JSON 字符串格式入参（当入参结构复杂时可填字符串）",
+        },
+        use_proxy: {
+          type: "boolean",
+          description: "可选：目标服务器位于海外且直连超时时设为 true，借道已配置的本地 HTTP 代理访问（仍强制校验非内网目标）",
+        },
+        timeout_sec: {
+          type: "number",
+          description: "可选：总联调超时秒数（3 ~ 25，默认 12 秒）",
+        },
+      },
+      required: ["url"],
+    },
+  },
 ];
 
 export class DaemonMcpRouter {
@@ -1138,6 +1186,13 @@ export class DaemonMcpRouter {
         const r = this.qqMcp.listHeavyTasks(
           turn,
           rawArgs as Parameters<QqMcpService["listHeavyTasks"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_probe_mcp": {
+        const r = await this.qqMcp.probeRemoteMcp(
+          turn,
+          rawArgs as Parameters<QqMcpService["probeRemoteMcp"]>[1],
         );
         return { isError: !r.ok, text: r.text };
       }

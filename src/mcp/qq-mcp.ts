@@ -30,6 +30,11 @@ import {
 } from "../guard/pre-tool-hook.ts";
 import { CardInspector, normalizeCardTargetUrl } from "../qq/card-inspector.ts";
 import {
+  normalizeBearerToken,
+  probeRemoteMcpServer,
+  type RemoteMcpTransportMode,
+} from "./remote-mcp-probe.ts";
+import {
   formatHumanBytes,
   sanitizeSafeFileName,
   type MediaResolver,
@@ -4712,5 +4717,126 @@ export class QqMcpService {
       text: msg,
       quote_msg_id: timedOutTurn.triggerMsgId || undefined,
     });
+  }
+
+  /**
+   * 仅限主人私聊调用的远程 MCP 在线联调与协议合规体检（方案 A）：
+   * - 双层验证仅配置中的 owner_qq 私聊会话可调用；
+   * - 调用前先将当前主人私聊近期落库消息中出现的原始 Bearer Token / 自定义请求头值原地掩码为 [REDACTED_MCP_TOKEN]；
+   * - 走单次公网 DNS 强绑定 + 同源锁定完成 Streamable HTTP / Legacy SSE 握手、tools/list 体检与可选 tools/call 实调。
+   */
+  async probeRemoteMcp(
+    turn: ActiveTurnAuth,
+    args: {
+      url?: string;
+      bearer_token?: string;
+      custom_headers?: Record<string, string>;
+      transport?: RemoteMcpTransportMode;
+      call_tool_name?: string;
+      call_arguments?: Record<string, unknown>;
+      call_arguments_json?: string;
+      use_proxy?: boolean;
+      timeout_sec?: number;
+    },
+  ): Promise<{ ok: boolean; text: string }> {
+    const cfg = this.configMgr.snapshot.config;
+    const auth = isAuthorizedForOwnerPrivateOnly(
+      turn,
+      cfg,
+      "远程 MCP 在线联调探针工具 (qq_probe_mcp)",
+    );
+    if (!auth.allowed) {
+      return { ok: false, text: auth.reason! };
+    }
+
+    const rawUrl = String(args.url ?? "").trim();
+    if (!rawUrl) {
+      return { ok: false, text: "缺少待联调的远程 MCP 地址参数 url" };
+    }
+
+    const rawToken = String(args.bearer_token ?? "").trim();
+    const cleanToken = normalizeBearerToken(rawToken);
+    const customHeaders: Record<string, string> = {};
+    const secretsToScrub: string[] = [];
+    if (cleanToken) {
+      secretsToScrub.push(cleanToken);
+    }
+    if (args.custom_headers && typeof args.custom_headers === "object" && !Array.isArray(args.custom_headers)) {
+      for (const [k, v] of Object.entries(args.custom_headers)) {
+        const ks = String(k ?? "").trim();
+        const vs = String(v ?? "").trim();
+        if (ks && vs) {
+          customHeaders[ks] = vs;
+          secretsToScrub.push(vs);
+        }
+      }
+    }
+
+    // 立即将主人私聊近期落库消息中夹带的临时明文 Token 原地掩码，防止长期滞留本地 SQLite 或被睡眠蒸馏
+    if (
+      secretsToScrub.length > 0 &&
+      typeof this.db.redactSecretsInRecentScopeMessages === "function"
+    ) {
+      try {
+        this.db.redactSecretsInRecentScopeMessages(turn.scopeKey, secretsToScrub, 25);
+      } catch {
+        /* ignore optional mock db */
+      }
+    }
+
+    let parsedCallArgs: Record<string, unknown> | undefined;
+    if (typeof args.call_arguments_json === "string" && args.call_arguments_json.trim()) {
+      try {
+        const parsed = JSON.parse(args.call_arguments_json.trim());
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return { ok: false, text: "call_arguments_json 必须为 JSON 对象（例如 '{\"key\":\"val\"}'）" };
+        }
+        parsedCallArgs = parsed as Record<string, unknown>;
+      } catch (err) {
+        return {
+          ok: false,
+          text: `call_arguments_json JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    } else if (args.call_arguments && typeof args.call_arguments === "object" && !Array.isArray(args.call_arguments)) {
+      parsedCallArgs = args.call_arguments;
+    }
+
+    const transportMode: RemoteMcpTransportMode =
+      args.transport === "streamable_http" || args.transport === "sse" ? args.transport : "auto";
+    const timeoutMs =
+      typeof args.timeout_sec === "number" && Number.isFinite(args.timeout_sec)
+        ? Math.round(args.timeout_sec * 1000)
+        : 12_000;
+
+    let safeHostLabel = rawUrl.slice(0, 60);
+    try {
+      const u = new URL(rawUrl);
+      safeHostLabel = `${u.origin}${u.pathname}`;
+    } catch {
+      /* handled inside probeRemoteMcpServer */
+    }
+
+    const res = await probeRemoteMcpServer({
+      url: rawUrl,
+      bearerToken: cleanToken || undefined,
+      customHeaders: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
+      transport: transportMode,
+      callToolName: args.call_tool_name ? String(args.call_tool_name).trim() : undefined,
+      callArguments: parsedCallArgs,
+      useProxy: Boolean(args.use_proxy),
+      proxyUrl: cfg.network?.proxy_url || "",
+      timeoutMs,
+    });
+
+    this.activityBus?.push({
+      kind: "system",
+      scopeKey: turn.scopeKey,
+      summary: res.ok
+        ? `[MCP 探针] 已完成远程 MCP 联调 (${safeHostLabel}, 协议=${res.transportUsed ?? transportMode})`
+        : `[MCP 探针] 远程 MCP 联调未通过 (${safeHostLabel})`,
+    });
+
+    return { ok: res.ok, text: res.text };
   }
 }

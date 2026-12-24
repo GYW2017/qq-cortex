@@ -182,6 +182,7 @@ export const FOREGROUND_TASK_TOOLS = new Set([
   "qq_read_forward",
   "qq_prepare_music_card",
   "qq_search_music",
+  "qq_probe_mcp",
 ]);
 
 export function extractBareMcpToolName(rawName: string): string {
@@ -398,6 +399,7 @@ const OWNER_PRIVATE_ONLY_MCP_TOOLS: Record<string, string> = {
   qq_cross_group_digest: "只读跨群汇总工具 (qq_cross_group_digest)",
   qq_list_social_requests: "社交申请列表工具 (qq_list_social_requests)",
   qq_handle_social_request: "社交申请审批工具 (qq_handle_social_request)",
+  qq_probe_mcp: "远程 MCP 在线联调探针工具 (qq_probe_mcp)",
 };
 
 const PRIVATE_CHAT_ONLY_MCP_TOOLS: Record<string, string> = {

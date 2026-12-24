@@ -3,6 +3,7 @@ import path from "node:path";
 import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { RuntimeDB, ScopeSessionRow, StoredMessage } from "../db.ts";
 import { schedulingMode, type AgentDriver } from "../drivers/types.ts";
+import { redactInternalCredentials } from "../guard/outbound-guard.ts";
 import type { BackgroundResourceScheduler } from "./background-resources.ts";
 import {
   backupMemoryFilesBeforeWrite,
@@ -149,6 +150,7 @@ export function compactTranscriptForMemoryDistill(
           '[发送私聊文件: "$1" ($2)]',
         );
       }
+      body = redactInternalCredentials(body);
       return `[${t}] ${m.sender_name}(${m.sender_id})${roleTag}: ${body}`;
     })
     .join("\n");

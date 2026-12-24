@@ -565,6 +565,56 @@ export class RuntimeDB {
     }
   }
 
+  /**
+   * 主人私聊临时传入远程 MCP Bearer Token / Header 联调后，立即将当前会话近期消息落库文本中的明文密钥原地掩码为 [REDACTED_MCP_TOKEN]，
+   * 避免临时测试令牌长期滞留在本地 SQLite、WebUI 历史回显或后续睡眠蒸馏输入中。
+   */
+  redactSecretsInRecentScopeMessages(
+    scopeKey: string,
+    secrets: readonly string[],
+    lookback = 25,
+  ): number {
+    const cleanSecrets = [
+      ...new Set(secrets.map((s) => String(s ?? "").trim()).filter((s) => s.length >= 8)),
+    ].sort((a, b) => b.length - a.length);
+    if (!scopeKey || cleanSecrets.length === 0) return 0;
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, raw_text, rendered_text FROM messages WHERE scope_key = ? ORDER BY id DESC LIMIT ?`,
+      )
+      .all(scopeKey, Math.max(1, Math.min(100, Math.floor(lookback)))) as Array<{
+      id: number;
+      raw_text: string;
+      rendered_text: string;
+    }>;
+
+    let updated = 0;
+    const upd = this.db.prepare(
+      `UPDATE messages SET raw_text = ?, rendered_text = ? WHERE id = ?`,
+    );
+    for (const row of rows) {
+      let nextRaw = String(row.raw_text ?? "");
+      let nextRendered = String(row.rendered_text ?? "");
+      let changed = false;
+      for (const sec of cleanSecrets) {
+        if (nextRaw.includes(sec)) {
+          nextRaw = nextRaw.split(sec).join("[REDACTED_MCP_TOKEN]");
+          changed = true;
+        }
+        if (nextRendered.includes(sec)) {
+          nextRendered = nextRendered.split(sec).join("[REDACTED_MCP_TOKEN]");
+          changed = true;
+        }
+      }
+      if (changed) {
+        upd.run(nextRaw, nextRendered, row.id);
+        updated += 1;
+      }
+    }
+    return updated;
+  }
+
   countMessagesSince(scopeKey: string, sinceMs: number): number {
     const row = this.db
       .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE scope_key = ? AND is_recalled = 0 AND ts_ms >= ?`)

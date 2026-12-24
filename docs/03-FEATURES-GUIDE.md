@@ -1,6 +1,6 @@
-# `qq-cortex`（v2.7.0）完整功能说明书与使用手册
+# `qq-cortex`（v2.8.0）完整功能说明书与使用手册
 
-> **版本状态**：`v2.7.0` 正式开源版  
+> **版本状态**：`v2.8.0` 正式开源版  
 > **示例机器人名称**：**小助手**（可在 `config/config.toml` 中自定义名称、别称与专属人设卡）  
 > **示例绑定账号**：机器人 QQ `100000002` ｜ 主人 QQ `100000001`（部署时替换为真实账号）  
 > **本地控制台**：`http://127.0.0.1:18790/`
@@ -44,6 +44,7 @@
 | **戳一戳互动** | 感知群友双击头像“戳了戳机器人”，也可主动回戳群友 (`qq_poke`) | 强制校验目标属于当前私聊对象或当前群成员，禁止戳同群其他机器人；独立负序号账本防连戳且不占用文本气泡序号 |
 | **受控无网脚本沙箱 (`sandbox_run_script`)** | 按群友需求现场编写并运行 Python / TypeScript / JavaScript 脚本（数据统计、图表渲染、`pypdf` PDF 生成/拆分/提取、**群视频与卡片视频 `PyAV` 按秒抠帧截图 + Pillow 画圈标注**、GIF 合成） | 零网络（含 `PyAV` C 层协议锁死与零执行能力受控 `subprocess` 惰性桩，仅喂受控只读文件流）、环境变量脱敏、**宿主机硬件与网卡信息全虚拟化脱敏**（`node:os` / `platform` 统一返回虚拟 `2` 核 `"Sandbox Virtual CPU"` 与 `1 GiB` 配额，防探针套话泄露真机配置）、解码帧数与 1GB 内存 / 64MB 实时磁盘配额、并发信号量与弹出式零特权栈帧隔离；支持 `script_sandbox.access_mode`（`"all"` 或 `"owner_only"`） |
 | **私聊文件修改回传 (`qq_prepare_file` / `qq_send_private_file`)** | 私聊接收用户发送的文本、代码、Excel (`.xlsx`) 或 Word (`.docx`) 文件，按对话需求修改后直接发还成品文件 | 严格按 `private:<QQ>` 会话目录隔离、动态上传超时，发送前对高达 24MB 文件执行 `256KB` 流式分块私钥/凭据防泄漏扫描 |
+| **主人私聊远程 MCP 在线联调探针 (`qq_probe_mcp`)** | 主人在私聊发来待测远程 HTTP/SSE MCP 地址与可选 Bearer Token，一键跑完 `initialize` 握手、`tools/list` Schema 合规与注入体检及指定 `tools/call` 实调 | 严格双层锁定 `private:<owner_qq>` 主人私聊专用；单次公网 DNS 强绑定防内网 SSRF + 同源防 SSE `endpoint` 跨源窃取 Token，且私聊临时 Token 自动从本地 SQLite 聊天表与睡眠蒸馏输入中原地掩码脱敏 |
 | **实时联网与 X 动态搜索** | `search_web` 查网页事实，`qq_search_x` 走本机 Grok CLI 查 X (Twitter) 实时动态 | 群聊单轮搜索次数受 `group_max_web_search_per_turn` 原子限制，参数经凭据/私网脱敏门禁过滤 |
 | **AI 绘画、智能画师质检闭环与 GIF 动图工坊** | 1. **按难度智能分级路由 (`smart_escalate_to_builtin`)**：日常简单生图/单图换风格默认走 Grok CLI 套餐省配额；遇到多图异构融合（`>= 2` 张）、左右不对称局部特征、图中精确文字数字、群友反馈返工纠偏或首版 Grok 草稿质检未过时，自动升档解锁内置大香蕉 `generate_image`（返工分身自动继承大香蕉通道）<br>2. **防盲发与 2.5x 局部高倍放大质检 (`qq_inspect_draft_image`)**：复杂/返工生图自动转为草稿暂存，1 秒生成「原设定图并排 + `Viewer L/R` 画面左右标尺 + 关键部位 2.5x 高清放大特写」单张质检板打破缩略图幻觉，支持 Pillow 空间定位垫图（Visual Guide）+ 大香蕉润色锁死坐标，100% 合格后再发群（兼容本地 Forge/ComfyUI `qq_draw_local`） | 严格锁定当轮会话沙箱目录并拦截误发 `qa_board_*` 内部质检板；支持群冷却与 `strict_sfw_groups`（如 `200000001`）全年龄提示词过滤；作品自动归档至 WebUI 画廊 |
 | **后台重活分身 (`qq_dispatch_task`)** | 高清大图切块细读、50+ 帧 GIF 拆解重绘合成、多图精修、多轮交叉深搜、漫游历史汇总、私聊大文件修改一键转交独立后台分身排队执行，主对话零阻塞继续水群 | SQLite `heavy_task_ledger` 持久化追踪（单步空闲 `150s` / 总上限 `540s` 精准区分诊断并附带被拒工具原因、暂存原图 `20MB` 护栏），支持 `qq_list_tasks` 查进度、`resume_task_id` 续接与撤回联动取消 |

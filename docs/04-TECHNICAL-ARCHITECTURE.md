@@ -1,4 +1,4 @@
-# `qq-cortex`（v2.7.0）技术架构深度解析与安全白皮书
+# `qq-cortex`（v2.8.0）技术架构深度解析与安全白皮书
 
 > **核心技术栈**：Node.js `>= 24.5.0` LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
 
@@ -152,7 +152,7 @@ qq-cortex/
 │   ├── extensions/registry.ts            # 本地声明式自定义工具扩展加载器
 │   ├── gate/                             # L1 HardGuard 硬门控、L2 Local4BGate (logprobs+JSON) 与群话题追踪
 │   ├── guard/                            # PreToolGuard 路径牢笼与 OutboundGuard 出站护栏
-│   ├── mcp/                              # router / qq-mcp / memory-mcp / life-mcp 同进程工具实现
+│   ├── mcp/                              # router / qq-mcp / remote-mcp-probe / memory-mcp / life-mcp 同进程工具实现
 │   ├── memory/                           # person-doc 原话核验/话题衰减/撤回回滚与 memory-hygiene 流水巡检
 │   ├── qq/                               # OneBotClient / MediaResolver / GifMotionSheet / VoiceTranscriber / CardInspector / QqMusicService
 │   ├── sandbox/script-runner.ts          # 零外网、资源配额与零特权栈帧隔离的 Python/Node 沙箱执行器
@@ -161,5 +161,5 @@ qq-cortex/
 │   └── webui/                            # ActivityBus / TurnReviewStore / WebUiController / 单页前端 UI
 ├── extensions/                           # 自定义扩展工具插件目录
 ├── scripts/                              # 服务启停、离线语音/yt-dlp 安装、零明文隐私门禁与双平台 CI 模板
-└── test/                                 # 42 个核心安全边界、门控、分身、撤回与投递回执对账、沙箱硬件虚拟化与智能画师质检测试套件 (239+ 用例)
+└── test/                                 # 43 个核心安全边界、门控、分身、撤回与投递回执对账、远程MCP探针、沙箱硬件虚拟化与智能画师质检测试套件 (242+ 用例)
 ```
