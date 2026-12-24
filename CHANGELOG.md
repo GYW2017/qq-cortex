@@ -14,6 +14,8 @@ All notable changes to **qq-cortex** are documented in this file.
   - Added cursor-bounded keyword search (`GET /api/webui/chats/messages?q=...` scanning `2000`-row windows with lossless `nextBeforeId` continuation and signed CDN URL scrubbing) to the WebUI chat history toolbar, plus optional `[storage] message_retention_days` (`0` = keep forever by default; when `> 0`, prunes only already-distilled or recalled expired rows in `LIMIT 256` non-blocking micro-batches).
 - **Plug-in Native QQ Voice Bubble Replies with Seamless Text Fallback (`VoiceSynthesizer` / `qq_send_voice`)**:
   - Added optional `[tts]` integration (`openai_compatible` and `qwen3_tts` `/v1/audio/speech` endpoints with single-slot GPU serialization, magic-byte audio verification, and `8 MiB` stream bounds). `qq_send_voice` stays completely hidden when `tts.enabled = false`, guards against hallucinated "missing Sound/voice plugin" excuses when enabled, and automatically falls back to delivering the spoken line as a normal text bubble whenever TTS is offline or OneBot definitively rejects the audio upload.
+- **Windows Scheduled Task In-Place WebUI Hot-Restart Hardening (`scripts/run-service.ps1` / `src/index.ts`)**:
+  - Added exit-code `75` / `restart.requested` in-place supervisor respawning in `run-service.ps1` plus a WMI `Win32_Process.Create` job-object-escaped watchdog fallback for standalone console launches so `POST /api/webui/ops/restart` rotates `instanceId` reliably without Task Scheduler job teardown.
 
 ## [2.9.0] - 2026-12-24
 

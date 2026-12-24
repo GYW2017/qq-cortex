@@ -59,12 +59,26 @@ switch ($Service) {
             $env:NODE_USE_ENV_PROXY = "1"
             $nodeArgs = "--use-env-proxy `"$entryTs`""
         }
-        $p = Start-Process -FilePath $nodeExe `
-            -ArgumentList $nodeArgs `
-            -WorkingDirectory $RootDir `
-            -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
-        Set-Content -Path $pidFile -Value $p.Id -Encoding ASCII
-        $p.WaitForExit()
-        exit $p.ExitCode
+        $restartFlagFile = Join-Path $StateDir "restart.requested"
+        $exitCode = 0
+        do {
+            $restartRequested = $false
+            if (Test-Path $restartFlagFile) {
+                Remove-Item -Force $restartFlagFile -ErrorAction SilentlyContinue
+            }
+            $p = Start-Process -FilePath $nodeExe `
+                -ArgumentList $nodeArgs `
+                -WorkingDirectory $RootDir `
+                -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
+            Set-Content -Path $pidFile -Value $p.Id -Encoding ASCII
+            $p.WaitForExit()
+            $exitCode = $p.ExitCode
+            if ($exitCode -eq 75 -or (Test-Path $restartFlagFile)) {
+                Remove-Item -Force $restartFlagFile -ErrorAction SilentlyContinue
+                $restartRequested = $true
+                Start-Sleep -Milliseconds 500
+            }
+        } while ($restartRequested)
+        exit $exitCode
     }
 }

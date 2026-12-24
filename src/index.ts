@@ -394,12 +394,31 @@ async function main(): Promise<void> {
       : true;
   let triggerGracefulRestart: (() => Promise<void>) | undefined;
   if (process.platform === "win32" && allowChildSpawn && fs.existsSync(startScriptPath)) {
+    const restartFlagPath = path.join(stateDir, "restart.requested");
     triggerGracefulRestart = async () => {
+      try {
+        fs.mkdirSync(stateDir, { recursive: true });
+        fs.writeFileSync(restartFlagPath, String(Date.now()), "utf8");
+      } catch {
+        // ignore marker write failure; WMI fallback below still recovers
+      }
       const { spawn } = await import("node:child_process");
-      const psCmd = `Start-Sleep -Milliseconds 1800; & '${startScriptPath.replace(/'/g, "''")}' -SkipTunnel -RootDir '${ROOT_DIR.replace(/'/g, "''")}'`;
+      const oldPid = process.pid;
+      const safeScript = startScriptPath.replace(/'/g, "''");
+      const safeRoot = ROOT_DIR.replace(/'/g, "''");
+      // 通过 Win32_Process.Create 脱离计划任务 Job Object，待旧 PID 退出且 2.5s 后若服务壳未就地拉起则兜底执行 start-bot-agy.ps1
+      const innerWatchdog =
+        `for ($i = 0; $i -lt 40; $i++) { if (-not (Get-Process -Id ${oldPid} -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 300 }; ` +
+        `Start-Sleep -Milliseconds 2200; ` +
+        `if (-not (Get-NetTCPConnection -State Listen -LocalPort ${ipcPort} -ErrorAction SilentlyContinue)) { ` +
+        `& '${safeScript}' -SkipTunnel -RootDir '${safeRoot}' }`;
+      const encodedInner = Buffer.from(innerWatchdog, "utf16le").toString("base64");
+      const launcherCmd =
+        `$cmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand ${encodedInner}'; ` +
+        `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd } | Out-Null`;
       const helper = spawn(
         "powershell.exe",
-        ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", psCmd],
+        ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", launcherCmd],
         {
           cwd: ROOT_DIR,
           detached: true,
@@ -408,7 +427,9 @@ async function main(): Promise<void> {
         },
       );
       helper.unref();
-      void shutdown("WEBUI_RESTART");
+      setTimeout(() => {
+        void shutdown("WEBUI_RESTART", 75);
+      }, 350);
     };
   }
 
@@ -696,18 +717,18 @@ async function main(): Promise<void> {
       console.warn(`[BotAgy_Daemon] Shutdown step "${label}" error:`, err instanceof Error ? err.message : String(err));
     }
   };
-  const shutdown = async (signal: string) => {
+  const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) {
       console.warn(`[BotAgy_Daemon] Received second ${signal} during shutdown; forcing immediate exit.`);
       releaseLock();
-      process.exit(1);
+      process.exit(exitCode || 1);
     }
     shuttingDown = true;
     console.log(`[BotAgy_Daemon] Caught ${signal}, shutting down cleanly...`);
     const forceTimer = setTimeout(() => {
       console.warn("[BotAgy_Daemon] Shutdown exceeded 10s deadline; forcing exit.");
       releaseLock();
-      process.exit(1);
+      process.exit(exitCode || 1);
     }, 10_000);
     forceTimer.unref();
 
@@ -726,7 +747,7 @@ async function main(): Promise<void> {
     await runSafeCleanup("db.close", () => db.close());
     releaseLock();
     clearTimeout(forceTimer);
-    process.exit(0);
+    process.exit(exitCode);
   };
 
   process.on("SIGINT", () => void shutdown("SIGINT"));
