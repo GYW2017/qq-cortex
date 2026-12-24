@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.6.1] - 2026-12-24
+
+### Added & Improved
+- **Host Hardware Privacy Policy & Sandbox Hardware Probe Virtualization (`ScriptSandboxRunner` / `DaemonMcpRouter` / Persona Templates)**:
+  - Removed hardcoded hardware model mentions from `qq_draw_local` tool descriptions and added explicit host-hardware confidentiality rules to `agent.example.md` and `heavy-worker` so models never disclose, guess, or fabricate host CPU/GPU/RAM/VRAM specifications while still helping users evaluate external PC builds normally.
+  - Virtualized host hardware and system-identity APIs inside `ScriptSandboxRunner` for both Node.js (`NODE_LOCKDOWN_CJS` + `Module.syncBuiltinESMExports()` covering both CJS and ESM `node:os`: `cpus()`, `availableParallelism()`, `totalmem()`, `freemem()`, `hostname()`, `networkInterfaces()`, `userInfo()`, `version()`, `release()`, and `process.constrainedMemory`/`availableMemory`) and Python (`PYTHON_BOOTSTRAP_PY`: `os.cpu_count()`, `os.sched_getaffinity()`, `platform.uname()`, `platform._Processor`, `platform.processor()`, `platform.node()`, `platform.version()`, `platform.release()`, `platform.win32_ver()`, plus import blocks for `psutil`, `pynvml`, `cpuinfo`, `GPUtil`, and `wmi`), returning fixed `2`-core `"Sandbox Virtual CPU"` / `1 GiB` virtual sandbox placeholders even under prompt-injection probe scripts.
+
 ## [2.6.0] - 2026-12-24
 
 ### Added & Improved

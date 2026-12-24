@@ -147,7 +147,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_draw_local",
     description:
-      "【路线 B 本地显卡生图接口】仅当系统配置切换至本地生图引擎 (local_sdwebui / local_openai / local_comfyui) 时调用：传入英文/精细提示词由本机 RTX 4090 生成图片并自动发送到当前 QQ 窗口。默认路线 A 下请用 generate_image + qq_send_image。",
+      "【路线 B 本地生图接口】仅当系统配置切换至本地生图引擎 (local_sdwebui / local_openai / local_comfyui) 时调用：传入精细提示词由本地绘图引擎服务生成图片并自动发送到当前 QQ 窗口。默认路线 A 下请勿调用本工具。",
     inputSchema: {
       type: "object",
       properties: {

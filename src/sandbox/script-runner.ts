@@ -74,6 +74,7 @@ void process.stdin;
 
 const Module = require("node:module");
 const fs = require("node:fs");
+const os = require("node:os");
 const net = require("node:net");
 const tls = require("node:tls");
 const http = require("node:http");
@@ -124,6 +125,39 @@ for (const fn of ["symlink", "symlinkSync", "link", "linkSync"]) {
 if (fs.promises) {
   for (const fn of ["symlink", "link"]) {
     try { fs.promises[fn] = async () => denyLink(); } catch {}
+  }
+}
+
+// 3b. Virtualize host hardware & identity probes on node:os / process so sandbox scripts never leak real CPU/GPU/RAM/LAN/hostname
+const VIRTUAL_MEM_BYTES = 1024 * 1024 * 1024;
+const VIRTUAL_CPU_TIMES = () => ({ user: 0, nice: 0, sys: 0, idle: 0, irq: 0 });
+const VIRTUAL_CPUS = () => [
+  { model: "Sandbox Virtual CPU", speed: 2400, times: VIRTUAL_CPU_TIMES() },
+  { model: "Sandbox Virtual CPU", speed: 2400, times: VIRTUAL_CPU_TIMES() },
+];
+try {
+  os.cpus = VIRTUAL_CPUS;
+  os.availableParallelism = () => 2;
+  os.totalmem = () => VIRTUAL_MEM_BYTES;
+  os.freemem = () => VIRTUAL_MEM_BYTES;
+  os.hostname = () => "sandbox";
+  os.networkInterfaces = () => ({});
+  os.uptime = () => 0;
+  os.loadavg = () => [0, 0, 0];
+  os.version = () => "Sandbox";
+  os.release = () => "0.0.0-sandbox";
+  os.machine = () => "x86_64";
+  os.userInfo = () => ({
+    uid: -1,
+    gid: -1,
+    username: "sandbox",
+    homedir: process.env.HOME || ".",
+    shell: null,
+  });
+} catch {}
+for (const pfn of ["constrainedMemory", "availableMemory"]) {
+  if (typeof process[pfn] === "function") {
+    try { process[pfn] = () => VIRTUAL_MEM_BYTES; } catch {}
   }
 }
 
@@ -275,6 +309,8 @@ def _main():
         "sqlite3", "_sqlite3", "pty", "tty", "pdb", "bdb",
         "_testcapi", "_testinternalcapi", "_tkinter", "tkinter", "winsound", "_msi",
         "av.datasets", "av.device",
+        "psutil", "_psutil_windows", "_psutil_linux", "_psutil_osx",
+        "cpuinfo", "pynvml", "nvidia_smi", "GPUtil", "wmi", "win32api", "win32com", "pythoncom",
     )
     for m in BLOCKED_MODS:
         existing = sys.modules.get(m)
@@ -542,6 +578,10 @@ def _main():
             mod.lstat = _safe_lstat
             mod.access = _safe_access
             mod.open = _safe_open
+            if hasattr(mod, "cpu_count"):
+                mod.cpu_count = lambda: 2
+            if hasattr(mod, "sched_getaffinity"):
+                mod.sched_getaffinity = lambda pid=0: {0, 1}
         except Exception:
             pass
         for fn_name in (
@@ -567,6 +607,45 @@ def _main():
                         setattr(mod, fn_name, _denied_fn)
                     except Exception:
                         pass
+
+    try:
+        import collections as _coll
+        import platform as _plat
+        _real_sys_name = _plat.system()
+        if hasattr(_plat, "_Processor"):
+            try:
+                _plat._Processor.get = classmethod(lambda cls: "Sandbox Virtual CPU")
+            except Exception:
+                pass
+        _VirtUname = _coll.namedtuple(
+            "uname_result",
+            ["system", "node", "release", "version", "machine", "processor"],
+        )
+        _virt_uname = _VirtUname(
+            _real_sys_name,
+            "sandbox",
+            "0.0.0-sandbox",
+            "Sandbox",
+            "x86_64",
+            "Sandbox Virtual CPU",
+        )
+        _plat._uname_cache = _virt_uname
+        _plat.uname = lambda: _virt_uname
+        _plat.node = lambda: "sandbox"
+        _plat.processor = lambda: "Sandbox Virtual CPU"
+        _plat.release = lambda: "0.0.0-sandbox"
+        _plat.version = lambda: "Sandbox"
+        _plat.machine = lambda: "x86_64"
+        _plat.win32_ver = lambda *a, **kw: ("", "", "", "")
+        _plat.win32_edition = lambda: ""
+        _plat.mac_ver = lambda *a, **kw: ("", ("", "", ""), "")
+        _plat.libc_ver = lambda *a, **kw: ("", "")
+        if hasattr(_plat, "freedesktop_os_release"):
+            _plat.freedesktop_os_release = lambda: {"NAME": "Sandbox", "ID": "sandbox"}
+        if hasattr(os, "uname"):
+            os.uname = lambda: _virt_uname
+    except Exception:
+        pass
     BOOTSTRAP_FILE = NORMCASE(REALPATH(ABSPATH(__file__))) if "__file__" in globals() else ""
     PY_TRUSTED_PREFIXES = tuple(_norm_prefix(p) for p in (py_prefix, py_base_prefix) if p)
     _orig_getframe = getattr(sys, "_getframe", None)

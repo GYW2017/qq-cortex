@@ -1148,7 +1148,7 @@ test("8. AI Drawing Route A sandbox jail, owner cooldown exemption, SFW guard & 
     );
     const localDrawRes = await qqMcp.drawWithLocalEngine(ownerInGrpTurn, {
       prompt: "masterpiece neon dragon",
-      caption: "本地4090出图",
+      caption: "本地引擎出图",
     });
     assert.equal(localDrawRes.ok, true);
     assert.equal(sentGroupMsgs.length, 2);

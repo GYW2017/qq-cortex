@@ -3452,7 +3452,7 @@ export class QqMcpService {
     );
   }
 
-  /** 路线 B 预留工具：调用本机 RTX 4090 本地生图服务 (SD WebUI Forge / OpenAI 兼容 / ComfyUI) 并一键发送 */
+  /** 路线 B 预留工具：调用本地绘图引擎服务 (SD WebUI Forge / OpenAI 兼容 / ComfyUI) 并一键发送 */
   async drawWithLocalEngine(
     turn: ActiveTurnAuth,
     args: {
