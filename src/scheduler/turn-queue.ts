@@ -14,6 +14,7 @@ import {
   buildCompactPersonWakeSummary,
   rollbackRecalledMessageFromMemory,
 } from "../memory/person-doc.ts";
+import { formatAlarmRepeatLabel, parseAlarmRepeatRule } from "./alarm-timing.ts";
 import type { ParsedInboundMessage, RecallNoticeEvent } from "../qq/onebot-client.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
 
@@ -1792,6 +1793,10 @@ export class TurnQueue {
         try {
           const isGroup = alarm.scope_key.startsWith("group:");
           const groupId = isGroup ? alarm.scope_key.slice("group:".length) : "";
+          const repeatRule = parseAlarmRepeatRule(alarm.repeat_rule);
+          const repeatPrefix = repeatRule ? `[周期闹钟 · ${formatAlarmRepeatLabel(repeatRule)}] ` : "";
+          const creatorSuffix =
+            isGroup && alarm.creator_id ? `（设定人 QQ: ${alarm.creator_id}）` : "";
           const prompt = this.buildWakePrompt({
             scopeKey: alarm.scope_key,
             isGroup,
@@ -1801,8 +1806,8 @@ export class TurnQueue {
             triggeredByHumanAt: false,
             targetIsPeerBot: false,
             newMsgIds: new Set(),
-            lastSenderId: "",
-            alarmNote: alarm.note,
+            lastSenderId: alarm.creator_id || "",
+            alarmNote: `${repeatPrefix}${alarm.note}${creatorSuffix}`,
           });
           const turnId = `almturn_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
           turnAuth = {
@@ -1812,6 +1817,7 @@ export class TurnQueue {
             conversationId: "",
             isGroup,
             triggerMsgId: "",
+            triggerSenderId: alarm.creator_id || undefined,
             triggeredByHumanAt: false,
             targetIsPeerBot: false,
             webSearchCount: 0,

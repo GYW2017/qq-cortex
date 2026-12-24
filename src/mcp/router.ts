@@ -527,20 +527,65 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "life_set_alarm",
-    description: "为当前会话设定定时提醒闹钟（到期后自动在当前群或私聊把你拍醒履约）。",
+    description:
+      "为当前会话设定单次或周期性定时提醒/定时任务闹钟（到期后自动在当前群或私聊把你拍醒履约；若提醒内容需要届时联网查证再汇报，到点唤醒时你也可调用搜索工具后告知结果）。支持单次（delay_minutes / fire_at_iso / time_of_day）、每天定时（repeat='daily' + time_of_day）、每周指定星期（repeat='weekly' + time_of_day + weekdays，如工作日 [1,2,3,4,5]）及固定分钟间隔（repeat='interval' + every_minutes>=15）。系统内置凌晨 00:00~05:59 熬夜党“明早/明天早上”自动纠偏保护。",
     inputSchema: {
       type: "object",
       properties: {
-        delay_minutes: { type: "number", description: "多少分钟后触发（与 fire_at_iso 二选一）" },
-        fire_at_iso: { type: "string", description: "ISO8601 触发时间字符串（如 '2026-12-11T20:00:00+08:00'）" },
-        note: { type: "string", description: "到期时的提醒事项说明" },
+        delay_minutes: { type: "number", description: "单次相对延迟分钟数（多少分钟后触发）" },
+        fire_at_iso: { type: "string", description: "单次 ISO8601 触发时间字符串（如 '2026-12-24T08:00:00+08:00'）" },
+        time_of_day: { type: "string", description: "北京时间时刻 'HH:mm'（如 '08:00' 或 '21:30'；用于 daily / weekly 周期闹钟或当天/次日单次时刻）" },
+        repeat: {
+          type: "string",
+          enum: ["once", "daily", "weekly", "interval"],
+          description: "可选：重复模式，'once' 单次（默认）、'daily' 每天、'weekly' 每周指定星期、'interval' 固定分钟间隔",
+        },
+        weekdays: {
+          type: "array",
+          items: { type: "integer" },
+          description: "可选：repeat='weekly' 时必填，1~7 分别代表周一至周日（如工作日填 [1,2,3,4,5]）",
+        },
+        every_minutes: {
+          type: "integer",
+          description: "可选：repeat='interval' 时必填，每隔多少分钟触发一次（15~10080）",
+        },
+        note: { type: "string", description: "到期时的提醒事项或待执行任务说明" },
       },
       required: ["note"],
     },
   },
   {
+    name: "life_update_alarm",
+    description: "修改当前会话下已存在的待触发闹钟（可单独修改触发时间、重复周期或提醒内容 note，无需先取消再重建；群聊中仅创建者本人或主人可修改）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        alarm_id: { type: "string", description: "要修改的闹钟编号 alm_xxx（可先调 life_list_alarms 查看）" },
+        delay_minutes: { type: "number", description: "可选：改为多少分钟后单次触发" },
+        fire_at_iso: { type: "string", description: "可选：改为指定单次 ISO8601 时间" },
+        time_of_day: { type: "string", description: "可选：修改北京时间时刻 'HH:mm'" },
+        repeat: {
+          type: "string",
+          enum: ["once", "daily", "weekly", "interval"],
+          description: "可选：修改重复模式",
+        },
+        weekdays: {
+          type: "array",
+          items: { type: "integer" },
+          description: "可选：repeat='weekly' 时的星期列表 (1~7)",
+        },
+        every_minutes: {
+          type: "integer",
+          description: "可选：repeat='interval' 时的间隔分钟数 (15~10080)",
+        },
+        note: { type: "string", description: "可选：修改后的提醒事项说明" },
+      },
+      required: ["alarm_id"],
+    },
+  },
+  {
     name: "life_list_alarms",
-    description: "查看当前会话下所有待触发的闹钟。",
+    description: "查看当前会话下所有待触发的单次与周期闹钟（含编号、周期规则与下次触发时间）。",
     inputSchema: {
       type: "object",
       properties: {},
@@ -548,7 +593,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "life_cancel_alarm",
-    description: "取消当前会话下的指定待触发闹钟。",
+    description: "取消当前会话下的指定待触发闹钟（群聊中仅创建者本人或主人可取消）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -982,7 +1027,11 @@ export class DaemonMcpRouter {
         return { isError: !r.ok, text: r.text };
       }
       case "life_set_alarm": {
-        const r = this.lifeMcp.setAlarm(turn, rawArgs as Parameters<LifeMcpService["setAlarm"]>[1]);
+        const r = this.lifeMcp.setAlarm(turn, rawArgs as unknown as Parameters<LifeMcpService["setAlarm"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "life_update_alarm": {
+        const r = this.lifeMcp.updateAlarm(turn, rawArgs as unknown as Parameters<LifeMcpService["updateAlarm"]>[1]);
         return { isError: !r.ok, text: r.text };
       }
       case "life_list_alarms": {
@@ -990,7 +1039,7 @@ export class DaemonMcpRouter {
         return { isError: !r.ok, text: r.text };
       }
       case "life_cancel_alarm": {
-        const r = this.lifeMcp.cancelAlarm(turn, rawArgs as Parameters<LifeMcpService["cancelAlarm"]>[1]);
+        const r = this.lifeMcp.cancelAlarm(turn, rawArgs as unknown as Parameters<LifeMcpService["cancelAlarm"]>[1]);
         return { isError: !r.ok, text: r.text };
       }
       case "life_update_interests": {

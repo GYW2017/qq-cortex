@@ -2527,7 +2527,16 @@ async function loadOps() {
       const row = document.createElement("div");
       row.className = "toolbar-card mt-8";
       const info = document.createElement("div");
-      info.textContent = `[${a.scope_key}] ${fmtTime(a.fire_at_ms)} — ${a.note}`;
+      let repeatTag = "";
+      if (a.repeat_rule) {
+        try {
+          const r = JSON.parse(a.repeat_rule);
+          if (r.kind === "daily") repeatTag = ` [每天 ${r.time}]`;
+          else if (r.kind === "weekly") repeatTag = ` [每周(${(r.weekdays || []).join(",")}) ${r.time}]`;
+          else if (r.kind === "interval") repeatTag = ` [每${r.everyMinutes}分钟]`;
+        } catch {}
+      }
+      info.textContent = `[${a.scope_key}]${repeatTag} ${fmtTime(a.fire_at_ms)} — ${a.note}`;
       const btn = document.createElement("button");
       btn.className = "btn btn-danger btn-xs";
       btn.textContent = "取消";

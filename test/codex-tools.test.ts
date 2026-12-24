@@ -84,7 +84,8 @@ function setup(t: TestContext) {
 test("Codex exposes reviewed tools only, enforces arguments and active turn, preserves agy schemas", async t => {
   const { router, turn, call, state } = setup(t);
   const tools = getCodexTools(router);
-  assert.equal(tools.length, 25);
+  assert.equal(tools.length, 26);
+  assert.equal(tools.filter(t => t.name === "life_update_alarm").length, 1);
   assert.equal(tools.filter(t => t.name === "search_images").length, 1);
   assert.equal(tools.filter(t => t.name === "search_web").length, 1);
   assert.equal(router.getTools().some(t => t.name === "search_web"), false);

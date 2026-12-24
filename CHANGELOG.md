@@ -2,6 +2,17 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.5.0] - 2026-12-24
+
+### Added & Improved
+- **Recurring Smart Alarms, Midnight `"明早"` Disambiguation & Creator Permission Isolation (`life_set_alarm` / `life_update_alarm`)**:
+  - Added `src/scheduler/alarm-timing.ts` and upgraded `LifeMcpService` / `RuntimeDB` / `TurnQueue` to support recurring schedules alongside one-shot alarms: `daily` (`time_of_day`), `weekly` (`time_of_day` + `weekdays` `1..7`), and `interval` (`every_minutes` `15..10080`), with automatic missed-tick coalescing after offline downtime (advancing cleanly to the single upcoming occurrence without catch-up spam) and resilient `advanced_next_cycle` recovery on transient failures.
+  - Added Beijing-time (`UTC+8`) `00:00~05:59` midnight `"明早 / 明天早上"` semantic disambiguation (`resolveMidnightMorningFireMs`): when night-owl users ask for a morning reminder after midnight without specifying an explicit calendar date/weekday, `+1 day` morning timestamps are automatically aligned to the upcoming morning a few hours away.
+  - Added `life_update_alarm` (exposed to both `agy` and `codex` backends, with `integer[]` tool-parameter validation in `validateCodexTool`) for in-place schedule/note modification, plus group creator/owner permission checks (`creator_id`) on `life_update_alarm` and `life_cancel_alarm` and recurrence tags in the WebUI Operations panel.
+- **Socket `lookup`-Pinned Single-Pass DNS Anti-Rebinding & Structured HTML-to-Markdown Card Extraction (`CardInspector`)**:
+  - Hardened direct HTTP/HTTPS fetches in `CardInspector` (`fetchDirectWithPinnedLookup`): performs the sole `hostLookup` and `isBlockedIpAddress` validation inside `http.request` / `https.request`'s socket `lookup` hook (`agent: false`) and hands the validated public IP directly to the TCP socket, eliminating the TOCTOU DNS Rebinding time window between preflight validation and socket connection while removing duplicate webpage GETs.
+  - Upgraded `extractHtmlReadableSummary` to prioritize semantic `<main>` / `<article>` blocks, strip layout chrome (`<nav>`, `<footer>`, `<aside>`), and preserve structured Markdown headings (`#`..`###`), fenced `<pre><code>` blocks, inline code, bullet lists, and blockquotes.
+
 ## [2.4.0] - 2026-12-23
 
 ### Added & Improved

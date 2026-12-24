@@ -2,6 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { TurnReviewStore } from "./turn-review.ts";
+import {
+  computeNextRecurringFireMs,
+  parseAlarmRepeatRule,
+} from "./scheduler/alarm-timing.ts";
 
 export interface StoredMessage {
   id: number;
@@ -68,6 +72,8 @@ export interface AlarmRow {
   note: string;
   status: "pending" | "firing" | "fired" | "failed" | "cancelled";
   retry_count?: number;
+  creator_id?: string;
+  repeat_rule?: string;
   created_ms: number;
 }
 
@@ -301,6 +307,12 @@ export class RuntimeDB {
     );
     if (!alarmCols.has("retry_count")) {
       this.db.exec(`ALTER TABLE alarms ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!alarmCols.has("creator_id")) {
+      this.db.exec(`ALTER TABLE alarms ADD COLUMN creator_id TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!alarmCols.has("repeat_rule")) {
+      this.db.exec(`ALTER TABLE alarms ADD COLUMN repeat_rule TEXT NOT NULL DEFAULT ''`);
     }
     const socialCols = new Set(
       (
@@ -770,8 +782,48 @@ export class RuntimeDB {
 
   insertAlarm(alarm: AlarmRow): void {
     this.db
-      .prepare(`INSERT INTO alarms (alarm_id, scope_key, fire_at_ms, note, status, created_ms) VALUES (?, ?, ?, ?, ?, ?)`)
-      .run(alarm.alarm_id, alarm.scope_key, alarm.fire_at_ms, alarm.note, alarm.status, alarm.created_ms);
+      .prepare(
+        `INSERT INTO alarms (alarm_id, scope_key, fire_at_ms, note, status, creator_id, repeat_rule, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        alarm.alarm_id,
+        alarm.scope_key,
+        alarm.fire_at_ms,
+        alarm.note,
+        alarm.status,
+        alarm.creator_id ?? "",
+        alarm.repeat_rule ?? "",
+        alarm.created_ms,
+      );
+  }
+
+  getAlarmById(alarmId: string, scopeKey?: string): AlarmRow | undefined {
+    if (scopeKey) {
+      return this.db
+        .prepare(`SELECT * FROM alarms WHERE alarm_id = ? AND scope_key = ? LIMIT 1`)
+        .get(alarmId, scopeKey) as unknown as AlarmRow | undefined;
+    }
+    return this.db
+      .prepare(`SELECT * FROM alarms WHERE alarm_id = ? LIMIT 1`)
+      .get(alarmId) as unknown as AlarmRow | undefined;
+  }
+
+  updatePendingAlarm(
+    alarmId: string,
+    scopeKey: string,
+    patch: { fire_at_ms?: number; note?: string; repeat_rule?: string },
+  ): boolean {
+    const cur = this.getAlarmById(alarmId, scopeKey);
+    if (!cur || cur.status !== "pending") return false;
+    const nextFire = patch.fire_at_ms ?? cur.fire_at_ms;
+    const nextNote = patch.note ?? cur.note;
+    const nextRule = patch.repeat_rule !== undefined ? patch.repeat_rule : (cur.repeat_rule ?? "");
+    const res = this.db
+      .prepare(
+        `UPDATE alarms SET fire_at_ms = ?, note = ?, repeat_rule = ?, retry_count = 0 WHERE alarm_id = ? AND scope_key = ? AND status = 'pending'`,
+      )
+      .run(nextFire, nextNote, nextRule, alarmId, scopeKey);
+    return Number(res.changes ?? 0) > 0;
   }
 
   listPendingAlarms(scopeKey?: string): AlarmRow[] {
@@ -822,7 +874,18 @@ export class RuntimeDB {
       .run(nextFireAtMs, alarmId);
   }
 
-  completeAlarm(alarmId: string): void {
+  completeAlarm(alarmId: string, nowMs = Date.now()): void {
+    const row = this.db
+      .prepare(`SELECT fire_at_ms, repeat_rule FROM alarms WHERE alarm_id = ? LIMIT 1`)
+      .get(alarmId) as { fire_at_ms?: number; repeat_rule?: string } | undefined;
+    const rule = parseAlarmRepeatRule(row?.repeat_rule);
+    if (rule) {
+      const nextFireMs = computeNextRecurringFireMs(rule, nowMs, row?.fire_at_ms);
+      this.db
+        .prepare(`UPDATE alarms SET status = 'pending', retry_count = 0, fire_at_ms = ? WHERE alarm_id = ?`)
+        .run(nextFireMs, alarmId);
+      return;
+    }
     this.db
       .prepare(`UPDATE alarms SET status = 'fired' WHERE alarm_id = ?`)
       .run(alarmId);
@@ -832,16 +895,25 @@ export class RuntimeDB {
     alarmId: string,
     nextFireAtMs: number,
     maxRetries = 2,
-  ): "retried" | "exhausted" {
+    nowMs = Date.now(),
+  ): "retried" | "exhausted" | "advanced_next_cycle" {
     const row = this.db
-      .prepare(`SELECT retry_count FROM alarms WHERE alarm_id = ? LIMIT 1`)
-      .get(alarmId) as { retry_count?: number } | undefined;
+      .prepare(`SELECT retry_count, fire_at_ms, repeat_rule FROM alarms WHERE alarm_id = ? LIMIT 1`)
+      .get(alarmId) as { retry_count?: number; fire_at_ms?: number; repeat_rule?: string } | undefined;
     const nextCount = Number(row?.retry_count ?? 0) + 1;
     if (nextCount <= maxRetries) {
       this.db
         .prepare(`UPDATE alarms SET status = 'pending', retry_count = ?, fire_at_ms = ? WHERE alarm_id = ?`)
         .run(nextCount, nextFireAtMs, alarmId);
       return "retried";
+    }
+    const rule = parseAlarmRepeatRule(row?.repeat_rule);
+    if (rule) {
+      const nextCycleMs = computeNextRecurringFireMs(rule, nowMs, row?.fire_at_ms);
+      this.db
+        .prepare(`UPDATE alarms SET status = 'pending', retry_count = 0, fire_at_ms = ? WHERE alarm_id = ?`)
+        .run(nextCycleMs, alarmId);
+      return "advanced_next_cycle";
     }
     this.db
       .prepare(`UPDATE alarms SET status = 'failed', retry_count = ? WHERE alarm_id = ?`)

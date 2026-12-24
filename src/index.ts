@@ -174,7 +174,11 @@ async function main(): Promise<void> {
     initCfg.bot.owner_qq,
     path.join(ROOT_DIR, "data", "memory_index.sqlite"),
   );
-  const lifeMcp = new LifeMcpService(db, gate4b);
+  const lifeMcp = new LifeMcpService(
+    db,
+    gate4b,
+    () => configMgr.snapshot.config.bot.owner_qq,
+  );
   const mcpRouter = new DaemonMcpRouter({ qqMcp, memoryMcp, lifeMcp, extensionRegistry });
   const activityBus = new ActivityBus(300);
   qqMcp.setActivityBus(activityBus);

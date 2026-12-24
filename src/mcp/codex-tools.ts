@@ -12,7 +12,7 @@ const ALLOWED = new Set([
   "qq_prepare_media", "qq_prepare_avatar", "qq_collect_sticker", "qq_fetch_history",
   "qq_send_morning_news", "qq_cross_group_digest", "qq_read_forward", "qq_inspect_card",
   "qq_prepare_music_card", "qq_send_music", "qq_search_music", "memory_read", "memory_write",
-  "memory_search", "life_set_alarm", "life_list_alarms", "life_cancel_alarm", "life_update_interests",
+  "memory_search", "life_set_alarm", "life_update_alarm", "life_list_alarms", "life_cancel_alarm", "life_update_interests",
 ]);
 const DESCRIPTIONS: Record<string, string> = {
   qq_draw_fallback: "派分身优先通过 Grok CLI 套餐生图或改图，失败时顺延已启用的备用生图通道。参考图只传当前会话的媒体 ID。",
@@ -148,14 +148,19 @@ export function validateCodexTool(
   if (!tool || !args || typeof args !== "object" || Array.isArray(args)) {
     return { isError: true, text: "工具或参数无效" };
   }
-  const properties = tool.inputSchema.properties as Record<string, { type: string; enum?: string[] }>;
+  const properties = tool.inputSchema.properties as Record<
+    string,
+    { type: string; enum?: string[]; items?: { type?: string } }
+  >;
   const params: Record<string, unknown> = Object.create(null);
   for (const [key, value] of Object.entries(args)) {
     if (!Object.hasOwn(properties, key)) return { isError: true, text: "含有未授权的工具参数" };
     if (value == null) continue;
     const prop = properties[key]!;
-    // 当前工具仅包含基本类型或字符串数组。外层可能只校验了 JSON 语法。
-    const valid = prop.type === "array" ? Array.isArray(value) && value.every(x => typeof x === "string")
+    const itemType = prop.items?.type;
+    const valid = prop.type === "array"
+      ? Array.isArray(value) &&
+        value.every((x) => (itemType === "integer" ? Number.isSafeInteger(x) : typeof x === "string"))
       : prop.type === "integer" ? Number.isSafeInteger(value)
       : prop.type === "number" ? Number.isFinite(value)
       : typeof value === prop.type;

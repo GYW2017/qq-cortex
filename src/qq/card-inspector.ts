@@ -223,34 +223,128 @@ function decodeHtmlEntities(input: string): string {
     });
 }
 
-function extractHtmlReadableSummary(html: string): { title: string; description: string; bodySnippet: string } {
+export function extractHtmlReadableSummary(html: string): {
+  title: string;
+  description: string;
+  bodySnippet: string;
+} {
   const titleMatch =
-    html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
-    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i) ||
+    html.match(/<meta[^>]+(?:property|name)=["'](?:og:title|twitter:title)["'][^>]+content=["']([^"']+)["']/i) ||
+    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:title|twitter:title)["']/i) ||
     html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const descMatch =
-    html.match(/<meta[^>]+(?:property=["']og:description["']|name=["']description["'])[^>]+content=["']([^"']+)["']/i) ||
-    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property=["']og:description["']|name=["']description["'])/i);
+    html.match(
+      /<meta[^>]+(?:property=["']og:description["']|name=["'](?:description|twitter:description)["'])[^>]+content=["']([^"']+)["']/i,
+    ) ||
+    html.match(
+      /<meta[^>]+content=["']([^"']+)["'][^>]+(?:property=["']og:description["']|name=["'](?:description|twitter:description)["'])/i,
+    );
 
   const title = decodeHtmlEntities((titleMatch?.[1] ?? "").replace(/\s+/g, " ").trim()).slice(0, 200);
   const description = decodeHtmlEntities((descMatch?.[1] ?? "").replace(/\s+/g, " ").trim()).slice(0, 500);
 
-  const stripped = decodeHtmlEntities(
-    html
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
-      .replace(/<svg[\s\S]*?<\/svg>/gi, " ")
-      .replace(/<\/(p|div|li|h[1-6]|tr|br|section|article)>/gi, "\n")
-      .replace(/<[^>]+>/g, " "),
-  )
-    .split(/\r?\n/)
-    .map((line) => line.replace(/\s+/g, " ").trim())
-    .filter((line) => line.length >= 2)
-    .join("\n")
-    .slice(0, 3200);
+  const cleanedHtml = html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(script|style|noscript|svg|template|iframe|canvas)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
 
-  return { title, description, bodySnippet: stripped };
+  const withoutChrome = cleanedHtml.replace(
+    /<(nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi,
+    " ",
+  );
+
+  const plainLen = (fragment: string): number =>
+    decodeHtmlEntities(fragment.replace(/<[^>]+>/g, " "))
+      .replace(/\s+/g, " ")
+      .trim().length;
+
+  let targetFragment = withoutChrome;
+  const mainMatch = withoutChrome.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  const articleMatches = [...withoutChrome.matchAll(/<article\b[^>]*>([\s\S]*?)<\/article>/gi)];
+  if (mainMatch?.[1] && plainLen(mainMatch[1]) >= 60) {
+    targetFragment = mainMatch[1];
+  } else if (articleMatches.length > 0) {
+    const joinedArticles = articleMatches.map((m) => m[1] ?? "").join("\n\n");
+    if (plainLen(joinedArticles) >= 60) {
+      targetFragment = joinedArticles;
+    }
+  }
+  if (plainLen(targetFragment) < 20 && plainLen(cleanedHtml) > plainLen(targetFragment)) {
+    targetFragment = cleanedHtml;
+  }
+
+  const codeBlocks: string[] = [];
+  const withCodePlaceholders = targetFragment.replace(
+    /<pre\b[^>]*>([\s\S]*?)<\/pre>/gi,
+    (_, rawPre: string) => {
+      const inner = rawPre
+        .replace(/^[\s]*<code\b[^>]*>/i, "")
+        .replace(/<\/code>[\s]*$/i, "")
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/<[^>]+>/g, "");
+      const decoded = decodeHtmlEntities(inner)
+        .replace(/\r\n/g, "\n")
+        .replace(/^\n+|\n+$/g, "");
+      if (!decoded.trim()) return " ";
+      const idx = codeBlocks.length;
+      codeBlocks.push(`\`\`\`\n${decoded.slice(0, 1400)}\n\`\`\``);
+      return `\n__CORTEX_CODE_BLOCK_${idx}__\n`;
+    },
+  );
+
+  const cleanInline = (frag: string): string =>
+    decodeHtmlEntities(
+      frag
+        .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, c: string) => {
+          const t = c.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+          return t ? `\`${t}\`` : "";
+        })
+        .replace(/<[^>]+>/g, " "),
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const structured = withCodePlaceholders
+    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, c: string) => {
+      const t = decodeHtmlEntities(c.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+      return t ? `\`${t}\`` : "";
+    })
+    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, lvl: string, inner: string) => {
+      const text = cleanInline(inner);
+      if (!text) return "\n";
+      const hashes = "#".repeat(Math.min(3, Math.max(1, Number(lvl) || 2)));
+      return `\n${hashes} ${text}\n`;
+    })
+    .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner: string) => {
+      const lines = decodeHtmlEntities(
+        inner.replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li)>/gi, "\n").replace(/<[^>]+>/g, " "),
+      )
+        .split(/\r?\n/)
+        .map((l) => l.replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+      return lines.length > 0 ? `\n${lines.map((l) => `> ${l}`).join("\n")}\n` : "\n";
+    })
+    .replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_, inner: string) => {
+      const text = cleanInline(inner);
+      return text ? `\n- ${text}\n` : "\n";
+    })
+    .replace(/<\/t[dh]>/gi, " | ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|tr|section|article|header|table|ul|ol|dl|dt|dd)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ");
+
+  const lines = decodeHtmlEntities(structured)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t]+/g, " ").replace(/\s*\|\s*$/, "").trim())
+    .filter((line) => line.length >= 2 || /[\u4e00-\u9fffA-Za-z0-9]/.test(line));
+
+  const restored = lines
+    .join("\n")
+    .replace(/__CORTEX_CODE_BLOCK_(\d+)__/g, (_, idxStr: string) => codeBlocks[Number(idxStr)] ?? "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 3600);
+
+  return { title, description, bodySnippet: restored };
 }
 
 const PURE_TRACKING_PARAMS = new Set([
@@ -457,6 +551,175 @@ export function pickBestXVideoVariant(
   return sorted[0]!;
 }
 
+function buildDecodedWebResponse(res: http.IncomingMessage, method: string): Response {
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(res.headers)) {
+    if (Array.isArray(v)) headers.set(k, v.join(", "));
+    else if (typeof v === "string") headers.set(k, v);
+  }
+  const status = res.statusCode ?? 502;
+  if (status === 204 || status === 304 || method === "HEAD") {
+    res.resume();
+    return new Response(null, { status, headers });
+  }
+  const enc = (headers.get("content-encoding") ?? "").toLowerCase().trim();
+  let stream: NodeJS.ReadableStream = res;
+  if (enc === "gzip" || enc === "x-gzip") {
+    const gunzip = zlib.createGunzip();
+    res.on("error", (err) => gunzip.destroy(err));
+    stream = res.pipe(gunzip);
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+  } else if (enc === "deflate") {
+    const inflate = zlib.createInflate();
+    res.on("error", (err) => inflate.destroy(err));
+    stream = res.pipe(inflate);
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+  } else if (enc === "br") {
+    const brotli = zlib.createBrotliDecompress();
+    res.on("error", (err) => brotli.destroy(err));
+    stream = res.pipe(brotli);
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+  }
+  return new Response(Readable.toWeb(stream as Readable) as ReadableStream, { status, headers });
+}
+
+/**
+ * 直连单次 DNS 解析 + Socket IP 强绑定请求封装（消除预检与建连之间的 TOCTOU DNS Rebinding 时间窗）：
+ * - 在 `http.request` / `https.request` 的底层 `lookup` 钩子内执行唯一一次 `hostLookup`；
+ * - 校验全部返回 IP 均为合法公网地址后，将已校验的公网 IP 直接交给 TCP Socket 建连，绝不触发二次解析。
+ */
+async function fetchDirectWithPinnedLookup(
+  targetUrl: string,
+  init: RequestInit,
+  hostLookup: HostLookupFn,
+): Promise<Response> {
+  const target = new URL(targetUrl);
+  const isHttps = target.protocol === "https:";
+  if (!isHttps && target.protocol !== "http:") {
+    throw new Error(`安全边界拦截：仅允许 http/https 链接（拒绝 ${target.protocol}）`);
+  }
+
+  const signal = init.signal ?? undefined;
+  if (signal?.aborted) {
+    throw new Error("请求已中止");
+  }
+
+  const rawHeaders: Record<string, string> = {
+    "accept-encoding": "gzip, deflate, br",
+  };
+  if (init.headers) {
+    const h = new Headers(init.headers);
+    h.forEach((val, key) => {
+      rawHeaders[key.toLowerCase()] = val;
+    });
+  }
+  const method = (init.method ?? "GET").toUpperCase();
+  const cleanTargetHost = target.hostname.replace(/^\[|\]$/g, "");
+  const port = Number(target.port || (isHttps ? 443 : 80));
+
+  const pinnedLookup: net.LookupFunction = (hostname, lookupOpts, cb) => {
+    const optsObj = typeof lookupOpts === "object" && lookupOpts !== null ? lookupOpts : {};
+    const wantAll = Boolean((optsObj as { all?: boolean }).all);
+    const done = (typeof lookupOpts === "function" ? lookupOpts : cb) as (
+      err: NodeJS.ErrnoException | null,
+      address?: string | dns.LookupAddress[],
+      family?: number,
+    ) => void;
+
+    const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    const literalFam = net.isIP(cleanHost);
+    if (literalFam) {
+      if (isBlockedIpAddress(cleanHost)) {
+        done(new Error(`安全边界拦截：禁止访问内网或保留 IP (${cleanHost})`));
+        return;
+      }
+      if (wantAll) {
+        done(null, [{ address: cleanHost, family: literalFam }]);
+      } else {
+        done(null, cleanHost, literalFam);
+      }
+      return;
+    }
+
+    Promise.resolve()
+      .then(() => hostLookup(cleanHost))
+      .then((ips) => {
+        if (!ips || ips.length === 0) {
+          done(new Error(`无法解析卡片域名 DNS: ${cleanHost}`));
+          return;
+        }
+        const validated: dns.LookupAddress[] = [];
+        for (const rawIp of ips) {
+          const ip = rawIp.trim().replace(/^\[|\]$/g, "");
+          const fam = net.isIP(ip);
+          if (!fam || isBlockedIpAddress(ip)) {
+            done(new Error(`安全边界拦截：域名 ${cleanHost} 解析到了内网或保留地址`));
+            return;
+          }
+          validated.push({ address: ip, family: fam });
+        }
+        if (wantAll) {
+          done(null, validated);
+        } else {
+          done(null, validated[0]!.address, validated[0]!.family);
+        }
+      })
+      .catch((err) => {
+        done(err instanceof Error ? err : new Error(String(err)));
+      });
+  };
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const reqOpts: https.RequestOptions = {
+      hostname: cleanTargetHost,
+      port,
+      method,
+      path: `${target.pathname}${target.search}`,
+      headers: {
+        ...rawHeaders,
+        Host: target.host,
+      },
+      agent: false,
+      lookup: pinnedLookup,
+      ...(isHttps && !net.isIP(cleanTargetHost) ? { servername: cleanTargetHost } : {}),
+    };
+
+    const req = (isHttps ? https.request : http.request)(reqOpts, (res) => {
+      if (settled) {
+        res.resume();
+        return;
+      }
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve(buildDecodedWebResponse(res, method));
+    });
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      req.destroy();
+      reject(new Error("请求超时或已取消"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("close", () => signal?.removeEventListener("abort", onAbort));
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+
+    if (typeof init.body === "string" || Buffer.isBuffer(init.body) || init.body instanceof Uint8Array) {
+      req.write(init.body);
+    }
+    req.end();
+  });
+}
+
 /** 零外部依赖的本地 HTTP 代理请求封装（支持 HTTPS CONNECT 隧道 + Web Response 流式转换） */
 async function fetchViaLocalHttpProxy(
   targetUrl: string,
@@ -485,34 +748,6 @@ async function fetchViaLocalHttpProxy(
   }
   const method = (init.method ?? "GET").toUpperCase();
 
-  const buildDecodedWebResponse = (res: http.IncomingMessage): Response => {
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(res.headers)) {
-      if (Array.isArray(v)) headers.set(k, v.join(", "));
-      else if (typeof v === "string") headers.set(k, v);
-    }
-    const status = res.statusCode ?? 502;
-    if (status === 204 || status === 304 || method === "HEAD") {
-      return new Response(null, { status, headers });
-    }
-    const enc = (headers.get("content-encoding") ?? "").toLowerCase().trim();
-    let stream: NodeJS.ReadableStream = res;
-    if (enc === "gzip" || enc === "x-gzip") {
-      stream = res.pipe(zlib.createGunzip());
-      headers.delete("content-encoding");
-      headers.delete("content-length");
-    } else if (enc === "deflate") {
-      stream = res.pipe(zlib.createInflate());
-      headers.delete("content-encoding");
-      headers.delete("content-length");
-    } else if (enc === "br") {
-      stream = res.pipe(zlib.createBrotliDecompress());
-      headers.delete("content-encoding");
-      headers.delete("content-length");
-    }
-    return new Response(Readable.toWeb(stream as Readable) as ReadableStream, { status, headers });
-  };
-
   if (target.protocol === "http:") {
     return new Promise<Response>((resolve, reject) => {
       const req = http.request(
@@ -527,7 +762,7 @@ async function fetchViaLocalHttpProxy(
           },
         },
         (res) => {
-          resolve(buildDecodedWebResponse(res));
+          resolve(buildDecodedWebResponse(res, method));
         },
       );
       const onAbort = () => {
@@ -614,7 +849,7 @@ async function fetchViaLocalHttpProxy(
           if (settled) return;
           settled = true;
           signal?.removeEventListener("abort", onAbort);
-          resolve(buildDecodedWebResponse(res));
+          resolve(buildDecodedWebResponse(res, method));
         },
       );
       httpsReq.on("error", (err) => fail(err));
@@ -760,7 +995,7 @@ export class CardInspector {
 
   async assertSafePublicUrl(
     rawUrl: string,
-    opts?: { allowFakeIpForPinnedForeign?: boolean },
+    opts?: { allowFakeIpForPinnedForeign?: boolean; skipDnsPreflight?: boolean },
   ): Promise<URL> {
     let parsed: URL;
     try {
@@ -794,6 +1029,10 @@ export class CardInspector {
       return parsed;
     }
 
+    if (opts?.skipDnsPreflight) {
+      return parsed;
+    }
+
     const allowFakeIp =
       Boolean(opts?.allowFakeIpForPinnedForeign) && matchesDomainList(host, PINNED_FOREIGN_PROXY_DOMAINS);
 
@@ -823,7 +1062,7 @@ export class CardInspector {
     return parsed;
   }
 
-  /** 手动逐跳校验 SSRF 的安全请求封装（对海外白名单媒体域名自动挂载本地 HTTP 代理） */
+  /** 手动逐跳校验 SSRF 的安全请求封装（直连采用 Socket lookup 单次 DNS 绑定防重绑定；海外白名单媒体域名自动挂载本地 HTTP 代理） */
   private async safeFetch(
     rawUrl: string,
     init: RequestInit = {},
@@ -838,8 +1077,10 @@ export class CardInspector {
         // assertSafePublicUrl below will throw descriptive error
       }
       const useProxy = prelimHost ? this.shouldRouteViaForeignProxy(prelimHost) : false;
+      const usePinnedDirectLookup = !this.hasCustomFetch && !useProxy;
       const checked = await this.assertSafePublicUrl(currentUrl, {
         allowFakeIpForPinnedForeign: useProxy,
+        skipDnsPreflight: usePinnedDirectLookup,
       });
 
       const reqInit: RequestInit = {
@@ -854,7 +1095,9 @@ export class CardInspector {
 
       const resp = useProxy
         ? await fetchViaLocalHttpProxy(checked.toString(), this.resolveActiveProxyUrl(), reqInit)
-        : await this.fetchImpl(checked.toString(), reqInit);
+        : usePinnedDirectLookup
+          ? await fetchDirectWithPinnedLookup(checked.toString(), reqInit, this.hostLookup)
+          : await this.fetchImpl(checked.toString(), reqInit);
 
       if (resp.status >= 300 && resp.status < 400) {
         const loc = resp.headers.get("location");
@@ -872,16 +1115,10 @@ export class CardInspector {
     throw new Error("卡片链接重定向次数过多");
   }
 
-  private async downloadBoundedBytes(
-    rawUrl: string,
+  private async readBoundedResponseBytes(
+    response: Response,
     maxBytes: number,
-    headers: Record<string, string> = {},
-    timeoutMs = 20_000,
   ): Promise<Buffer | null> {
-    const { response } = await this.safeFetch(rawUrl, {
-      headers,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
     if (!response.ok || !response.body) return null;
 
     const lenHeader = Number(response.headers.get("content-length") ?? 0);
@@ -898,11 +1135,27 @@ export class CardInspector {
       const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += b.length;
       if (total > maxBytes) {
+        try {
+          await response.body.cancel();
+        } catch {}
         return null;
       }
       chunks.push(b);
     }
     return Buffer.concat(chunks);
+  }
+
+  private async downloadBoundedBytes(
+    rawUrl: string,
+    maxBytes: number,
+    headers: Record<string, string> = {},
+    timeoutMs = 20_000,
+  ): Promise<Buffer | null> {
+    const { response } = await this.safeFetch(rawUrl, {
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return this.readBoundedResponseBytes(response, maxBytes);
   }
 
   /** 流式下载大体积 MP4 到临时文件（避免整片驻留 Node 堆内存） */
@@ -1207,8 +1460,16 @@ export class CardInspector {
 
     try {
       let resolvedUrl = cleanUrl;
+      let prelimInitHost = "";
+      try {
+        prelimInitHost = new URL(cleanUrl).hostname;
+      } catch {
+        // assertSafePublicUrl below throws descriptive invalid-URL error
+      }
+      const initUseProxy = prelimInitHost ? this.shouldRouteViaForeignProxy(prelimInitHost) : false;
       const parsedInit = await this.assertSafePublicUrl(cleanUrl, {
-        allowFakeIpForPinnedForeign: this.shouldRouteViaForeignProxy(new URL(cleanUrl).hostname),
+        allowFakeIpForPinnedForeign: initUseProxy,
+        skipDnsPreflight: !this.hasCustomFetch && !initUseProxy,
       });
       const initHost = parsedInit.hostname.toLowerCase();
 
@@ -1230,7 +1491,7 @@ export class CardInspector {
           });
           // t.co 有时在 200 HTML <meta http-equiv="refresh"> 或 <title> 中包含真实跳转 URL
           if (initHost === "t.co" && new URL(finalUrl).hostname.toLowerCase() === "t.co" && shortResp.ok) {
-            const snippetBuf = await this.downloadBoundedBytes(finalUrl, 32 * 1024);
+            const snippetBuf = await this.readBoundedResponseBytes(shortResp, 32 * 1024);
             const snippetHtml = snippetBuf ? snippetBuf.toString("utf8") : "";
             const refreshHit =
               snippetHtml.match(/URL=(https?:\/\/[^"'\s<>]+)/i) ||
@@ -1247,7 +1508,10 @@ export class CardInspector {
             } catch {}
             resolvedUrl = stripTrackingUrlParams(finalUrl);
           }
-        } catch {
+        } catch (shortErr) {
+          if (shortErr instanceof Error && shortErr.message.includes("安全边界拦截")) {
+            throw shortErr;
+          }
           resolvedUrl = cleanUrl;
         }
       }
@@ -1273,11 +1537,15 @@ export class CardInspector {
         // 若本机未装 yt-dlp，继续走下方常规网页摘要并附加友好提示
       }
 
-      // 4. 常规分享卡片（新闻 / 知乎 / 公众号 / GitHub / 普通网页卡片）：安全抓取标题、描述与正文摘要
+      // 4. 常规分享卡片（新闻 / 知乎 / 公众号 / GitHub / 普通网页卡片）：单次请求安全抓取标题、描述与结构化正文摘要
       const { url: finalWebUrl, response } = await this.safeFetch(resolvedUrl, {
         headers: { Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5" },
+        signal: AbortSignal.timeout(20_000),
       });
       if (!response.ok) {
+        try {
+          await response.body?.cancel();
+        } catch {}
         return {
           ok: false,
           text: `打开卡片链接失败（HTTP ${response.status}）：${finalWebUrl}`,
@@ -1293,11 +1561,8 @@ export class CardInspector {
           text: `该卡片链接指向非网页/非受支持视频媒体资源 (${ctype || "unknown"})：${finalWebUrl}`,
         };
       }
-      try {
-        await response.body?.cancel();
-      } catch {}
 
-      const rawBuf = await this.downloadBoundedBytes(finalWebUrl, 512 * 1024);
+      const rawBuf = await this.readBoundedResponseBytes(response, 512 * 1024);
       if (!rawBuf) {
         return { ok: false, text: `卡片网页体积过大或读取超时：${finalWebUrl}` };
       }

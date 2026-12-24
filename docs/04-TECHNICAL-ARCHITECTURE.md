@@ -1,4 +1,4 @@
-# `qq-cortex`（v2.4.0）技术架构深度解析与安全白皮书
+# `qq-cortex`（v2.5.0）技术架构深度解析与安全白皮书
 
 > **核心技术栈**：Node.js 24 LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
 
@@ -103,7 +103,7 @@ flowchart TB
   2. **P2 热群跟进窗口（`hot_window_sec = 240s`）**：机器人在某群发言后的 **4 分钟内**自动将该群置为 `hot` 热聊态（首条 `4.5s` 防抖，追发延长 `2.5s`，上限 `10s`）。支持 4B 返回 `defer` 时顺延 `3.5s`（最多 1 次）等群友把半截话或截图发完。
   3. **P3 冷群固定窗口聚合与冷却（`cold_aggregate_ms = 15000ms`、`cold_cooldown_sec = 600s`）**：超过 4 分钟未发言退回冷群观察态，固定聚合 15 秒内的新消息一次性送审。
 - **`PreInvocation` 主聊白名单插话与未消费回退**：仅当某会话正在跑**主聊轮次**（`isMainChatTurn === true`，排除闹钟与分身回调轮次）时，新到达的同会话消息可在下一步模型调用前由 `PreInvocation` 钩子实时拉取并通过 `injectSteps` 注入当前轮；若模型恰好处在收尾阶段未消费该注入消息，轮次结束时自动退回 `pendingBatches` 重新调度，确保 0 丢消息。
-- **两阶段定时闹钟状态机（`pending -> firing -> fired`）**：`tickAlarms` 带防重入锁与会话忙碌原地顺延；若闹钟轮次在未发出任何气泡前异常中断，自动退回 `pending` 并在 `60s` 后重试（上限 2 次，守护进程重启自动通过 `recoverInterruptedAlarms` 自愈恢复）；若已发出提醒则直接置 `fired` 防止重复响铃。
+- **两阶段单次/周期定时闹钟状态机与凌晨“明早”纠偏（`pending -> firing -> fired/pending`）**：支持 `once | daily | weekly | interval` 调度、离线错过周期单次合并防刷屏、北京时间凌晨 `00:00~05:59`“明早”自动对齐当天早晨、`life_update_alarm` 原地改期及群 `creator_id` 创建人权限隔离；`tickAlarms` 带防重入锁与会话忙碌原地顺延，异常中断最多重试 2 次（周期闹钟耗尽单轮重试后自动推进至下一周期 `advanced_next_cycle` 永不假死）。
 
 ### 3.4 L2 本地显卡 4B 门控：冷群 `1-token top_logprobs` 初筛 + 三态 JSON（`Local4BGate`）
 对 P2 / P3 被动群聊批次，调用常驻本机 `127.0.0.1:18791` 的 `llama-server`（`Qwen3.5-4B-Q4_K_M.gguf`）：
@@ -127,7 +127,7 @@ flowchart TB
 | **Layer 2：`PreToolUse` 默认拒绝白名单** | `agent-home/.agents/hooks.json` -> `pre-tool-check.mjs` -> `PreToolGuard` | 1. **Fail-Closed**：守护进程未响应、密钥不匹配或轮次已结束一律返回 `deny`<br>2. **Default-Deny 白名单**：除显式放行的工具与 `bot-agy` MCP 命名空间外一律拒绝<br>3. **`read_file` / `view_file` 真实路径牢笼**：经 `fs.realpathSync` 解析软硬链接后，严格限制仅可读取当前会话专属目录 `agent-home/media_cache/<safeScope>/*`<br>4. **子代理与重工具配额锁**：内存原子执行单轮搜索上限、任务前置报信锁与群聊冷却 |
 | **Layer 3：同进程不可伪造世代鉴权** | `daemon-mcp-bridge.mjs` -> `POST /internal/mcp` | 子进程启动时由父进程注入随机 32 字节 `BOT_AGY_IPC_SECRET`、固定 `BOT_AGY_SCOPE_KEY` 与唯一进程世代号 `BOT_AGY_PROC_GEN`；模型参数中**不存在 `scope_key` 字段**，无法伪造跨群或跨私聊调用 |
 | **Layer 4：记忆读写与双缓冲蒸馏物理分桶** | `MemoryMcpService` + `SleepRunner` | 1. 群聊请求访问 `memory/private/**`、`memory/review_pending/**` 或其他群 `public/groups/<other>.md`、`public/diary/<other>/**` 时直接拒绝；非主人私聊禁止访问任何 `public/groups/**`、`public/diary/**` 及他人印象卡<br>2. 睡眠蒸馏按 `scope_key` 独立执行且校验通过+乐观并发锁匹配后才按精确 `batchIds` 推进游标：私聊仅写 `private/<uid>/notes.md`，群聊按群分桶写 `public/groups/<gid>.md` 与 `public/diary/<gid>/<date>.md`，实现 **0% 跨群串台与 0% 私聊隐私外溢** |
-| **Layer 5：受控脚本沙箱与本地 WebUI 防护** | `ScriptSandboxRunner` + `WebUiController` (`127.0.0.1:18790`) | 1. **脚本沙箱**：零外网（含 `PyAV` 只读文件流包装锁死 `libavformat` 原生网络协议与单次解码帧数上限）、环境变量脱敏、POSIX `RLIMIT_AS` (1GB) / `RLIMIT_FSIZE` (64MB) + 父进程 64MB 实时磁盘配额巡检、并发信号量、弹出式 `_main()` 零特权栈帧 + `sys._getframe` 调用源白名单、可选 `owner_only` 门禁<br>2. **WebUI & IPC**：强制仅绑定本机回环网卡，`crypto.timingSafeEqual` 校验 IPC Bearer，WebUI 强制校验 `Host`、`Origin`、`Sec-Fetch-Site`、持久化于 `data/state/webui_csrf.token` 的 `X-BotAgy-Token`（防 CSRF）及严格 CSP 响应头 |
+| **Layer 5：外链单次 DNS 绑定、受控脚本沙箱与本地 WebUI 防护** | `CardInspector` + `ScriptSandboxRunner` + `WebUiController` (`127.0.0.1:18790`) | 1. **外链直连防 DNS Rebinding**：`CardInspector` 直连在 `http.request`/`https.request` 的 Socket `lookup` 钩子内执行唯一一次公网 IP 校验并将校验后的 IP 直接绑定到 TCP Socket，彻底消除预检与建连间的 TOCTOU 重绑定窗口<br>2. **脚本沙箱**：零外网（含 `PyAV` 只读文件流包装锁死 `libavformat` 原生网络协议与单次解码帧数上限）、环境变量脱敏、POSIX `RLIMIT_AS` (1GB) / `RLIMIT_FSIZE` (64MB) + 父进程 64MB 实时磁盘配额巡检、并发信号量、弹出式 `_main()` 零特权栈帧 + `sys._getframe` 调用源白名单、可选 `owner_only` 门禁<br>3. **WebUI & IPC**：强制仅绑定本机回环网卡，`crypto.timingSafeEqual` 校验 IPC Bearer，WebUI 强制校验 `Host`、`Origin`、`Sec-Fetch-Site`、持久化于 `data/state/webui_csrf.token` 的 `X-BotAgy-Token`（防 CSRF）及严格 CSP 响应头 |
 
 ---
 
@@ -156,10 +156,10 @@ qq-cortex/
 │   ├── memory/                           # person-doc 原话核验/话题衰减/撤回回滚与 memory-hygiene 流水巡检
 │   ├── qq/                               # OneBotClient / MediaResolver / GifMotionSheet / VoiceTranscriber / CardInspector / QqMusicService
 │   ├── sandbox/script-runner.ts          # 零外网、资源配额与零特权栈帧隔离的 Python/Node 沙箱执行器
-│   ├── scheduler/                        # TurnQueue / BackgroundResources / HeavyTaskManager / SleepRunner / GrokFeedSync
+│   ├── scheduler/                        # TurnQueue / AlarmTiming / BackgroundResources / HeavyTaskManager / SleepRunner / GrokFeedSync
 │   ├── security/machine-seal.ts          # 本机落盘敏感凭据 Windows DPAPI / 0600 AES-256-GCM 加密密封器
 │   └── webui/                            # ActivityBus / TurnReviewStore / WebUiController / 单页前端 UI
 ├── extensions/                           # 自定义扩展工具插件目录
-├── scripts/                              # 服务启停、离线语音安装 (setup-voice.ps1)、零明文隐私门禁与双平台 CI 模板
-└── test/                                 # 35 个核心安全边界、门控、分身、沙箱、DPAPI密封与证据画像测试套件 (217+ 用例)
+├── scripts/                              # 服务启停、离线语音/yt-dlp 安装、零明文隐私门禁与双平台 CI 模板
+└── test/                                 # 38 个核心安全边界、门控、分身、沙箱、单次DNS绑定、智能周期闹钟与证据画像测试套件 (224+ 用例)
 ```

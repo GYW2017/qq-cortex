@@ -22,8 +22,8 @@
    - **网页游戏分身 (`BrowserTaskManager`)**：支持群友合作指挥在线打牌/网页小游戏，后台标签页跨步保活并自动截图引用回传战况。
 5. **热聊零停顿双缓冲睡眠记忆蒸馏与原话证据防幻觉 (`SleepRunner`)**
    - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing,diary/<gid>}` 与 `memory/private/<qq>/notes.md`），群聊间按群分桶隔离、群聊与非主人私聊在代码层 100% 物理隔离；人物印象卡支持**本人逐字原话证据核验**、**长期特征与 7 天自动衰减近期话题分层**以及**消息撤回联动记忆回滚**。
-6. **五层纵深安全防御、本机凭据 DPAPI 密封与前后台动态资源退让 (Defense-in-Depth)**
-   - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、带 512MB/64MB 资源配额与零特权栈帧隔离的无网 Python/Node 脚本沙箱、本机敏感密钥 Windows DPAPI / `0600` AES-256-GCM 落盘加密密封、双层凭据与 `U+FFFD` 乱码出站护栏、主聊优先的 `BackgroundResourceScheduler` 动态资源退让调度，以及仅监听本机回环的 Host/Origin/CSRF/CSP 防护 WebUI。
+6. **五层纵深安全防御、单次 DNS 绑定防重绑定、本机凭据 DPAPI 密封与前后台动态资源退让 (Defense-in-Depth)**
+   - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、外链直连 Socket `lookup` 单次公网 DNS 强绑定（零 TOCTOU DNS Rebinding 时间窗）、带 1GB/64MB 资源配额与零特权栈帧隔离的无网 Python/Node 脚本沙箱、本机敏感密钥 Windows DPAPI / `0600` AES-256-GCM 落盘加密密封、双层凭据与 `U+FFFD` 乱码出站护栏、主聊优先的 `BackgroundResourceScheduler` 动态资源退让调度，以及仅监听本机回环的 Host/Origin/CSRF/CSP 防护 WebUI。
 
 ---
 
