@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { scopeToSafeDir, type AppConfig, type ConfigManager } from "../config.ts";
 import type {
   BrowserGameCallbackPayload,
@@ -23,6 +24,12 @@ import {
   type GrokXSearchRequest,
 } from "../drivers/grok-search.ts";
 import { sanitizeAndValidateOutbound, type OutboundLengthExceeded } from "../guard/outbound-guard.ts";
+import { evaluateToolPolicy } from "../guard/tool-policy.ts";
+import {
+  hasFalseVoicePluginExcuse,
+  validateSpokenVoiceText,
+  VoiceSynthesizer,
+} from "../qq/voice-synthesizer.ts";
 import {
   evaluateSmartDrawPolicy,
   isAuthorizedForCrossGroupDigest,
@@ -402,8 +409,10 @@ export class QqMcpService {
   private readonly qqMusic: QqMusicService;
   private readonly cardInspector: CardInspector;
   private readonly scriptRunner: ScriptSandboxRunner;
+  private readonly voiceSynthesizer: VoiceSynthesizer;
   private readonly xSearchRunner: (req: GrokXSearchRequest) => Promise<GrokXSearchOutput>;
   private readonly musicGroupLastSentMs = new Map<string, number>();
+  private readonly voiceGroupLastSentMs = new Map<string, number>();
   private readonly morningNewsGroupLastSentMs = new Map<string, number>();
   private readonly scriptGroupLastRunMs = new Map<string, number>();
   private readonly xSearchGroupLastRunMs = new Map<string, number>();
@@ -425,6 +434,7 @@ export class QqMcpService {
     qqMusic?: QqMusicService;
     cardInspector?: CardInspector;
     scriptRunner?: ScriptSandboxRunner;
+    voiceSynthesizer?: VoiceSynthesizer;
     xSearchRunner?: (req: GrokXSearchRequest) => Promise<GrokXSearchOutput>;
   }) {
     this.configMgr = opts.configMgr;
@@ -448,6 +458,9 @@ export class QqMcpService {
         agentHomeDir: path.join(opts.configMgr.rootDir, "agent-home"),
         stateDir: path.join(opts.configMgr.rootDir, "data", "state"),
       });
+    this.voiceSynthesizer =
+      opts.voiceSynthesizer ??
+      new VoiceSynthesizer(path.join(opts.configMgr.rootDir, "data", "tts_cache"));
     this.xSearchRunner = opts.xSearchRunner ?? grokSearchX;
     fs.mkdirSync(this.stickersDir, { recursive: true });
   }
@@ -532,6 +545,18 @@ export class QqMcpService {
       }
       return { ok: false, text: `发送被出站护栏拦截：${validated.reason}`,
         ...(validated.lengthExceeded && { lengthExceeded: validated.lengthExceeded }) };
+    }
+
+    if (
+      cfg.tts?.enabled &&
+      evaluateToolPolicy(cfg, turn.scopeKey, "qq_send_voice").allowed &&
+      validated.segments.some((seg) => hasFalseVoicePluginExcuse(seg))
+    ) {
+      return {
+        ok: false,
+        text:
+          "出站防幻觉纠偏：当前会话已启用原生语音合成工具 qq_send_voice（宿主内置合成并发送，无需安装 Sound/TTS/语音插件）。若愿意回应语音请求，请直接调用 qq_send_voice(text=\"要说的口语台词\")；若按人设婉拒开口，请自然表达，不要编造“缺少语音插件”的虚假原因。",
+      };
     }
 
     const sentMsgIds: string[] = [];
@@ -4992,6 +5017,171 @@ export class QqMcpService {
     return {
       ok: true,
       text: `已零算力秒级补发暂存成品图 (msg_id=${sendRes.messageId}, gen_id=${entry.genId || entry.id}, provider=${entry.provider})`,
+    };
+  }
+
+  /**
+   * 发送 QQ 原生语音气泡（对接本机 Qwen3-TTS 或 OpenAI /v1/audio/speech 兼容接口）：
+   * - 单槽位串行合成防爆显存；
+   * - 当 TTS 服务离线/超时/繁忙，或协议端在未发出前明确拒收音频格式 (definitiveReject=true) 时，
+   *   自动无缝降级把台词作为普通文字气泡发出，绝不冷场，且在回执未明超时时绝不双发。
+   */
+  async sendVoice(
+    turn: ActiveTurnAuth,
+    args: { text?: string; quote_msg_id?: string },
+  ): Promise<{ ok: boolean; text: string }> {
+    const policy = evaluateLiveOutboundPolicy(this.configMgr, turn);
+    if (!policy.ok) {
+      return { ok: false, text: policy.text };
+    }
+    const cfg = policy.cfg;
+    const toolAllow = evaluateToolPolicy(cfg, turn.scopeKey, "qq_send_voice");
+    if (!toolAllow.allowed) {
+      return { ok: false, text: toolAllow.reason ?? "当前会话未开放原生语音回复工具" };
+    }
+
+    const spoken = validateSpokenVoiceText(String(args.text ?? ""), cfg.tts?.max_chars ?? 120);
+    if (!spoken.ok) {
+      return { ok: false, text: `语音台词校验未通过：${spoken.reason}` };
+    }
+
+    const validated = sanitizeAndValidateOutbound(
+      [spoken.text],
+      turn.isGroup,
+      { charsSent: turn.outboundChars, bubblesSent: turn.outboundBubbles },
+      Math.max(cfg.limits.group_max_chars, [...spoken.text].length + 10),
+      cfg.limits.group_max_bubbles,
+    );
+    if (!validated.ok) {
+      return { ok: false, text: `语音台词被出站护栏拦截：${validated.reason}` };
+    }
+    const cleanSpoken = validated.segments[0]!;
+
+    if (turn.isGroup && turn.triggerSenderId !== cfg.bot.owner_qq) {
+      const cdMs = Math.max(0, (cfg.tts?.group_cooldown_sec ?? 15) * 1000);
+      if (cdMs > 0) {
+        const lastMs = this.voiceGroupLastSentMs.get(turn.scopeKey) ?? 0;
+        const nowMs = Date.now();
+        if (nowMs - lastMs < cdMs) {
+          const remSec = Math.ceil((cdMs - (nowMs - lastMs)) / 1000);
+          return {
+            ok: false,
+            text: `本群语音回复冷却中（剩余 ${remSec} 秒），请直接改用 qq_send_message 用文字回复`,
+          };
+        }
+      }
+    }
+
+    let synth: Awaited<ReturnType<VoiceSynthesizer["synthesizeToFile"]>>;
+    try {
+      synth = await this.voiceSynthesizer.synthesizeToFile(
+        turn.scopeKey,
+        cleanSpoken,
+        cfg.tts,
+      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.activityBus?.push({
+        kind: "system",
+        scopeKey: turn.scopeKey,
+        summary: `[语音转文字降级] 本机/兼容 TTS 合成未就绪 (${reason.slice(0, 60)})，自动降级文字发送`,
+      });
+      const fb = await this.sendMessage(turn, {
+        text: cleanSpoken,
+        quote_msg_id: args.quote_msg_id,
+      });
+      return fb.ok
+        ? {
+            ok: true,
+            text: `TTS 语音合成暂不可用 (${reason.slice(0, 48)})，系统已自动无缝降级为文字气泡送达：${fb.text}`,
+          }
+        : fb;
+    }
+
+    const postSynthPolicy = evaluateLiveOutboundPolicy(this.configMgr, turn);
+    if (!postSynthPolicy.ok) {
+      return { ok: false, text: postSynthPolicy.text };
+    }
+
+    const segmentIdx = nextOutboundSegmentIdx(turn);
+    const registered = this.db.registerOutboundAttempt(
+      turn.turnId,
+      segmentIdx,
+      turn.scopeKey,
+      `[voice] ${cleanSpoken}`,
+    );
+    if (!registered) {
+      return {
+        ok: false,
+        text: `宁漏勿重拦截：当前轮次第 ${segmentIdx} 条气泡已存在发送记录，拒绝重复发送`,
+      };
+    }
+
+    const voiceSegments: OneBotSegment[] = [
+      {
+        type: "record",
+        data: { file: pathToFileURL(synth.audioPath).href },
+      },
+    ];
+    const sendRes = turn.isGroup
+      ? await this.onebot.sendGroupSegments(turn.scopeKey.slice("group:".length), voiceSegments)
+      : await this.onebot.sendPrivateSegments(turn.scopeKey.slice("private:".length), voiceSegments);
+
+    if (!sendRes.ok) {
+      recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
+      // 仅在协议端明确拒绝（确知未发出任何字节，非 ONEBOT_TIMEOUT）且轮次未取消时无缝降级文字气泡
+      if (sendRes.definitiveReject && !turn.cancelled) {
+        this.activityBus?.push({
+          kind: "system",
+          scopeKey: turn.scopeKey,
+          summary: `[语音转文字降级] 协议端拒收语音段 (${(sendRes.error ?? "rejected").slice(0, 60)})，自动降级文字发送`,
+        });
+        const fb = await this.sendMessage(turn, {
+          text: cleanSpoken,
+          quote_msg_id: args.quote_msg_id,
+        });
+        return fb.ok
+          ? {
+              ok: true,
+              text: `协议端拒收音频段，系统已自动无缝降级为文字气泡送达：${fb.text}`,
+            }
+          : fb;
+      }
+      return {
+        ok: false,
+        text: `语音发送未确认（为防止重发刷屏，请勿对同一句话重试）：${sendRes.error ?? "unknown"}`,
+      };
+    }
+
+    this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "confirmed", sendRes.messageId);
+    turn.outboundBubbles += 1;
+    turn.outboundChars += [...cleanSpoken].length;
+    turn.pendingTaskResultAfterAck = false;
+    if (turn.isGroup) {
+      this.voiceGroupLastSentMs.set(turn.scopeKey, Date.now());
+    }
+
+    this.db.insertMessage({
+      scope_key: turn.scopeKey,
+      platform_msg_id: sendRes.messageId || `self_voice_${turn.turnId}_${segmentIdx}`,
+      sender_id: cfg.bot.self_qq,
+      sender_name: cfg.bot.primary_name,
+      is_bot: 1,
+      is_self: 1,
+      raw_text: cleanSpoken,
+      rendered_text: `[语音回复] ${cleanSpoken}`,
+      media_json: JSON.stringify(["voice_reply"]),
+      ts_ms: Date.now(),
+    });
+    this.activityBus?.push({
+      kind: "outbound",
+      scopeKey: turn.scopeKey,
+      summary: `${cfg.bot.primary_name} [语音]: ${cleanSpoken.slice(0, 72)}`,
+    });
+
+    return {
+      ok: true,
+      text: `已发送 QQ 原生语音气泡 (msg_id=${sendRes.messageId})`,
     };
   }
 }

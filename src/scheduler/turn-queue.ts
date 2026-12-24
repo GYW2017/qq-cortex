@@ -80,6 +80,88 @@ export interface SchedulerAttentionSnapshot {
   gateStats: GateStatsSnapshot;
 }
 
+const QUOTED_MSG_ID_IN_TEXT_RE = /\[(?:回复|引用)\s+msg_id=([a-zA-Z0-9_:-]+)/g;
+const MEDIA_ID_REF_IN_TEXT_RE = /\bmedia_id=((?:img|gen|stk|avt|vid|aud|file|img_draft)_[a-zA-Z0-9_-]+)/gi;
+
+/**
+ * 提取当前轮次新增未读 / 直达呼叫 / 焦点消息所显式引用的全部历史平台 msg_id，
+ * 以便在历史背景折叠时为被本轮引用的旧消息保留完整展开配额。
+ */
+export function extractQuotedMessageIdsFromTurn(
+  recent: readonly StoredMessage[],
+  newMsgIds: ReadonlySet<string>,
+  pinnedIds: ReadonlySet<string>,
+  focusedMsgId?: string,
+): Set<string> {
+  const quoted = new Set<string>();
+  for (const m of recent) {
+    const isTriggerCandidate =
+      newMsgIds.has(m.platform_msg_id) ||
+      pinnedIds.has(m.platform_msg_id) ||
+      (Boolean(focusedMsgId) && m.platform_msg_id === focusedMsgId);
+    if (!isTriggerCandidate) continue;
+
+    if (m.media_json) {
+      try {
+        const arr = JSON.parse(m.media_json);
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            const s = String(item ?? "");
+            if (s.startsWith("reply:") && s.length > 6) {
+              quoted.add(s.slice(6).trim());
+            }
+          }
+        }
+      } catch {
+        // ignore malformed media_json
+      }
+    }
+
+    const text = String(m.rendered_text ?? "");
+    QUOTED_MSG_ID_IN_TEXT_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = QUOTED_MSG_ID_IN_TEXT_RE.exec(text)) !== null) {
+      if (match[1]) quoted.add(match[1]);
+    }
+  }
+  return quoted;
+}
+
+/**
+ * 对历史背景中的旧长消息执行差异化字节/字数配额裁剪：
+ * - 普通未被本轮引用的旧长文（如早先展开的长合并转发、大段卡片摘要）折叠至 unquotedBudget（默认 360 字），防止挤占相邻对话；
+ * - 若该旧消息被本轮发言显式引用（isQuoted=true），自动豁免并放大至 quotedBudget（默认 1600 字）；
+ * - 折叠时自动抢救被截断尾部的 media_id 索引，确保“把上面那张图改一下”不会丢失历史媒体编号。
+ */
+export function compactHistoricalTurnMessageBody(
+  body: string,
+  opts: { isQuoted: boolean; unquotedBudget?: number; quotedBudget?: number },
+): string {
+  const text = String(body ?? "");
+  const limit = opts.isQuoted
+    ? Math.max(400, opts.quotedBudget ?? 1600)
+    : Math.max(120, opts.unquotedBudget ?? 360);
+  const chars = [...text];
+  if (chars.length <= limit) return text;
+
+  const head = chars.slice(0, limit).join("");
+  const tail = chars.slice(limit).join("");
+  const rescuedMediaIds: string[] = [];
+  MEDIA_ID_REF_IN_TEXT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = MEDIA_ID_REF_IN_TEXT_RE.exec(tail)) !== null) {
+    const id = m[1]!;
+    if (!head.includes(id) && !rescuedMediaIds.includes(id)) {
+      rescuedMediaIds.push(id);
+    }
+  }
+  const mediaSuffix =
+    rescuedMediaIds.length > 0
+      ? ` [保留媒体索引: ${rescuedMediaIds.map((id) => `media_id=${id}`).join(", ")}]`
+      : "";
+  return `${head}…[历史长文已折叠]${mediaSuffix}`;
+}
+
 function readHeadTrimmed(filePath: string, maxChars: number): string {
   if (!fs.existsSync(filePath)) return "";
   try {
@@ -1592,6 +1674,13 @@ export class TurnQueue {
       }
     }
 
+    const quotedOldIds = extractQuotedMessageIdsFromTurn(
+      recent,
+      opts.newMsgIds,
+      pinned,
+      opts.focusedMsgId,
+    );
+
     const earlierLines: string[] = [];
     const freshLines: string[] = [];
 
@@ -1601,15 +1690,23 @@ export class TurnQueue {
       const selfTag = m.is_self ? "[你自己]" : "";
       const botTag = !m.is_self && m.is_bot ? "[同群其他Bot]" : "";
       const directTag = pinned.has(m.platform_msg_id) && opts.isGroup ? "[本轮直接呼叫]" : "";
+      const isFresh = opts.newMsgIds.has(m.platform_msg_id);
+      const isQuotedOld = !isFresh && quotedOldIds.has(m.platform_msg_id);
+      const quotedTag = isQuotedOld ? "[被本轮引用]" : "";
       const safeSender = String(m.sender_name ?? m.sender_id)
         .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
         .replace(/\[/g, "［")
         .replace(/\]/g, "］")
         .trim()
         .slice(0, 48) || m.sender_id;
-      const safeBody = String(m.rendered_text ?? "").replace(/\r?\n/g, "\n  │ ");
-      const line = `[${t} msg_id=${m.platform_msg_id}] ${safeSender}(${m.sender_id})${ownerTag}${selfTag}${botTag}${directTag}: ${safeBody}`;
-      if (opts.newMsgIds.has(m.platform_msg_id)) {
+      const rawBody = String(m.rendered_text ?? "");
+      const budgetedBody =
+        isFresh || pinned.has(m.platform_msg_id)
+          ? rawBody
+          : compactHistoricalTurnMessageBody(rawBody, { isQuoted: isQuotedOld });
+      const safeBody = budgetedBody.replace(/\r?\n/g, "\n  │ ");
+      const line = `[${t} msg_id=${m.platform_msg_id}] ${safeSender}(${m.sender_id})${ownerTag}${selfTag}${botTag}${directTag}${quotedTag}: ${safeBody}`;
+      if (isFresh) {
         freshLines.push(line);
       } else {
         earlierLines.push(line);

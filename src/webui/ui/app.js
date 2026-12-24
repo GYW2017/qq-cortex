@@ -562,6 +562,37 @@ document.getElementById("chkChatSelfOnly")?.addEventListener("change", (e) => {
   }
 });
 
+let chatSearchDebounceTimer = null;
+document.getElementById("inpChatMsgSearch")?.addEventListener("input", (e) => {
+  const val = String(e.target.value || "").trim();
+  document.getElementById("btnClearChatMsgSearch")?.classList.toggle("hidden", !val);
+  if (chatSearchDebounceTimer) clearTimeout(chatSearchDebounceTimer);
+  chatSearchDebounceTimer = setTimeout(() => {
+    state.chatMsgQuery = val;
+    state.chatMessages = [];
+    state.chatMsgSig = "";
+    state.chatHasMore = false;
+    state.chatOldestId = 0;
+    if (state.selectedScope) {
+      void loadScopeMessages(state.selectedScope, { forceRender: true });
+    }
+  }, 240);
+});
+
+document.getElementById("btnClearChatMsgSearch")?.addEventListener("click", () => {
+  const inp = document.getElementById("inpChatMsgSearch");
+  if (inp) inp.value = "";
+  document.getElementById("btnClearChatMsgSearch")?.classList.add("hidden");
+  state.chatMsgQuery = "";
+  state.chatMessages = [];
+  state.chatMsgSig = "";
+  state.chatHasMore = false;
+  state.chatOldestId = 0;
+  if (state.selectedScope) {
+    void loadScopeMessages(state.selectedScope, { forceRender: true });
+  }
+});
+
 async function selectChatScope(scopeKey) {
   const changed = state.selectedScope !== scopeKey;
   state.selectedScope = scopeKey;
@@ -570,16 +601,20 @@ async function selectChatScope(scopeKey) {
     state.chatMsgSig = "";
     state.chatHasMore = false;
     state.chatOldestId = 0;
+    state.chatMsgQuery = "";
+    const inp = document.getElementById("inpChatMsgSearch");
+    if (inp) inp.value = "";
+    document.getElementById("btnClearChatMsgSearch")?.classList.add("hidden");
   }
   renderChatScopeList();
   await loadScopeMessages(scopeKey, { forceRender: true });
 }
 
-function computeMessagesSig(scopeKey, messages, hasMore, selfOnly) {
+function computeMessagesSig(scopeKey, messages, hasMore, selfOnly, query = "") {
   const tail = (messages || [])
     .map((m) => `${m.id}:${m.is_recalled}:${(m.rendered_text || "").length}`)
     .join(",");
-  return `${scopeKey}|${selfOnly ? 1 : 0}|${hasMore ? 1 : 0}|${tail}`;
+  return `${scopeKey}|${selfOnly ? 1 : 0}|${query}|${hasMore ? 1 : 0}|${tail}`;
 }
 
 function jumpToQuotedMessage(msgId) {
@@ -859,11 +894,23 @@ function renderChatMessagesDom(scopeKey, messages, hasMore, scrollMode = "bottom
 
   msgBox.replaceChildren();
   if (!messages || messages.length === 0) {
+    if (hasMore && state.chatMsgQuery) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "btn btn-ghost btn-xs chat-load-more";
+      moreBtn.textContent = "↑ 当前窗口未命中，继续向更早历史搜索";
+      moreBtn.addEventListener("click", () => void loadOlderScopeMessages(scopeKey, moreBtn));
+      msgBox.appendChild(moreBtn);
+    }
     const empty = document.createElement("div");
     empty.className = "text-muted text-sm";
-    empty.textContent = state.chatSelfOnly
-      ? "该会话暂无机器人发言记录（可取消右上角“仅看自身发言”查看全部对话）"
-      : "该会话暂无本地归档消息";
+    empty.textContent = state.chatMsgQuery
+      ? hasMore
+        ? `最近扫描窗口内暂未找到包含「${state.chatMsgQuery}」的消息，可点击上方按钮继续向更早历史搜索`
+        : `该会话全部历史中未找到包含「${state.chatMsgQuery}」的消息`
+      : state.chatSelfOnly
+        ? "该会话暂无机器人发言记录（可取消右上角“仅看自身发言”查看全部对话）"
+        : "该会话暂无本地归档消息";
     msgBox.appendChild(empty);
     return;
   }
@@ -872,7 +919,9 @@ function renderChatMessagesDom(scopeKey, messages, hasMore, scrollMode = "bottom
     const moreBtn = document.createElement("button");
     moreBtn.type = "button";
     moreBtn.className = "btn btn-ghost btn-xs chat-load-more";
-    moreBtn.textContent = "↑ 加载更早聊天记录";
+    moreBtn.textContent = state.chatMsgQuery
+      ? "↑ 继续向更早历史搜索匹配记录"
+      : "↑ 加载更早聊天记录";
     moreBtn.addEventListener("click", () => void loadOlderScopeMessages(scopeKey, moreBtn));
     msgBox.appendChild(moreBtn);
   }
@@ -892,9 +941,10 @@ function renderChatMessagesDom(scopeKey, messages, hasMore, scrollMode = "bottom
 
 async function loadOlderScopeMessages(scopeKey, btnEl) {
   if (!state.chatOldestId || state.selectedScope !== scopeKey) return;
+  const activeQuery = state.chatMsgQuery || "";
   if (btnEl) {
     btnEl.disabled = true;
-    btnEl.textContent = "正在加载更早记录…";
+    btnEl.textContent = activeQuery ? "正在向更早历史搜索…" : "正在加载更早记录…";
   }
   try {
     const params = new URLSearchParams({
@@ -902,40 +952,51 @@ async function loadOlderScopeMessages(scopeKey, btnEl) {
       limit: "100",
       beforeId: String(state.chatOldestId),
       ...(state.chatSelfOnly ? { selfOnly: "1" } : {}),
+      ...(activeQuery ? { q: activeQuery } : {}),
     });
     const d = await api(`/api/webui/chats/messages?${params}`);
-    if (state.selectedScope !== scopeKey) return;
+    if (state.selectedScope !== scopeKey || (state.chatMsgQuery || "") !== activeQuery) return;
     const older = d.messages || [];
     const existingIds = new Set(state.chatMessages.map((x) => x.id));
     const prepended = older.filter((x) => !existingIds.has(x.id));
     state.chatMessages = [...prepended, ...state.chatMessages];
     state.chatHasMore = Boolean(d.hasMore);
-    state.chatOldestId = state.chatMessages.length > 0 ? Number(state.chatMessages[0].id || 0) : 0;
+    state.chatOldestId = activeQuery
+      ? Number(d.oldestId || 0)
+      : state.chatMessages.length > 0
+        ? Number(state.chatMessages[0].id || 0)
+        : 0;
     state.chatMsgSig = computeMessagesSig(
       scopeKey,
       state.chatMessages,
       state.chatHasMore,
       state.chatSelfOnly,
+      activeQuery,
     );
     renderChatMessagesDom(scopeKey, state.chatMessages, state.chatHasMore, "prepend");
   } catch (err) {
     toast(err.message, true);
     if (btnEl) {
       btnEl.disabled = false;
-      btnEl.textContent = "↑ 加载更早聊天记录";
+      btnEl.textContent = activeQuery ? "↑ 继续向更早历史搜索匹配记录" : "↑ 加载更早聊天记录";
     }
   }
 }
 
 async function loadScopeMessages(scopeKey, opts = {}) {
+  const activeQuery = state.chatMsgQuery || "";
+  if (activeQuery && !opts.forceRender && state.chatMessages.length > 0) {
+    return;
+  }
   const info = state.chats.find((x) => x.scopeKey === scopeKey);
   const params = new URLSearchParams({
     scope: scopeKey,
     limit: "120",
     ...(state.chatSelfOnly ? { selfOnly: "1" } : {}),
+    ...(activeQuery ? { q: activeQuery } : {}),
   });
   const d = await api(`/api/webui/chats/messages?${params}`);
-  if (state.selectedScope !== scopeKey) return;
+  if (state.selectedScope !== scopeKey || (state.chatMsgQuery || "") !== activeQuery) return;
 
   document.getElementById("chatActiveTitle").textContent = info ? info.title : scopeKey;
   const sess = d.session;
@@ -947,12 +1008,14 @@ async function loadScopeMessages(scopeKey, opts = {}) {
   document.getElementById("btnDistillNow").disabled = false;
   document.getElementById("inpManualSend").disabled = false;
   document.getElementById("btnManualSend").disabled = false;
+  const searchInp = document.getElementById("inpChatMsgSearch");
+  if (searchInp) searchInp.disabled = false;
 
   const incoming = d.messages || [];
   let mergedMessages = incoming;
   let hasMore = Boolean(d.hasMore);
   // 若用户已向上翻阅加载了更早历史，保留已加载的早期记录并合并最新尾部消息
-  if (!opts.forceRender && state.chatMessages.length > incoming.length && incoming.length > 0) {
+  if (!activeQuery && !opts.forceRender && state.chatMessages.length > incoming.length && incoming.length > 0) {
     const firstNewId = incoming[0].id;
     const keptOlder = state.chatMessages.filter((x) => x.id < firstNewId);
     if (keptOlder.length > 0) {
@@ -961,11 +1024,15 @@ async function loadScopeMessages(scopeKey, opts = {}) {
     }
   }
 
-  const nextSig = computeMessagesSig(scopeKey, mergedMessages, hasMore, state.chatSelfOnly);
+  const nextSig = computeMessagesSig(scopeKey, mergedMessages, hasMore, state.chatSelfOnly, activeQuery);
   if (opts.forceRender || nextSig !== state.chatMsgSig) {
     state.chatMessages = mergedMessages;
     state.chatHasMore = hasMore;
-    state.chatOldestId = mergedMessages.length > 0 ? Number(mergedMessages[0].id || 0) : 0;
+    state.chatOldestId = activeQuery
+      ? Number(d.oldestId || 0)
+      : mergedMessages.length > 0
+        ? Number(mergedMessages[0].id || 0)
+        : 0;
     state.chatMsgSig = nextSig;
     renderChatMessagesDom(
       scopeKey,
@@ -1525,7 +1592,81 @@ function populateVisualConfigForm() {
   document.getElementById("cfVideoMaxSec").value = vcCfg.max_watch_duration_sec ?? 480;
   document.getElementById("cfVideoMaxMb").value = vcCfg.max_watch_mb ?? 20;
 
+  c.storage = c.storage || { message_retention_days: 0 };
+  const retEl = document.getElementById("cfMsgRetentionDays");
+  if (retEl) retEl.value = c.storage.message_retention_days ?? 0;
+
+  c.tts = c.tts || {
+    enabled: false,
+    provider: "openai_compatible",
+    api_url: "http://127.0.0.1:18793/v1/audio/speech",
+    api_key_env: "",
+    model: "qwen3-tts",
+    voice: "default",
+    response_format: "wav",
+    timeout_ms: 45000,
+    max_chars: 120,
+    group_cooldown_sec: 15,
+  };
+  if (document.getElementById("cfTtsEnabled")) {
+    document.getElementById("cfTtsEnabled").checked = Boolean(c.tts.enabled);
+    document.getElementById("cfTtsProvider").value = c.tts.provider || "openai_compatible";
+    document.getElementById("cfTtsApiUrl").value = c.tts.api_url || "http://127.0.0.1:18793/v1/audio/speech";
+    document.getElementById("cfTtsModel").value = c.tts.model || "qwen3-tts";
+    document.getElementById("cfTtsVoice").value = c.tts.voice || "default";
+    document.getElementById("cfTtsMaxChars").value = c.tts.max_chars ?? 120;
+    document.getElementById("cfTtsCooldown").value = c.tts.group_cooldown_sec ?? 15;
+    document.getElementById("cfTtsApiKeyEnv").value = c.tts.api_key_env || "";
+  }
+
+  renderGlobalToolPolicyChecks();
   renderGroupPolicyTable();
+}
+
+const VISUAL_TOOL_CAPABILITIES = [
+  ["sticker", "表情包"],
+  ["music", "点歌"],
+  ["browser_game", "网页游戏"],
+  ["sandbox_script", "代码沙箱"],
+  ["web_search", "联网检索"],
+  ["voice", "语音回复"],
+  ["alarm", "闹钟提醒"],
+  ["poke", "戳一戳"],
+];
+
+function ensureToolsPolicyDraft() {
+  const c = state.configDraft;
+  c.tools_policy = c.tools_policy || { disabled: [], by_group: {} };
+  c.tools_policy.disabled = Array.isArray(c.tools_policy.disabled) ? c.tools_policy.disabled : [];
+  c.tools_policy.by_group =
+    c.tools_policy.by_group && typeof c.tools_policy.by_group === "object"
+      ? c.tools_policy.by_group
+      : {};
+  return c.tools_policy;
+}
+
+function renderGlobalToolPolicyChecks() {
+  const wrap = document.getElementById("cfGlobalToolChecks");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  const tp = ensureToolsPolicyDraft();
+  for (const [capKey, capLabel] of [["draw", "AI 绘画"], ...VISUAL_TOOL_CAPABILITIES]) {
+    const lbl = document.createElement("label");
+    lbl.className = "checkbox-row text-xs";
+    lbl.style.marginRight = "12px";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = !tp.disabled.includes(capKey);
+    chk.addEventListener("change", () => {
+      tp.disabled = tp.disabled.filter((x) => x !== capKey);
+      if (!chk.checked) tp.disabled.push(capKey);
+      markConfigDirty(true);
+    });
+    const sp = document.createElement("span");
+    sp.textContent = `全局允许${capLabel}`;
+    lbl.append(chk, sp);
+    wrap.appendChild(lbl);
+  }
 }
 
 function getAllConfiguredGroupIds() {
@@ -1536,6 +1677,7 @@ function getAllConfiguredGroupIds() {
     ...(g.silent_groups || []),
     ...(g.blocked_groups || []),
     ...(g.nsfw_sticker_blocked_groups || []),
+    ...Object.keys((state.configDraft.tools_policy && state.configDraft.tools_policy.by_group) || {}),
     ...Object.keys(state.groupNames || {}),
   ]);
   return [...set].filter(Boolean).sort();
@@ -1632,6 +1774,36 @@ function renderGroupPolicyTable() {
     tdDraw.appendChild(chkDraw);
 
     tr.append(tdName, tdMode, tdThr, tdNsfw, tdDraw);
+
+    const tdCaps = document.createElement("td");
+    const capsWrap = document.createElement("div");
+    capsWrap.className = "row-gap-8 wrap";
+    const tp = ensureToolsPolicyDraft();
+    const grpRule = tp.by_group[gid] || { deny: [] };
+    const currentDeny = Array.isArray(grpRule.deny) ? grpRule.deny : [];
+    for (const [capKey, capLabel] of VISUAL_TOOL_CAPABILITIES) {
+      const lbl = document.createElement("label");
+      lbl.className = "checkbox-row text-xs";
+      const cBox = document.createElement("input");
+      cBox.type = "checkbox";
+      cBox.checked = !currentDeny.includes(capKey);
+      cBox.addEventListener("change", () => {
+        const rule = tp.by_group[gid] || (tp.by_group[gid] = { deny: [] });
+        rule.deny = (rule.deny || []).filter((x) => x !== capKey);
+        if (!cBox.checked) rule.deny.push(capKey);
+        if (rule.deny.length === 0 && (!rule.allow || rule.allow.length === 0)) {
+          delete tp.by_group[gid];
+        }
+        markConfigDirty(true);
+      });
+      const sp = document.createElement("span");
+      sp.textContent = capLabel;
+      lbl.append(cBox, sp);
+      capsWrap.appendChild(lbl);
+    }
+    tdCaps.appendChild(capsWrap);
+    tr.appendChild(tdCaps);
+
     tbody.appendChild(tr);
   }
 }
@@ -1780,6 +1952,38 @@ document.getElementById("btnCfgSave").addEventListener("click", async () => {
         24,
         Math.max(2, Number(document.getElementById("cfVideoMaxMb").value) || 20),
       );
+
+      c.storage = c.storage || { message_retention_days: 0 };
+      c.storage.message_retention_days = Math.min(
+        3650,
+        Math.max(0, Math.floor(Number(document.getElementById("cfMsgRetentionDays")?.value) || 0)),
+      );
+
+      c.tts = c.tts || {};
+      if (document.getElementById("cfTtsEnabled")) {
+        c.tts.enabled = document.getElementById("cfTtsEnabled").checked;
+        c.tts.provider = document.getElementById("cfTtsProvider").value || "openai_compatible";
+        c.tts.api_url =
+          document.getElementById("cfTtsApiUrl").value.trim() ||
+          "http://127.0.0.1:18793/v1/audio/speech";
+        c.tts.model = document.getElementById("cfTtsModel").value.trim() || "qwen3-tts";
+        c.tts.voice = document.getElementById("cfTtsVoice").value.trim() || "default";
+        c.tts.response_format = c.tts.response_format || "wav";
+        c.tts.timeout_ms = c.tts.timeout_ms || 45000;
+        c.tts.max_chars = Math.min(
+          300,
+          Math.max(20, Math.floor(Number(document.getElementById("cfTtsMaxChars").value) || 120)),
+        );
+        c.tts.group_cooldown_sec = Math.min(
+          3600,
+          Math.max(0, Math.floor(Number(document.getElementById("cfTtsCooldown").value) || 0)),
+        );
+        c.tts.api_key_env = document
+          .getElementById("cfTtsApiKeyEnv")
+          .value.trim()
+          .replace(/[^A-Za-z0-9_]/g, "");
+      }
+      ensureToolsPolicyDraft();
 
       saved = await api("/api/webui/config/visual", {
         method: "PUT",

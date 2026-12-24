@@ -162,3 +162,27 @@ max_calls_per_turn = 3
 # 支持绝对路径（如虚拟环境 python.exe / venv/bin/python）或系统 PATH 中的 "python" / "python3"
 python_bin = "python"
 disabled_groups = []
+
+[tools_policy]
+# 全局禁用的工具名或能力组（可选能力组: "draw", "sticker", "music", "browser_game", "voice", "sandbox_script", "web_search", "alarm", "poke"）
+disabled = []
+# 按群精细工具权限表示例：
+# [tools_policy.by_group."200000001"]
+# deny = [ "draw", "browser_game", "music" ]
+
+[storage]
+# 历史消息保留天数（0 = 永久保留；大于 0 时仅对已完成睡眠蒸馏的超期旧消息按单批 256 条无锁渐进清理）
+message_retention_days = 0
+
+[tts]
+# 原生 QQ 语音气泡回复（默认关闭；未启用时完全隐藏 qq_send_voice 工具，开启后若 TTS 离线自动无缝降级为文字气泡）
+enabled = false
+provider = "openai_compatible"
+api_url = "http://127.0.0.1:18793/v1/audio/speech"
+api_key_env = ""
+model = "qwen3-tts"
+voice = "default"
+response_format = "wav"
+timeout_ms = 45000
+max_chars = 120
+group_cooldown_sec = 15

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { z } from "zod";
+import { ToolPolicySchema } from "./guard/tool-policy.ts";
 
 export const CODEX_CHAT_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 export const CodexModelId = z.string().trim().max(100).regex(/^[\w.-]*$/);
@@ -176,6 +177,34 @@ const ConfigSchema = z.object({
       max_calls_per_turn: z.number().int().min(1).max(8).default(3),
       python_bin: z.string().default("python"),
       disabled_groups: z.array(z.string()).default([]),
+    })
+    .default({}),
+  tools_policy: ToolPolicySchema.default({}),
+  storage: z
+    .object({
+      message_retention_days: z.number().int().min(0).max(3650).default(0),
+    })
+    .default({}),
+  tts: z
+    .object({
+      enabled: z.boolean().default(false),
+      provider: z.enum(["openai_compatible", "qwen3_tts"]).default("openai_compatible"),
+      api_url: z.string().default("http://127.0.0.1:18793/v1/audio/speech"),
+      api_key_env: z
+        .string()
+        .max(80)
+        .regex(/^[A-Za-z0-9_]*$/)
+        .default(""),
+      model: z.string().max(120).default("qwen3-tts"),
+      voice: z
+        .string()
+        .max(80)
+        .regex(/^[a-zA-Z0-9_.:-]*$/)
+        .default("default"),
+      response_format: z.enum(["wav", "mp3", "opus", "ogg"]).default("wav"),
+      timeout_ms: z.number().int().min(2000).max(180000).default(45000),
+      max_chars: z.number().int().min(20).max(300).default(120),
+      group_cooldown_sec: z.number().int().min(0).max(3600).default(15),
     })
     .default({}),
 });

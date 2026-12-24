@@ -183,7 +183,9 @@ const HEAVY_WORKER_EXPANSION_TOOLS = new Set([
 ]);
 export const HEAVY_WORKER_BLOCKED_MCP_TOOLS = new Set([
   "qq_send_message",
+  "qq_send_voice",
   "qq_send_sticker",
+  "qq_resend_pending_image",
   "qq_poke",
   "qq_send_music",
   "qq_send_morning_news",
@@ -193,6 +195,7 @@ export const HEAVY_WORKER_BLOCKED_MCP_TOOLS = new Set([
   "qq_cancel_task",
   "qq_list_tasks",
   "qq_browser_game",
+  "qq_probe_mcp",
 ]);
 
 function killProcessTreeWindows(pid: number | undefined): void {

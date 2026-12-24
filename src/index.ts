@@ -521,14 +521,7 @@ async function main(): Promise<void> {
             const isMcpToolCall =
               rawToolName === "call_mcp_tool" ||
               rawToolName.startsWith("bot-agy") ||
-              mcpRouter
-                .getTools()
-                .some(
-                  (t) =>
-                    rawToolName === t.name ||
-                    rawToolName.endsWith(`_${t.name}`) ||
-                    rawToolName.endsWith(`:${t.name}`),
-                );
+              mcpRouter.hasRegisteredTool(rawToolName);
             const rawReadPath = String(
               body.toolCall?.args?.AbsolutePath ??
                 body.toolCall?.args?.Path ??
@@ -583,7 +576,7 @@ async function main(): Promise<void> {
               JSON.stringify({
                 jsonrpc: "2.0",
                 id: rpc.id,
-                result: { tools: mcpRouter.getTools() },
+                result: { tools: mcpRouter.getTools(scopeHdr || undefined) },
               }),
             );
             return;
@@ -622,7 +615,7 @@ async function main(): Promise<void> {
               sessionPool.touchTurnActivity(procGenHdr);
             }
             heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, convId);
-            if (turn?.trace && mcpRouter.getTools().some((t) => t.name === toolName)) {
+            if (turn?.trace && mcpRouter.hasRegisteredTool(toolName)) {
               turn.trace.noteToolResult(toolName, out.isError);
               turn.trace.event("工具", toolName + (out.isError ? " 执行失败" : " 执行完成"));
             }

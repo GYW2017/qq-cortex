@@ -20,8 +20,8 @@ interface Options extends TaskOptions {
   clientFactory?: (options: CodexClientOptions) => Client;
 }
 
-function taskTools(router: DaemonMcpRouter) {
-  const tools = getCodexTools(router);
+function taskTools(router: DaemonMcpRouter, scopeKey?: string) {
+  const tools = getCodexTools(router, scopeKey);
   for (const t of tools) {
     if (!isTaskKind(t.name)) continue;
     Object.assign(t.inputSchema.properties as Fields, {
@@ -35,7 +35,7 @@ function taskTools(router: DaemonMcpRouter) {
       required:["msg_id"], additionalProperties:false}}];
 }
 
-function chatInstructions(snap: ConfigSnapshot, router: DaemonMcpRouter): string {
+function chatInstructions(snap: ConfigSnapshot, router: DaemonMcpRouter, scopeKey?: string): string {
   const persona = snap.personaText.replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, "");
   return [
     "你是 QQ 聊天助手。遵循下面的人设，工具与权限以本次提供的工具和末尾约束为准。",
@@ -59,7 +59,7 @@ function chatInstructions(snap: ConfigSnapshot, router: DaemonMcpRouter): string
     "如果只是你为了回答普通问题或自己想补充资料而查证，intent 填 autonomous，系统会静默执行。@你、私聊或出现疑问句本身不算委托。不要擅自画图或改图。",
     "合并多条未读消息时，派发和取消都必须用 source_msg_id 指明提出本次要求的人所发的那条新增消息。取消时 msg_id 另填原始委托的消息号。",
     "可用的动作及参数定义：",
-    JSON.stringify(taskTools(router)),
+    JSON.stringify(taskTools(router, scopeKey)),
   ].join("\n");
 }
 
@@ -266,7 +266,7 @@ export class CodexDriver implements AgentDriver {
       client = await this.ready();
       if (auth.cancelled) return failure("轮次已撤销");
       const saved = db.getScopeSession(scopeKey);
-      const baseInstructions = chatInstructions(snap, router);
+      const baseInstructions = chatInstructions(snap, router, scopeKey);
       const hash = createHash("sha256").update(JSON.stringify([baseInstructions, codex.model])).digest("hex").slice(0, 24);
       const params = { baseInstructions, model: codex.model || undefined };
       let opened: ThreadResult | undefined;
@@ -352,7 +352,7 @@ export class CodexDriver implements AgentDriver {
   // validated decisions from this turn can reach the existing QQ router.
   private async runActions(client: Client, auth: ActiveTurnAuth, prompt: string, effort: string, timeoutMs: number) {
     const { router, agentHomeDir } = this.opts;
-    const actions = ["silent", ...taskTools(router).map(t => t.name)];
+    const actions = ["silent", ...taskTools(router, auth.scopeKey).map(t => t.name)];
     const actionSchema = (allowed: string[]) => ({
       type: "object", additionalProperties: false, required: ["action", "arguments_json"],
       properties: { action: {type: "string", enum: allowed}, arguments_json: {

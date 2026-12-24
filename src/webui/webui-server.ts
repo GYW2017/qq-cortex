@@ -685,7 +685,12 @@ export class WebUiController {
       cleanText = cleanText.replace(sCard[0], "").trim();
     }
 
-    cleanText = cleanText.trim();
+    cleanText = cleanText
+      .replace(/(?:data:[\w.+/-]+(?:;[\w=-]+)*;base64,|base64:\/\/)[^\s]+/gi, "[内联媒体数据已折叠]")
+      .replace(/(?:https?:)?\/\/[^\s<>"')\]]+/gi, (u) =>
+        /[?&](?:rkey|auth_token|access_token|skey)=/i.test(u) ? "[临时签名媒体链接已脱敏]" : u,
+      )
+      .trim();
     if (cleanText === "[空消息]" && (media.length > 0 || musicCard || shareCard)) {
       cleanText = "";
     }
@@ -1048,29 +1053,52 @@ export class WebUiController {
       const limit = Math.min(300, Math.max(10, Number(urlObj.searchParams.get("limit") ?? 120)));
       const beforeId = Number(urlObj.searchParams.get("beforeId") ?? 0);
       const selfOnly = urlObj.searchParams.get("selfOnly") === "1";
+      const searchQuery = String(urlObj.searchParams.get("q") ?? "").trim().slice(0, 120);
       if (!scopeKey) {
         sendJson(res, 400, { ok: false, error: "缺少 scope 参数" });
         return;
       }
 
-      const clauses = ["scope_key = ?"];
-      const params: Array<string | number> = [scopeKey];
-      if (selfOnly) {
-        clauses.push("is_self = 1");
-      }
-      if (Number.isInteger(beforeId) && beforeId > 0) {
-        clauses.push("id < ?");
-        params.push(beforeId);
-      }
-      params.push(limit + 1);
+      this.db.maybePruneExpiredMessages(cfg.storage?.message_retention_days ?? 0);
 
-      const fetched = this.db.db
-        .prepare(
-          `SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`,
-        )
-        .all(...params) as Array<Record<string, unknown>>;
-      const hasMore = fetched.length > limit;
-      const rows = (hasMore ? fetched.slice(0, limit) : fetched).reverse();
+      let rows: Array<Record<string, unknown>>;
+      let hasMore = false;
+      let oldestId = 0;
+
+      if (searchQuery) {
+        const searched = this.db.searchScopeMessagesBounded({
+          scopeKey,
+          query: searchQuery,
+          beforeId: Number.isInteger(beforeId) && beforeId > 0 ? beforeId : 0,
+          selfOnly,
+          limit,
+        });
+        rows = searched.rows;
+        hasMore = searched.hasMore;
+        oldestId =
+          searched.nextBeforeId ||
+          (rows.length > 0 ? Number(rows[0]!.id ?? 0) : 0);
+      } else {
+        const clauses = ["scope_key = ?"];
+        const params: Array<string | number> = [scopeKey];
+        if (selfOnly) {
+          clauses.push("is_self = 1");
+        }
+        if (Number.isInteger(beforeId) && beforeId > 0) {
+          clauses.push("id < ?");
+          params.push(beforeId);
+        }
+        params.push(limit + 1);
+
+        const fetched = this.db.db
+          .prepare(
+            `SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`,
+          )
+          .all(...params) as Array<Record<string, unknown>>;
+        hasMore = fetched.length > limit;
+        rows = (hasMore ? fetched.slice(0, limit) : fetched).reverse();
+        oldestId = rows.length > 0 ? Number(rows[0]!.id ?? 0) : 0;
+      }
 
       const byPlatformId = new Map<string, Record<string, unknown>>();
       for (const r of rows) {
@@ -1089,8 +1117,9 @@ export class WebUiController {
       sendJson(res, 200, {
         ok: true,
         scopeKey,
+        ...(searchQuery ? { searchQuery } : {}),
         hasMore,
-        oldestId: rows.length > 0 ? Number(rows[0]!.id ?? 0) : 0,
+        oldestId,
         session: this.db.getScopeSession(scopeKey) ?? null,
         messages: enrichedMessages,
         activities: scopeActivities,
@@ -1232,6 +1261,9 @@ export class WebUiController {
       else if (nextConfig.codex && typeof nextConfig.codex === "object" && !Array.isArray(nextConfig.codex)) {
         nextConfig.codex = { ...cfg.codex, ...nextConfig.codex };
       }
+      if (nextConfig.tools_policy === undefined) nextConfig.tools_policy = cfg.tools_policy;
+      if (nextConfig.storage === undefined) nextConfig.storage = cfg.storage;
+      if (nextConfig.tts === undefined) nextConfig.tts = cfg.tts;
       const parsed = CodexConfigSchema.safeParse(nextConfig.codex);
       if (!parsed.success) {
         sendJson(res, 400, { ok:false, error:"Codex 配置无效，请检查模型和推理力度。" });

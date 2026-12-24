@@ -304,6 +304,10 @@ export class SleepRunner {
       }
       this.cleanupExpiredMediaCache(now);
       this.db.pruneExpiredRuntimeData(now);
+      this.db.maybePruneExpiredMessages(
+        this.configMgr.snapshot.config.storage?.message_retention_days ?? 0,
+        now,
+      );
     } finally {
       this.running = false;
     }

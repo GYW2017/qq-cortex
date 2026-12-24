@@ -79,6 +79,49 @@ function describeAgeZh(tsMs: number, nowMs: number): string {
   return `${Math.floor(diffHr / 24)}天前`;
 }
 
+function formatFixedHourMinute(tsMs: number): string {
+  const d = new Date(tsMs);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+/**
+ * 整块步进历史窗口选择器（KV Cache 前缀稳定优化）：
+ * - 在 [keepMin, maxWindow] 区间内锚定同一起始消息 ID，使后续连续 (maxWindow - keepMin + 1) 轮对话的历史块只追加不滑动；
+ * - 超出 maxWindow 或原锚点被撤回/滑出缓冲时，一次性整块推进锚点至最新 keepMin 起点。
+ */
+export function selectPrefixStableGateHistory(
+  recentContext: readonly StoredMessage[],
+  currentAnchorId: number | undefined,
+  opts?: { keepMin?: number; maxWindow?: number },
+): { slice: StoredMessage[]; nextAnchorId: number | undefined } {
+  const keepMin = Math.max(2, opts?.keepMin ?? 8);
+  const maxWindow = Math.max(keepMin + 2, opts?.maxWindow ?? 12);
+  if (recentContext.length === 0) {
+    return { slice: [], nextAnchorId: undefined };
+  }
+  if (currentAnchorId !== undefined) {
+    const idx = recentContext.findIndex((m) => m.id === currentAnchorId);
+    if (idx >= 0) {
+      const lenFromAnchor = recentContext.length - idx;
+      if (lenFromAnchor <= maxWindow) {
+        return {
+          slice: recentContext.slice(idx),
+          nextAnchorId: currentAnchorId,
+        };
+      }
+    }
+  }
+  const startIdx =
+    recentContext.length > keepMin ? recentContext.length - keepMin : 0;
+  const slice = recentContext.slice(startIdx);
+  return {
+    slice,
+    nextAnchorId: slice[0]?.id,
+  };
+}
+
 function extractBasePersonaSummary(personaText: string, maxChars = 520): string {
   let body = personaText.replace(/^---[\s\S]*?---\s*/m, "").trim();
   const cutMarkers = ["## 一、开口与沉默规则", "## 二、沟通风格与工具原则", "## 工具", "## 可用工具"];
@@ -274,6 +317,8 @@ export class Local4BGate {
   private readonly skippedBatchesByGroup = new Map<string, number>();
   private readonly groupTopics = new Map<string, GroupTopic>();
   private readonly pendingTopicUpdates = new Map<string, symbol>();
+  /** groupId -> prefix-stable historical anchor row id (advances in whole blocks to preserve llama.cpp KV cache) */
+  private readonly historyAnchorIdByGroup = new Map<string, number>();
   private readonly stats: GateStatsSnapshot = {
     evaluated: 0,
     woke: 0,
@@ -331,6 +376,7 @@ export class Local4BGate {
 
   clearGroupTopic(groupId: string): void {
     this.groupTopics.delete(groupId);
+    this.historyAnchorIdByGroup.delete(groupId);
     // 撤回或手动重置后，已读过旧消息的在途推理不能恢复摘要。
     this.pendingTopicUpdates.delete(groupId);
   }
@@ -352,7 +398,21 @@ export class Local4BGate {
     this.groupTopics.set(groupId, { text, updatedAtMs });
   }
 
+  private selectHistoryWindowForGroup(groupId: string, recentContext: StoredMessage[]): StoredMessage[] {
+    const selected = selectPrefixStableGateHistory(
+      recentContext,
+      this.historyAnchorIdByGroup.get(groupId),
+    );
+    if (selected.nextAnchorId !== undefined) {
+      this.historyAnchorIdByGroup.set(groupId, selected.nextAnchorId);
+    } else {
+      this.historyAnchorIdByGroup.delete(groupId);
+    }
+    return selected.slice;
+  }
+
   private formatConversationForGate(opts: {
+    groupId?: string;
     mode: GateMode;
     recentContext: StoredMessage[];
     newBatch: StoredMessage[];
@@ -382,15 +442,25 @@ export class Local4BGate {
       return slot;
     };
 
-    const formatLine = (m: StoredMessage): string => {
+    // 历史背景行采用固定墙钟时刻 [HH:MM]（不随 nowMs 每秒跳变），确保相邻轮次的前缀字节 100% 稳定可命中 KV Cache
+    const formatHistoryLine = (m: StoredMessage): string => {
+      const hm = m.ts_ms > 0 ? `[${formatFixedHourMinute(m.ts_ms)}] ` : "";
+      const text = gateData(String(m.rendered_text ?? ""));
+      const clipped = [...text].length > 240 ? `${[...text].slice(0, 240).join("")}…` : text;
+      return `${hm}${labelSpeaker(m)}: ${clipped}`;
+    };
+
+    const formatUnreadLine = (m: StoredMessage): string => {
       const age = m.ts_ms > 0 ? `[${describeAgeZh(m.ts_ms, opts.nowMs)}] ` : "";
       const text = gateData(String(m.rendered_text ?? ""));
       const clipped = [...text].length > 240 ? `${[...text].slice(0, 240).join("")}…` : text;
       return `${age}${labelSpeaker(m)}: ${clipped}`;
     };
 
-    const historySlice = opts.recentContext.slice(-10);
-    // 先遍历编号以保持历史与未读中的同一群友编号一致
+    const historySlice = opts.groupId
+      ? this.selectHistoryWindowForGroup(opts.groupId, opts.recentContext)
+      : opts.recentContext.slice(-10);
+    // 先遍历历史再遍历新增未读：在整块步进周期内 historySlice 仅在尾部追加，群友编号前缀天然保持不变
     for (const m of historySlice) labelSpeaker(m);
     for (const m of opts.newBatch) labelSpeaker(m);
 
@@ -398,24 +468,26 @@ export class Local4BGate {
       opts.lastBotReplyMs > 0
         ? `${botCfg.primary_name}上次在本群发言于 ${describeAgeZh(opts.lastBotReplyMs, opts.nowMs)}`
         : `${botCfg.primary_name}近期未在本群发言`;
+    const refClock = opts.nowMs > 0 ? `｜当前时刻 ${formatFixedHourMinute(opts.nowMs)}` : "";
 
     const sceneHeader =
       opts.mode === "hot"
-        ? `[场景：P2 热群跟进（${botCfg.primary_name}刚参与过本群对话，重点判断新增未读是否在顺着话茬追问/互动，或话还没说完需 defer）｜新增未读 ${opts.newBatch.length} 条｜${lastAgo}]`
-        : `[场景：P3 冷群观察（${botCfg.primary_name}近期未发言，仅在具体求助/疑问或高价值契合话题时才 wake，普通闲聊水群一律 ignore）｜新增未读 ${opts.newBatch.length} 条｜${lastAgo}]`;
+        ? `[场景：P2 热群跟进（${botCfg.primary_name}刚参与过本群对话，重点判断新增未读是否在顺着话茬追问/互动，或话还没说完需 defer）｜新增未读 ${opts.newBatch.length} 条${refClock}｜${lastAgo}]`
+        : `[场景：P3 冷群观察（${botCfg.primary_name}近期未发言，仅在具体求助/疑问或高价值契合话题时才 wake，普通闲聊水群一律 ignore）｜新增未读 ${opts.newBatch.length} 条${refClock}｜${lastAgo}]`;
 
-    const historyLines = historySlice.map(formatLine);
+    const historyLines = historySlice.map(formatHistoryLine);
     const unreadLines = opts.newBatch.map((m, idx) =>
-      opts.newBatch.length > 1 ? `[#${idx + 1}] ${formatLine(m)}` : formatLine(m),
+      opts.newBatch.length > 1 ? `[#${idx + 1}] ${formatUnreadLine(m)}` : formatUnreadLine(m),
     );
 
+    // 前缀缓存友好布局：固定不变/只追加的历史背景块前置，所有随轮次跳变的动态场景头、旧话题年龄与新增未读统一置后
     return [
+      ...(historyLines.length > 0 ? historyLines : ["（无更早历史背景）"]),
+      "--- 以上为历史背景 / 以下为新增未读 ---",
       sceneHeader,
       ...(opts.priorTopic ? [
         `[本群旧话题，仅供理解指代，${describeAgeZh(opts.priorTopic.updatedAtMs, opts.nowMs)}] ${JSON.stringify(opts.priorTopic.text)}`,
       ] : []),
-      ...(historyLines.length > 0 ? historyLines : ["（无更早历史背景）"]),
-      "--- 以上为历史背景 / 以下为新增未读 ---",
       ...unreadLines,
     ].join("\n");
   }
@@ -507,6 +579,7 @@ export class Local4BGate {
 
     const priorTopic = this.getGroupTopic(opts.groupId, nowMs);
     const userBlock = this.formatConversationForGate({
+      groupId: opts.groupId,
       mode,
       recentContext: opts.recentContext.filter(inGroup),
       newBatch,

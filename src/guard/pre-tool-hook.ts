@@ -4,6 +4,7 @@ import path from "node:path";
 import { scopeToSafeDir, type AppConfig } from "../config.ts";
 import type { DrawingManager } from "../drawing/image-provider.ts";
 import type { FollowupImages, ViewedImage } from "../drivers/followup-images.ts";
+import { evaluateToolPolicy } from "./tool-policy.ts";
 import type { TurnTrace } from "../scheduler/turn-trace.ts";
 import { HEAVY_WORKER_BLOCKED_MCP_TOOLS } from "../scheduler/heavy-task-manager.ts";
 
@@ -578,6 +579,10 @@ export class PreToolGuard {
           return { decision: "deny", reason: auth.reason! };
         }
       }
+      const policyCheck = evaluateToolPolicy(config, turn.scopeKey, subToolName);
+      if (!policyCheck.allowed) {
+        return { decision: "deny", reason: policyCheck.reason! };
+      }
       const subArgs =
         mcpKind.kind === "wrapper"
           ? normalizeMcpSubArgs(args.Arguments ?? args.arguments ?? args.args ?? {})
@@ -713,8 +718,12 @@ export class PreToolGuard {
       return { decision: "allow" };
     }
 
-    // 3. 群聊 search_web / read_url_content 单轮次数上限
+    // 3. 群聊 search_web / read_url_content 单轮次数上限与工具策略校验
     if (WEB_SEARCH_TOOLS.has(toolName)) {
+      const searchPolicy = evaluateToolPolicy(config, turn.scopeKey, toolName);
+      if (!searchPolicy.allowed) {
+        return { decision: "deny", reason: searchPolicy.reason! };
+      }
       if (turn.isHeavyBackgroundWorker) {
         const budget = turn.heavyBudgetCheck?.(toolName);
         if (budget?.block) {
@@ -745,6 +754,10 @@ export class PreToolGuard {
       String(args.TypeName ?? args.typeName ?? "").trim() === "image-generator";
 
     if (toolName === "generate_image" || isImageSubagent) {
+      const drawPolicy = evaluateToolPolicy(config, turn.scopeKey, "generate_image");
+      if (!drawPolicy.allowed) {
+        return { decision: "deny", reason: drawPolicy.reason! };
+      }
       if (config.drawing.provider !== "agy_builtin" && config.drawing.provider !== "grok_first") {
         return {
           decision: "deny",
@@ -829,7 +842,7 @@ export class PreToolGuard {
       return { decision: "allow" };
     }
 
-    // 5. 浏览器子代理：白名单校验 + 群级共享冷却
+    // 5. 浏览器子代理：白名单校验 + 工具策略校验 + 群级共享冷却
     if (toolName === "invoke_subagent" || toolName === "browser_subagent") {
       if (turn.isHeavyBackgroundWorker) {
         return {
@@ -845,6 +858,10 @@ export class PreToolGuard {
             reason: `安全边界拦截：仅允许调用 browser 子代理（拒绝 "${subType}"）`,
           };
         }
+      }
+      const browserPolicy = evaluateToolPolicy(config, turn.scopeKey, "browser_subagent");
+      if (!browserPolicy.allowed) {
+        return { decision: "deny", reason: browserPolicy.reason! };
       }
       const ackGate = checkAndNoteUpfrontTaskAck(turn, toolName, args, config);
       if (ackGate.block) {

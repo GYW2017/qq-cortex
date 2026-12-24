@@ -2,6 +2,19 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.10.0] - 2026-12-24
+
+### Added & Improved
+- **KV-Cache Prefix-Stable 4B Gate Window & Quoted-Message Differential Budget (`Local4BGate` / `TurnQueue`)**:
+  - `Local4BGate` now anchors historical context in block-stepped windows (`8..12` messages via `selectPrefixStableGateHistory`) with immutable `[HH:MM]` timestamps placed ahead of volatile turn headers, topic ages, and unread lines, preserving byte-identical prompt prefixes across consecutive turns for local `llama-server` KV-cache reuse.
+  - `TurnQueue` applies differential truncation budgets to historical messages (`compactHistoricalTurnMessageBody`): unquoted older long transcripts fold cleanly while rescuing trailing `media_id` references, whereas historical messages explicitly quoted (`reply_to`) by the current turn receive an expanded `1600`-char budget.
+- **Declarative Global & Per-Group Tool Policy (`src/guard/tool-policy.ts` / `PreToolGuard` / `DaemonMcpRouter` / `CodexDriver` / WebUI)**:
+  - Added `[tools_policy]` (`disabled` and `by_group.<gid>.deny / allow` supporting both capability groups `draw | sticker | music | browser_game | voice | sandbox_script | web_search | alarm | poke` and exact tool names), enforced at both tool-catalog exposure (`tools/list` & per-scope Codex instructions) and live pre-execution guards, with visual checkboxes in the WebUI group policy matrix.
+- **WebUI Bounded-Cursor Chat Keyword Search & Non-Blocking Distilled Message Retention (`RuntimeDB` / `WebUiController`)**:
+  - Added cursor-bounded keyword search (`GET /api/webui/chats/messages?q=...` scanning `2000`-row windows with lossless `nextBeforeId` continuation and signed CDN URL scrubbing) to the WebUI chat history toolbar, plus optional `[storage] message_retention_days` (`0` = keep forever by default; when `> 0`, prunes only already-distilled or recalled expired rows in `LIMIT 256` non-blocking micro-batches).
+- **Plug-in Native QQ Voice Bubble Replies with Seamless Text Fallback (`VoiceSynthesizer` / `qq_send_voice`)**:
+  - Added optional `[tts]` integration (`openai_compatible` and `qwen3_tts` `/v1/audio/speech` endpoints with single-slot GPU serialization, magic-byte audio verification, and `8 MiB` stream bounds). `qq_send_voice` stays completely hidden when `tts.enabled = false`, guards against hallucinated "missing Sound/voice plugin" excuses when enabled, and automatically falls back to delivering the spoken line as a normal text bubble whenever TTS is offline or OneBot definitively rejects the audio upload.
+
 ## [2.9.0] - 2026-12-24
 
 ### Added & Improved

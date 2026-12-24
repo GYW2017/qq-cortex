@@ -151,6 +151,7 @@ export class RuntimeDB {
   readonly db: DatabaseSync;
   readonly reviews: TurnReviewStore;
   private readonly sessionTable: "scope_sessions" | "codex_scope_sessions";
+  private nextMessageRetentionPruneMs = 0;
 
   constructor(dbPath: string, backend: "agy" | "codex" = "agy") {
     this.sessionTable = backend === "codex" ? "codex_scope_sessions" : "scope_sessions";
@@ -1383,6 +1384,132 @@ export class RuntimeDB {
     } catch {
       // ignore transient busy error
     }
+  }
+
+  /**
+   * 渐进式无锁老化清理（单步最多清理 batchLimit=256 条）：
+   * - 默认 retentionDays=0 时完全不清理（永久保留历史消息）；
+   * - 仅清理已超过保留天数且已完成睡眠蒸馏 (distilled=1) 或已被撤回 (is_recalled=1) 的陈旧记录，绝不误删待蒸馏新消息。
+   */
+  pruneExpiredMessagesStep(
+    retentionDays: number,
+    nowMs = Date.now(),
+    batchLimit = 256,
+  ): { deleted: number; hasMore: boolean } {
+    if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
+      return { deleted: 0, hasMore: false };
+    }
+    const cutoffMs = nowMs - Math.floor(retentionDays * 86_400_000);
+    const limit = Math.min(1024, Math.max(1, Math.floor(batchLimit)));
+    try {
+      const res = this.db
+        .prepare(
+          `
+          DELETE FROM messages
+          WHERE id IN (
+            SELECT id FROM messages
+            WHERE ts_ms < ? AND (distilled = 1 OR is_recalled = 1)
+            ORDER BY ts_ms ASC, id ASC
+            LIMIT ?
+          )
+        `,
+        )
+        .run(cutoffMs, limit);
+      const deleted = Number(res.changes ?? 0);
+      return { deleted, hasMore: deleted >= limit };
+    } catch {
+      return { deleted: 0, hasMore: false };
+    }
+  }
+
+  /** 带自适应退避节流的渐进式老消息清理：单批满 256 条时 5s 后继续小步推进，空闲时休眠 1 小时 */
+  maybePruneExpiredMessages(retentionDays: number, nowMs = Date.now()): number {
+    if (!Number.isFinite(retentionDays) || retentionDays <= 0) return 0;
+    if (nowMs < this.nextMessageRetentionPruneMs) return 0;
+    const { deleted, hasMore } = this.pruneExpiredMessagesStep(retentionDays, nowMs, 256);
+    this.nextMessageRetentionPruneMs = nowMs + (hasMore ? 5_000 : 3_600_000);
+    return deleted;
+  }
+
+  /**
+   * 游标有界的会话历史消息关键词检索（防空命中全表扫描阻塞主线程）：
+   * - 每次最多向前扫描 scanWindow（默认 2000）条同会话记录；
+   * - 若当前扫描窗口内命中不足 limit 条但仍有更早记录，返回 nextBeforeId = floorId + 1 供前端无损继续向前搜索。
+   */
+  searchScopeMessagesBounded(opts: {
+    scopeKey: string;
+    query: string;
+    beforeId?: number;
+    selfOnly?: boolean;
+    limit?: number;
+    scanWindow?: number;
+  }): {
+    rows: Array<Record<string, unknown>>;
+    hasMore: boolean;
+    nextBeforeId: number;
+    scannedWindow: number;
+  } {
+    const scopeKey = String(opts.scopeKey ?? "").trim();
+    const q = String(opts.query ?? "").trim();
+    const limit = Math.min(300, Math.max(1, Math.floor(opts.limit ?? 80)));
+    const scanWindow = Math.min(10_000, Math.max(limit + 16, Math.floor(opts.scanWindow ?? 2000)));
+    const beforeId = Number(opts.beforeId ?? 0);
+
+    const baseClauses = ["scope_key = ?"];
+    const baseParams: Array<string | number> = [scopeKey];
+    if (opts.selfOnly) {
+      baseClauses.push("is_self = 1");
+    }
+    if (Number.isInteger(beforeId) && beforeId > 0) {
+      baseClauses.push("id < ?");
+      baseParams.push(beforeId);
+    }
+
+    const boundaryRow = this.db
+      .prepare(
+        `SELECT id FROM messages WHERE ${baseClauses.join(" AND ")} ORDER BY id DESC LIMIT 1 OFFSET ?`,
+      )
+      .get(...baseParams, scanWindow) as { id?: number } | undefined;
+    const floorId = boundaryRow && Number.isFinite(Number(boundaryRow.id)) ? Number(boundaryRow.id) : 0;
+
+    const searchClauses = [...baseClauses];
+    const searchParams: Array<string | number> = [...baseParams];
+    if (floorId > 0) {
+      searchClauses.push("id > ?");
+      searchParams.push(floorId);
+    }
+    if (q) {
+      searchClauses.push(
+        "(instr(lower(rendered_text), lower(?)) > 0 OR instr(lower(raw_text), lower(?)) > 0 OR instr(lower(sender_name), lower(?)) > 0 OR sender_id = ? OR platform_msg_id = ?)",
+      );
+      searchParams.push(q, q, q, q, q);
+    }
+    searchParams.push(limit + 1);
+
+    const fetched = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE ${searchClauses.join(" AND ")} ORDER BY id DESC LIMIT ?`,
+      )
+      .all(...searchParams) as Array<Record<string, unknown>>;
+
+    if (fetched.length > limit) {
+      const pageDesc = fetched.slice(0, limit);
+      const rows = pageDesc.reverse();
+      return {
+        rows,
+        hasMore: true,
+        nextBeforeId: rows.length > 0 ? Number(rows[0]!.id ?? 0) : 0,
+        scannedWindow: scanWindow,
+      };
+    }
+
+    const rows = fetched.reverse();
+    return {
+      rows,
+      hasMore: floorId > 0,
+      nextBeforeId: floorId > 0 ? floorId + 1 : 0,
+      scannedWindow: scanWindow,
+    };
   }
 
   upsertHeavyTaskLedger(row: HeavyTaskLedgerRow): void {

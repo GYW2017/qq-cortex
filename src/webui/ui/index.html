@@ -179,6 +179,8 @@
                 <div class="text-muted text-xs" id="chatActiveMeta">--</div>
               </div>
               <div class="row-gap-8 wrap">
+                <input type="search" id="inpChatMsgSearch" class="input input-sm" style="width:185px" placeholder="搜本会话聊天内容/发送者..." aria-label="搜本会话聊天内容" disabled />
+                <button type="button" class="btn btn-ghost btn-xs hidden" id="btnClearChatMsgSearch">清除</button>
                 <label class="switch-wrap text-xs" title="仅筛选显示机器人自己发出的所有文字、图片、表情包与音乐卡片">
                   <input type="checkbox" id="chkChatSelfOnly" />
                   <span>仅看自身发言</span>
@@ -383,6 +385,7 @@
                   <th>4B 唤醒阈值</th>
                   <th>禁发限制级表情</th>
                   <th>允许 AI 绘画</th>
+                  <th>本群工具能力开关（取消勾选即禁用）</th>
                 </tr>
               </thead>
               <tbody id="tbodyGroupPolicies"></tbody>
@@ -522,6 +525,49 @@
             <div class="mt-12">
               <label class="block-label">同群其他机器人 QQ 列表（防互相 @ 死循环，逗号分隔）
                 <input type="text" id="cfPeerBots" class="input mt-4" />
+              </label>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head">
+              <span class="card-title">全局工具总闸 · 历史消息无锁保留老化 · 原生 TTS 语音回复</span>
+            </div>
+            <div class="text-muted text-xs mb-8">
+              全局工具开关默认全开（取消勾选后将在所有会话隐藏并拦截对应工具）；历史消息保留天数填 <code>0</code> 代表永久保留（开启后仅对已完成睡眠蒸馏的超期旧消息按单批 256 条无锁渐进清理）；原生语音默认关闭（不暴露 <code>qq_send_voice</code> 工具，开启后若 TTS 临时离线会自动无缝降级为文字气泡）。
+            </div>
+            <div class="row-gap-8 wrap mb-12" id="cfGlobalToolChecks"></div>
+            <div class="form-grid-4">
+              <label>已蒸馏历史消息保留天数 (0=永久保留)
+                <input type="number" id="cfMsgRetentionDays" min="0" max="3650" class="input" />
+              </label>
+              <label class="checkbox-row" style="margin-top:20px">
+                <input type="checkbox" id="cfTtsEnabled" />
+                <span>开启原生 QQ 语音条回复 (qq_send_voice)</span>
+              </label>
+              <label>TTS 协议类型
+                <select id="cfTtsProvider" class="input">
+                  <option value="openai_compatible">openai_compatible (/v1/audio/speech)</option>
+                  <option value="qwen3_tts">qwen3_tts (本机 Qwen3-TTS Base)</option>
+                </select>
+              </label>
+              <label>TTS 接口地址
+                <input type="text" id="cfTtsApiUrl" class="input" placeholder="http://127.0.0.1:18793/v1/audio/speech" />
+              </label>
+              <label>TTS 模型名
+                <input type="text" id="cfTtsModel" class="input" placeholder="qwen3-tts 或 tts-1" />
+              </label>
+              <label>音色标识 (voice)
+                <input type="text" id="cfTtsVoice" class="input" placeholder="default" />
+              </label>
+              <label>单条语音字数上限 (20~300)
+                <input type="number" id="cfTtsMaxChars" min="20" max="300" class="input" />
+              </label>
+              <label>群聊语音冷却 (秒，主人豁免)
+                <input type="number" id="cfTtsCooldown" min="0" max="3600" class="input" />
+              </label>
+              <label>可选：密钥环境变量名（不存明文 Key）
+                <input type="text" id="cfTtsApiKeyEnv" class="input" placeholder="本地免密留空，如 TTS_API_KEY" />
               </label>
             </div>
           </div>

@@ -3,12 +3,13 @@ import path from "node:path";
 import { scopeToSafeDir, type AppConfig } from "../config.ts";
 import { detectValidImageBufferExt, extToMimeType } from "../drawing/image-provider.ts";
 import { PreToolGuard, type ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import { evaluateToolPolicy } from "../guard/tool-policy.ts";
 import type { OutboundLengthExceeded } from "../guard/outbound-guard.ts";
 import type { DaemonMcpRouter, McpToolDefinition } from "./router.ts";
 
 // 只公布明确适配的工具。新 MCP 工具需先审查，不自动继承；绘图由服务端生成并发送。
 const ALLOWED = new Set([
-  "qq_send_message", "qq_send_sticker", "qq_draw_fallback", "qq_draw_local", "qq_poke",
+  "qq_send_message", "qq_send_voice", "qq_send_sticker", "qq_draw_fallback", "qq_draw_local", "qq_resend_pending_image", "qq_poke",
   "qq_prepare_media", "qq_prepare_avatar", "qq_collect_sticker", "qq_fetch_history",
   "qq_send_morning_news", "qq_cross_group_digest", "qq_read_forward", "qq_inspect_card",
   "qq_prepare_music_card", "qq_send_music", "qq_search_music", "memory_read", "memory_write",
@@ -39,8 +40,9 @@ const IMAGE_SEARCH_TOOL: McpToolDefinition = {
   description: "派分身去 Openverse 搜索已有图片、照片和壁纸。只用主体名称，例如小熊猫用 red panda，不加 photo、real、HD 等修饰词。遵守与 search_web 相同的隐私规则。",
 };
 
-export function getCodexTools(router: DaemonMcpRouter): McpToolDefinition[] {
-  const tools = router.getTools().filter(t => ALLOWED.has(t.name)).map(t => {
+export function getCodexTools(router: DaemonMcpRouter, scopeKey?: string): McpToolDefinition[] {
+  const cfg = router.currentConfig;
+  const tools = router.getTools(scopeKey).filter(t => ALLOWED.has(t.name)).map(t => {
     const inputSchema = structuredClone(t.inputSchema);
     if (t.name === "qq_draw_fallback") {
       delete (inputSchema.properties as Record<string, unknown>).reference_image_path;
@@ -49,7 +51,14 @@ export function getCodexTools(router: DaemonMcpRouter): McpToolDefinition[] {
     return { name: t.name, description: DESCRIPTIONS[t.name] ?? t.description, inputSchema };
   });
   // Only the Codex driver supplies this capability. Never route it through the shared MCP server.
-  return [...tools, structuredClone(SEARCH_TOOL), structuredClone(IMAGE_SEARCH_TOOL)];
+  const extras: McpToolDefinition[] = [];
+  if (evaluateToolPolicy(cfg, scopeKey, "search_web").allowed) {
+    extras.push(structuredClone(SEARCH_TOOL));
+  }
+  if (evaluateToolPolicy(cfg, scopeKey, "search_images").allowed) {
+    extras.push(structuredClone(IMAGE_SEARCH_TOOL));
+  }
+  return [...tools, ...extras];
 }
 
 // 仅处理业务服务端返回的结构化图片路径，不从模型参数、工具消息或网页文本中寻找路径。
@@ -144,7 +153,7 @@ export function validateCodexTool(
   if (turn.background && name !== "qq_draw_fallback" && name !== "qq_draw_local") {
     return { isError: true, text: "绘图分身无权调用此工具" };
   }
-  const tool = getCodexTools(router).find(t => t.name === name);
+  const tool = getCodexTools(router, turn.scopeKey).find(t => t.name === name);
   if (!tool || !args || typeof args !== "object" || Array.isArray(args)) {
     return { isError: true, text: "工具或参数无效" };
   }

@@ -10,11 +10,11 @@
 ## 核心特性 (Highlights)
 
 1. **内心思考与开口动作彻底解耦（拥有沉默自由）**
-   - 主模型直接输出的文本仅作为本地内心独白（可在本地 WebUI 实时旁观，群友完全不可见），唯有显式调用 `qq_send_message`、`qq_send_image`、`qq_send_sticker` 或 `qq_poke` 时才会向 QQ 发出消息。
-2. **三级注意力漏斗 + 本地 4B 小模型前置守门员**
-   - **L1 确定性硬门控 (`HardGuard`)**：$O(1)$ 反抢话铁律（群友 `@` 他人或同群友商 Bot 时绝不插嘴）、同群 Bot `300s` 防乒乓冷却、非主人高频刷屏熔断、按群分级参与策略。
-   - **P1 / P2 / P3 三档调度 (`TurnQueue`)**：P1 直呼快响应（`1.2s` 合并）、P2 发言后 `240s` 热聊跟进窗口（支持 `defer` 顺延等待群友把半截话或截图发完）、P3 冷群 `15s` 聚合观察。
-   - **L2 本地 GPU 守门员 (`Local4BGate`)**：基于 `llama-server` (`Qwen3.5-4B-Q4_K_M`)，结合冷群 `1-token top_logprobs` 毫秒级二元初筛、三态 JSON (`wake | defer | ignore`) 与混批 `focus` 目标消息定位，零云端成本挡住 90%+ 日常水群噪音并精准锁定真正提问者。
+   - 主模型直接输出的文本仅作为本地内心独白（可在本地 WebUI 实时旁观，群友完全不可见），唯有显式调用 `qq_send_message`、`qq_send_voice`（可选开启 TTS 原生语音条，离线自动无缝降级文字）、`qq_send_image`、`qq_send_sticker` 或 `qq_poke` 时才会向 QQ 发出消息。
+2. **三级注意力漏斗 + 本地 4B 小模型前置守门员（KV Cache 前缀稳定窗口）**
+   - **L1 确定性硬门控 (`HardGuard`)**：$O(1)$ 反抢话铁律（群友 `@` 他人或同群友商 Bot 时绝不插嘴）、同群 Bot `300s` 防乒乓冷却、非主人高频刷屏熔断、按群分级参与策略与按群精细工具能力开关 (`ToolPolicy`)。
+   - **P1 / P2 / P3 三档调度 (`TurnQueue`)**：P1 直呼快响应（`1.2s` 合并）、P2 发言后 `240s` 热聊跟进窗口（支持 `defer` 顺延等待群友把半截话或截图发完，及单话题引用链衰减自然收尾）、P3 冷群 `15s` 聚合观察。
+   - **L2 本地 GPU 守门员 (`Local4BGate`)**：基于 `llama-server` (`Qwen3.5-4B-Q4_K_M`)，采用整块步进历史锚点与动态头置尾的 KV Cache 前缀稳定布局，结合冷群 `1-token top_logprobs` 毫秒级二元初筛、三态 JSON (`wake | defer | ignore`) 与混批 `focus` 目标消息定位，零云端成本挡住 90%+ 日常水群噪音并精准锁定真正提问者。
 3. **`PreInvocation` 主聊实时插话引导与撤回急停**
    - 无需 PTY 伪终端，借助工作区 `PreInvocation` 钩子在主聊轮次每次模型推理步前拉取同会话新消息并以 `injectSteps` 动态注入当前轮（分身回调与闹钟轮次严格隔离不吞消息，未消费注入自动退回调度队列防丢），遇触发消息被撤回立即优雅停轮。
 4. **主聊零阻塞的后台重活分身与网页游戏子代理**
@@ -52,7 +52,7 @@ flowchart LR
    - **可选组件**：
      - 本地注意力门控：`llama-server` + `Qwen3.5-4B-Q4_K_M.gguf`（监听 `127.0.0.1:18791`）
      - Python 3（带 `Pillow`、可选 `av` [`PyAV`] 等库，供 `sandbox_run_script` 图像处理、视频精准抠帧截图画圈标注与 GIF 合成使用）
-     - 本机离线中文语音识别（可选执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-voice.ps1` 安装至 `data/voice/`，基于 `silk-wasm` + `sherpa-onnx-node` `Paraformer-zh-small`，为 `agy` 提供离线转写参考并为 `codex` 后端解锁 QQ 语音条理解）
+     - 本机离线中文语音识别（可选执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-voice.ps1` 安装至 `data/voice/`，基于 `silk-wasm` + `sherpa-onnx-node` `Paraformer-zh-small`，为 `agy` 提供离线转写参考并为 `codex` 后端解锁 QQ 语音条理解）与可选本机/OpenAI 兼容 TTS 语音回复（在 `[tts]` 中开启后自动挂载 `qq_send_voice`）
      - 外链视频二级兜底组件 `yt-dlp`（可选执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-ytdlp.ps1` 或在 Python 环境中 `pip install yt-dlp`；X/Twitter 视频与多图默认无需此组件即可免登录直连解析，安装后可额外作为 X 二级保底并解锁 YouTube / Shorts / TikTok 短视频观看）
 
 ### 2. 安装依赖与初始化本地配置

@@ -1,5 +1,7 @@
+import type { AppConfig } from "../config.ts";
 import { checkAndNoteUpfrontTaskAck, type ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
 import type { OutboundLengthExceeded } from "../guard/outbound-guard.ts";
+import { evaluateToolPolicy } from "../guard/tool-policy.ts";
 import type { ExtensionRegistry } from "../extensions/registry.ts";
 import { HEAVY_WORKER_BLOCKED_MCP_TOOLS } from "../scheduler/heavy-task-manager.ts";
 import type { LifeMcpService } from "./life-mcp.ts";
@@ -39,6 +41,25 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
           description: "可选：群聊中需要真实 @ 提醒的本群成员 QQ 号列表（按 QQ 号精准 @，禁止填 'all' 或同群其他 Bot）",
         },
       },
+    },
+  },
+  {
+    name: "qq_send_voice",
+    description:
+      "【原生 QQ 语音条回复工具】用本机/已配置的专属音色合成并向当前会话发送一条 QQ 原生语音气泡（仅当系统开启 TTS 时才暴露本工具，无需额外插件）。当对方明确想听你说话、试音，或语境非常适合简短语音互动时调用；text 只填自然流畅的口语台词（默认上限 120 字，严禁包含网址链接、代码块、Markdown 符号或括号动作描写）。链接、代码、长篇解答与接单前置回执请一律用 qq_send_message 文字发送。若本机语音服务临时离线，系统会自动无缝降级为文字气泡送达，无需重复调用 qq_send_message。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: {
+          type: "string",
+          description: "要朗读发出的自然口语台词（纯口语，不含链接、代码、表情标签或舞台括号说明）",
+        },
+        quote_msg_id: {
+          type: "string",
+          description: "可选：若降级为文字气泡时希望引用的目标 msg_id",
+        },
+      },
+      required: ["text"],
     },
   },
   {
@@ -933,9 +954,30 @@ export class DaemonMcpRouter {
     this.extensionRegistry = opts.extensionRegistry;
   }
 
-  getTools(): McpToolDefinition[] {
+  get currentConfig(): AppConfig | undefined {
+    return this.qqMcp?.currentConfig;
+  }
+
+  private getAllRegisteredTools(): McpToolDefinition[] {
     const extTools = this.extensionRegistry ? this.extensionRegistry.getMcpToolDefinitions() : [];
     return extTools.length > 0 ? [...TOOL_DEFINITIONS, ...extTools] : TOOL_DEFINITIONS;
+  }
+
+  hasRegisteredTool(toolName: string): boolean {
+    const clean = String(toolName ?? "").trim();
+    if (!clean) return false;
+    return this.getAllRegisteredTools().some(
+      (t) => clean === t.name || clean.endsWith(`_${t.name}`) || clean.endsWith(`:${t.name}`),
+    );
+  }
+
+  getTools(scopeKey?: string): McpToolDefinition[] {
+    const base = this.getAllRegisteredTools();
+    const cfg = this.qqMcp?.currentConfig;
+    if (!cfg) {
+      return base.filter((t) => t.name !== "qq_send_voice");
+    }
+    return base.filter((t) => evaluateToolPolicy(cfg, scopeKey, t.name).allowed);
   }
 
   async dispatchToolCall(
@@ -947,6 +989,13 @@ export class DaemonMcpRouter {
       return {
         isError: true,
         text: "鉴权失败：当前轮次已结束、超时或授权已吊销（拒绝执行任何工具副作用）",
+      };
+    }
+    const policyEval = evaluateToolPolicy(this.qqMcp?.currentConfig, turn.scopeKey, toolName);
+    if (!policyEval.allowed) {
+      return {
+        isError: true,
+        text: policyEval.reason ?? `当前会话策略未开放工具 "${toolName}"`,
       };
     }
     if (turn.isHeavyBackgroundWorker) {
@@ -982,7 +1031,7 @@ export class DaemonMcpRouter {
           return { ...res, text: `${res.text}${notice}` };
         }
       }
-    } else if (turn.trace && this.getTools().some((t) => t.name === toolName)) {
+    } else if (turn.trace && this.hasRegisteredTool(toolName)) {
       turn.trace.noteToolResult(toolName, res.isError);
     }
     return res;
@@ -1211,6 +1260,13 @@ export class DaemonMcpRouter {
         const r = await this.qqMcp.probeRemoteMcp(
           turn,
           rawArgs as Parameters<QqMcpService["probeRemoteMcp"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_send_voice": {
+        const r = await this.qqMcp.sendVoice(
+          turn,
+          rawArgs as Parameters<QqMcpService["sendVoice"]>[1],
         );
         return { isError: !r.ok, text: r.text };
       }
