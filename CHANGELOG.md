@@ -2,6 +2,18 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.5.1] - 2026-12-24
+
+### Fixed & Improved
+- **Explicit Built-In Nano Banana (`generate_image`) Direct Unlock & 3-Reference Guard (`PreToolGuard` / `HeavyTaskManager`)**:
+  - Added `prefersDirectBuiltinDraw` and optional `prefer_builtin_draw` on `qq_dispatch_task`: while preserving `grok_first` priority for ordinary drawing requests, turns or heavy subagent tasks where the user explicitly requests Nano Banana / built-in `generate_image` (or asks to skip Grok) now automatically unlock `generate_image` (inherited across `resume_task_id` continuations) and avoid silently overwriting surgical micro-edits back to Grok.
+  - Added explicit `ImagePaths <= 3` pre-validation and worker prompt rules preventing 4-reference schema errors or slow fallback pixel-painting scripts.
+- **Accurate Heavy-Subagent Timeout & Denied-Tool Diagnostics (`HeavyTaskManager`)**:
+  - Raised single-step idle timeout from `120s` to `150s`, added `notePreToolDenial` tracking on `/internal/pre-tool` rejections, and separated single-step idle timeouts (`timeoutKind: "idle"`) from `9`-minute total-duration timeouts (`"max_total"`) in fallback reports so main turns receive exact failure causes.
+- **JPEG Original-Image Comparison & `SleepRunner` `finish`-Tool Distillation Fixes**:
+  - Wired configured `script_sandbox.python_bin` into `DrawingManager` / `detectUnmodifiedOriginalImage` (and worker-thread comparisons) and switched the Windows PowerShell `System.Drawing` fallback from positional `-Command` arguments to environment variables (`QQ_CORTEX_CMP_A` / `QQ_CORTEX_CMP_B`), eliminating PowerShell `ParserError` on JPEG reference comparisons.
+  - Whitelisted the built-in `finish` tool for `sleep_distill` in `pre-tool-check.mjs` & `sleep-distiller/agent.md`, isolated per-step `agent_response` buffers in `runOneShotJson`, and added balanced top-level JSON object extraction in `parseStructuredJsonResponse` to prevent multi-turn retry loops and glued-JSON parse errors.
+
 ## [2.5.0] - 2026-12-24
 
 ### Added & Improved

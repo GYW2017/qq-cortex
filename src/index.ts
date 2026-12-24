@@ -131,7 +131,10 @@ async function main(): Promise<void> {
   const ipcHost = initCfg.network.daemon_ipc_host;
   const ipcPort = initCfg.network.daemon_ipc_port;
 
-  const drawingMgr = new DrawingManager(ROOT_DIR, { allowLegacySeed: initCfg.models.backend !== "codex" });
+  const drawingMgr = new DrawingManager(ROOT_DIR, {
+    allowLegacySeed: initCfg.models.backend !== "codex",
+    getPythonBin: () => configMgr.snapshot.config.script_sandbox.python_bin,
+  });
   const preToolGuard = new PreToolGuard(agentHomeDir, drawingMgr);
   const hardGuard = new HardGuard();
   const gate4b = new Local4BGate(configMgr, stateDir);
@@ -458,6 +461,13 @@ async function main(): Promise<void> {
             heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId) ??
             browserTasks?.resolveTurnAuth(scopeHdr, procGenHdr, body.conversationId);
           const decision = preToolGuard.evaluate(turn, body, configMgr.snapshot.config);
+          if (turn?.isHeavyBackgroundWorker && decision.decision === "deny") {
+            heavyTasks?.notePreToolDenial(
+              procGenHdr,
+              String(body.toolCall?.name ?? "").trim(),
+              decision.reason ?? "",
+            );
+          }
           if (turn && decision.decision === "allow") {
             turn.actionStarted = true;
             const rawToolName = String(body.toolCall?.name ?? "").trim();

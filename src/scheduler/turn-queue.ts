@@ -9,7 +9,7 @@ import { schedulingMode, type AgentDriver, type TurnExecutionResult } from "../d
 import { TurnTrace, describeTurnError, wakeReasons } from "./turn-trace.ts";
 import { HardGuard } from "../gate/hard-guard.ts";
 import type { GateMode, GateStatsSnapshot, Local4BGate } from "../gate/local-4b-gate.ts";
-import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import { prefersDirectBuiltinDraw, type ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
 import {
   buildCompactPersonWakeSummary,
   rollbackRecalledMessageFromMemory,
@@ -290,6 +290,14 @@ export class TurnQueue {
     turn.triggerSenderId = latestFocus.msg.senderId;
     if (steerable.some((x) => x.triggeredByHumanAt)) {
       turn.triggeredByHumanAt = true;
+    }
+    if (
+      steerable.some(
+        (x) => !x.targetIsPeerBot && prefersDirectBuiltinDraw(x.msg.rawText || x.msg.renderedText),
+      )
+    ) {
+      turn.explicitBuiltinDraw = true;
+      turn.unlockedBuiltinFallback = true;
     }
     if (turn.outboundBubbles > 0) {
       turn.reattachQuoteOnResult = true;
@@ -1130,6 +1138,9 @@ export class TurnQueue {
     });
 
     const turnId = trace.turnId;
+    const explicitBuiltinDraw = batch.items.some(
+      (it) => !it.targetIsPeerBot && prefersDirectBuiltinDraw(it.msg.rawText || it.msg.renderedText),
+    );
     const turnAuth: ActiveTurnAuth = {
       isMainChatTurn: true,
       scopeKey,
@@ -1145,6 +1156,8 @@ export class TurnQueue {
         replyToMsgId: it.msg.replyToMsgId, replyToSelf: it.replyToSelf,
       })),
       quotaMode,
+      explicitBuiltinDraw,
+      unlockedBuiltinFallback: explicitBuiltinDraw,
       triggeredByHumanAt: Boolean(humanAtItem),
       targetIsPeerBot: allFromPeerBot,
       hasHeavyTaskManager: this.driver.backend !== "codex" && Boolean(this.heavyTaskBannerProvider),

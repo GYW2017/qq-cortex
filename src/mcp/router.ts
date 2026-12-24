@@ -783,6 +783,11 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
           type: "string",
           description: "可选：简短补充聊天背景（如涉及的游戏名称、角色名或用户偏好）",
         },
+        prefer_builtin_draw: {
+          type: "boolean",
+          description:
+            "可选：当用户明确点名要求用“大香蕉 / Nano Banana / 内置 generate_image / 不用 Grok”画图或改图时设为 true，直接为后台分身解锁内置 generate_image（注意内置 generate_image 的 ImagePaths 硬上限最多支持 3 张参考图，若参考图超过 3 张请在 task_brief 中选定最核心的 3 张）",
+        },
       },
       required: ["task_brief"],
     },

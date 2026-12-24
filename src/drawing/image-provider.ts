@@ -109,6 +109,8 @@ export interface DrawingManagerOptions {
   fetchFn?: typeof globalThis.fetch;
   /** 自定义 Grok CLI 执行器（单测注入用） */
   grokCliRunner?: (input: GrokCliDrawRunnerInput) => Promise<Buffer>;
+  /** 可选：返回已安装 Pillow 的本机 Python 解释器路径（优先使用虚拟环境避免降级 PowerShell） */
+  getPythonBin?: () => string;
 }
 
 const STRICT_SFW_BLOCKED_WORDS = [
@@ -379,8 +381,13 @@ export function tryDecodePngTo16x16Rgb(buf: Buffer): Uint8Array | null {
  * 通用多格式（JPG / WEBP / GIF / PNG）双图 16x16 RGB 解码器：
  * 优先调用本机已就绪的 Python Pillow 13（支持 WEBP/JPG/PNG/GIF），缺失时自动降级到 Windows .NET System.Drawing。
  */
-function decodePairTo16x16ViaHelper(pathA: string, pathB: string): [Uint8Array, Uint8Array] | null {
+function decodePairTo16x16ViaHelper(
+  pathA: string,
+  pathB: string,
+  pythonBin?: string,
+): [Uint8Array, Uint8Array] | null {
   try {
+    const pyBin = (pythonBin && pythonBin.trim()) || DEFAULT_PYTHON_PILLOW_BIN;
     const pyCode = [
       "import sys, base64",
       "from PIL import Image",
@@ -397,7 +404,7 @@ function decodePairTo16x16ViaHelper(pathA: string, pathB: string): [Uint8Array, 
       "  out.append(base64.b64encode(im.tobytes()).decode('ascii'))",
       "print('|'.join(out))",
     ].join("\n");
-    const stdout = execFileSync(DEFAULT_PYTHON_PILLOW_BIN, ["-c", pyCode, pathA, pathB], {
+    const stdout = execFileSync(pyBin, ["-c", pyCode, pathA, pathB], {
       encoding: "utf8",
       timeout: 4500,
       windowsHide: true,
@@ -419,7 +426,7 @@ function decodePairTo16x16ViaHelper(pathA: string, pathB: string): [Uint8Array, 
       const psCode = [
         "Add-Type -AssemblyName System.Drawing",
         "$out = @()",
-        "foreach ($p in @($args[0], $args[1])) {",
+        "foreach ($p in @($env:QQ_CORTEX_CMP_A, $env:QQ_CORTEX_CMP_B)) {",
         "  $src = [System.Drawing.Image]::FromFile($p)",
         "  $bmp = New-Object System.Drawing.Bitmap(16, 16)",
         "  $g = [System.Drawing.Graphics]::FromImage($bmp)",
@@ -440,8 +447,17 @@ function decodePairTo16x16ViaHelper(pathA: string, pathB: string): [Uint8Array, 
       ].join("; ");
       const stdout = execFileSync(
         "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", psCode, pathA, pathB],
-        { encoding: "utf8", timeout: 6000, windowsHide: true },
+        ["-NoProfile", "-NonInteractive", "-Command", psCode],
+        {
+          encoding: "utf8",
+          timeout: 6000,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            QQ_CORTEX_CMP_A: pathA,
+            QQ_CORTEX_CMP_B: pathB,
+          },
+        },
       ).trim();
       const parts = stdout.split("|");
       if (parts.length === 2) {
@@ -504,6 +520,7 @@ export function compute16x16GridDiff(
 export function detectUnmodifiedOriginalImage(
   candidatePath: string,
   referencePaths: string[],
+  pythonBin?: string,
 ): ImageSimilarityCheckResult {
   if (!candidatePath || !fs.existsSync(candidatePath) || referencePaths.length === 0) {
     return { isSameAsOriginal: false };
@@ -543,7 +560,7 @@ export function detectUnmodifiedOriginalImage(
     if (candPngGrid && refPngGrid) {
       gridPair = [candPngGrid, refPngGrid];
     } else {
-      gridPair = decodePairTo16x16ViaHelper(candidatePath, refPath);
+      gridPair = decodePairTo16x16ViaHelper(candidatePath, refPath, pythonBin);
     }
 
     if (gridPair) {
@@ -565,14 +582,16 @@ export function detectUnmodifiedOriginalImage(
 
 // 改图比对可能逐像素解码大图或等待外部解码器。分身在独立线程内复用原有算法。
 if (parentPort && workerData?.job === "compare-drawing") {
-  parentPort.postMessage(detectUnmodifiedOriginalImage(workerData.file, workerData.references));
+  parentPort.postMessage(
+    detectUnmodifiedOriginalImage(workerData.file, workerData.references, workerData.pythonBin),
+  );
 }
 
-async function compareDrawing(file: string, references: string[], signal?: AbortSignal) {
-  if (!signal) return detectUnmodifiedOriginalImage(file, references);
+async function compareDrawing(file: string, references: string[], signal?: AbortSignal, pythonBin?: string) {
+  if (!signal) return detectUnmodifiedOriginalImage(file, references, pythonBin);
   signal.throwIfAborted();
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { job: "compare-drawing", file, references },
+    workerData: { job: "compare-drawing", file, references, pythonBin },
   });
   const result = Promise.withResolvers<ImageSimilarityCheckResult>();
   const cancel = () => result.reject(signal.reason);
@@ -589,10 +608,15 @@ async function compareDrawing(file: string, references: string[], signal?: Abort
 }
 
 /** 仅保留确认被修改过的结果。比对中途撤回时也清除未归档的副本。 */
-async function verifyEditedDrawing(file: string, references: string[], signal?: AbortSignal) {
+async function verifyEditedDrawing(
+  file: string,
+  references: string[],
+  signal?: AbortSignal,
+  pythonBin?: string,
+) {
   let keep = false;
   try {
-    const comparison = await compareDrawing(file, references, signal);
+    const comparison = await compareDrawing(file, references, signal, pythonBin);
     signal?.throwIfAborted();
     keep = !comparison.isSameAsOriginal;
     return comparison;
@@ -903,6 +927,7 @@ export class DrawingManager {
   readonly fallbacksSecretPath: string;
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly grokCliRunner?: (input: GrokCliDrawRunnerInput) => Promise<Buffer>;
+  private readonly getPythonBin?: () => string;
   private readonly groupLastDrawMs = new Map<string, number>();
   private readonly backends: Record<string, LocalImageBackend>;
 
@@ -916,6 +941,7 @@ export class DrawingManager {
       opts.fallbacksSecretPath ?? path.join(stateDir, "drawing_fallbacks.secret.json");
     this.fetchFn = opts.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.grokCliRunner = opts.grokCliRunner;
+    this.getPythonBin = opts.getPythonBin;
     this.backends = {
       local_sdwebui: new SdWebUiImageBackend(),
       local_openai: new OpenAiCompatImageBackend(),
@@ -1386,7 +1412,7 @@ export class DrawingManager {
   }
 
   detectReturnedOriginalImage(candidatePath: string, referencePaths: string[]): ImageSimilarityCheckResult {
-    return detectUnmodifiedOriginalImage(candidatePath, referencePaths);
+    return detectUnmodifiedOriginalImage(candidatePath, referencePaths, this.getPythonBin?.());
   }
 
   /**
@@ -1464,7 +1490,12 @@ export class DrawingManager {
 
       // 若是看图改图，同样校验备用通道产物是否偷懒退回原图
       if (refPaths.length > 0) {
-        const sim = await verifyEditedDrawing(singleRes.savedPath, refPaths, req.signal);
+        const sim = await verifyEditedDrawing(
+          singleRes.savedPath,
+          refPaths,
+          req.signal,
+          cfg?.script_sandbox?.python_bin || this.getPythonBin?.(),
+        );
         if (sim.isSameAsOriginal) {
           failedIds.push(entry.id);
           attempts.push({

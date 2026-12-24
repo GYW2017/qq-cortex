@@ -30,6 +30,8 @@ export interface ActiveTurnAuth {
   lastGeneratedPrompt?: string;
   lastReferenceImagePaths?: string[];
   unlockedBuiltinFallback?: boolean;
+  /** 用户原话或分身任务单明确点名直接使用内置大香蕉 (generate_image) / 跳过 Grok */
+  explicitBuiltinDraw?: boolean;
   failedFallbackIds?: string[];
   triggeredByHumanAt: boolean;
   targetIsPeerBot: boolean;
@@ -172,6 +174,14 @@ export function extractBareMcpToolName(rawName: string): string {
   const s = String(rawName ?? "").trim();
   const m = s.match(/(?:^|[_:])((?:qq|sandbox|memory|life)_[a-zA-Z0-9_]+)$/);
   return m ? m[1]! : s;
+}
+
+const DIRECT_BUILTIN_DRAW_RE =
+  /(?:大香蕉|nano\s*[-_]?\s*banana|内置\s*(?:生图|画图|绘图|改图|generate_image)|反重力\s*(?:内置\s*)?(?:生图|画图|绘图|改图)|直[接调]\s*(?:用\s*)?generate_image|(?:不用|别用|不要用|跳过|绕过|禁[用止])\s*(?:grok|qq_draw_fallback))/iu;
+
+/** 识别用户原话或分身任务单是否明确点名要求直调内置大香蕉 (generate_image) 而跳过 Grok */
+export function prefersDirectBuiltinDraw(text: string): boolean {
+  return DIRECT_BUILTIN_DRAW_RE.test(String(text ?? ""));
 }
 
 export function checkAndNoteUpfrontTaskAck(
@@ -609,6 +619,12 @@ export class PreToolGuard {
       const refPaths = (args.ImagePaths ?? args.imagePaths ?? args.FilePaths ?? []) as unknown;
       const validRefPaths: string[] = [];
       if (Array.isArray(refPaths)) {
+        if (refPaths.length > 3) {
+          return {
+            decision: "deny",
+            reason: `内置 generate_image（大香蕉接口）的 ImagePaths 硬上限最多仅支持传入 3 张参考图（当前传了 ${refPaths.length} 张）：请从参考图中精选最核心的 3 张重新调用 generate_image`,
+          };
+        }
         for (const rp of refPaths) {
           const rpStr = String(rp ?? "").trim();
           if (!rpStr) continue;
@@ -622,10 +638,11 @@ export class PreToolGuard {
         }
       }
 
-      // Grok 套餐优先模式：只要本轮尚未尝试过首选 Grok CLI 且 Grok 通道启用，优先拦截并引导先调 qq_draw_fallback
+      // Grok 套餐优先模式：只要本轮尚未尝试过首选 Grok CLI、用户未显式点名大香蕉且 Grok 通道启用，优先拦截并引导先调 qq_draw_fallback
       if (
         config.drawing.provider === "grok_first" &&
         !turn.unlockedBuiltinFallback &&
+        !turn.explicitBuiltinDraw &&
         this.drawingMgr?.hasEnabledGrokCliFallback(validRefPaths.length > 0, turn.failedFallbackIds ?? [])
       ) {
         return {

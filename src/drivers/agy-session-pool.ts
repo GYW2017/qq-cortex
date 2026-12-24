@@ -56,9 +56,47 @@ function killProcessTreeWindows(pid: number | undefined): void {
   }
 }
 
+/** 从可能包含多段重试输出（如 "{...}\n{...}"）的文本中按花括号与字符串引号平衡提取最后一个合法顶层 JSON 对象 */
+function extractLastBalancedJsonObject(input: string): string | null {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let startIdx = -1;
+  let lastComplete: string | null = null;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      if (depth === 0) startIdx = i;
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && startIdx >= 0) {
+          lastComplete = input.slice(startIdx, i + 1);
+          startIdx = -1;
+        }
+      }
+    }
+  }
+  return lastComplete;
+}
+
 /**
- * 解析结构化 JSON 输出：兼容模型在 --json-schema 下仍偶发包裹 ```json ... ``` Markdown 代码围栏或前后空行的情况，
- * 避免 SleepRunner 记忆蒸馏与超长会话轮转因首字符 '`' 抛 SyntaxError。
+ * 解析结构化 JSON 输出：兼容模型在 --json-schema 下仍偶发包裹 ```json ... ``` Markdown 代码围栏、前后空行或多轮重试拼接的情况，
+ * 避免 SleepRunner 记忆蒸馏与超长会话轮转因首字符 '`' 或多段 JSON 粘连抛 SyntaxError。
  */
 export function parseStructuredJsonResponse<T>(rawText: string): T {
   const trimmed = String(rawText ?? "").trim();
@@ -81,12 +119,15 @@ export function parseStructuredJsonResponse<T>(rawText: string): T {
     }
   }
 
-  const embeddedFence = trimmed.match(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n?```/i);
-  if (embeddedFence && embeddedFence[1]) {
-    try {
-      return JSON.parse(embeddedFence[1].trim()) as T;
-    } catch {
-      /* continue */
+  const allFences = [...trimmed.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n?```/gi)];
+  for (let i = allFences.length - 1; i >= 0; i--) {
+    const candidate = allFences[i]?.[1]?.trim();
+    if (candidate) {
+      try {
+        return JSON.parse(candidate) as T;
+      } catch {
+        /* continue */
+      }
     }
   }
 
@@ -97,6 +138,14 @@ export function parseStructuredJsonResponse<T>(rawText: string): T {
   if (firstObj >= 0 && lastObj > firstObj && (firstArr < 0 || firstObj < firstArr)) {
     try {
       return JSON.parse(trimmed.slice(firstObj, lastObj + 1)) as T;
+    } catch {
+      /* fall through to balanced scanner */
+    }
+  }
+  const balancedObj = extractLastBalancedJsonObject(trimmed);
+  if (balancedObj) {
+    try {
+      return JSON.parse(balancedObj) as T;
     } catch {
       /* continue */
     }
@@ -157,11 +206,12 @@ export class AgySessionPool implements AgentDriver {
     const content = [
       "---",
       "name: sleep-distiller",
-      "description: 后台纯文本结构化记忆蒸馏器（零工具加载）。",
-      "tools: []",
+      "description: 后台纯结构化 JSON 记忆蒸馏器（仅允许 finish 收尾工具）。",
+      "tools:",
+      "  - finish",
       "---",
       "",
-      "你是后台结构化 JSON 提取与记忆整理器，仅根据输入文本输出符合 JSON Schema 的结果，不调用任何工具。",
+      "你是后台结构化 JSON 提取与记忆整理器。请严格按照输入要求的 JSON Schema 提炼结果：若当前可用工具中包含 `finish`，请直接调用一次 `finish` 工具提交完整结构化结果立即结束；否则直接输出单个纯 JSON 对象，严禁调用除 `finish` 以外的任何工具。",
       "",
     ].join("\n");
     const existing = fs.existsSync(profilePath) ? fs.readFileSync(profilePath, "utf8") : "";
@@ -700,7 +750,9 @@ export class AgySessionPool implements AgentDriver {
 
       let settled = false;
       let stderr = "";
-      const chunks: string[] = [];
+      let activeStepKey = "";
+      let currentStepChunks: string[] = [];
+      let latestNonEmptyStepText = "";
       const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
 
       const finishErr = (err: Error) => {
@@ -749,7 +801,14 @@ export class AgySessionPool implements AgentDriver {
         if (et === "step_update") {
           const su = (evt.step_update ?? {}) as Record<string, unknown>;
           if (String(su.step_type ?? "") === "agent_response" && typeof su.text_delta === "string") {
-            chunks.push(su.text_delta);
+            const stepKey = String(su.step_index ?? su.step_id ?? "");
+            if (stepKey && stepKey !== activeStepKey) {
+              const prevText = currentStepChunks.join("").trim();
+              if (prevText) latestNonEmptyStepText = prevText;
+              activeStepKey = stepKey;
+              currentStepChunks = [];
+            }
+            currentStepChunks.push(su.text_delta);
           }
           return;
         }
@@ -765,10 +824,11 @@ export class AgySessionPool implements AgentDriver {
               finishOk(resObj.structured_output as T);
               return;
             }
+            const lastChunkText = currentStepChunks.join("").trim() || latestNonEmptyStepText;
             const rawResp =
               typeof resObj.response === "string" && resObj.response.trim()
                 ? resObj.response
-                : chunks.join("");
+                : lastChunkText;
             finishOk(parseStructuredJsonResponse<T>(rawResp));
           } catch (e) {
             finishErr(e instanceof Error ? e : new Error(String(e)));

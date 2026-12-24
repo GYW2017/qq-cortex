@@ -2703,6 +2703,7 @@ export class QqMcpService {
     let autoFallbackNote = "";
 
     // 原图退回自动识破与静默重画兜底：当内置 generate_image 假成功但实际退回未改动的原图时，自动拦截并转调 Grok 套餐 / 备用 Key 重画
+    // （注：若用户显式点名使用大香蕉 / 禁用 Grok [turn.explicitBuiltinDraw]，仅在字节级完全相同 sha256_identical 时拦截原图，绝不违背用户意愿静默切回 Grok，也避免极局部修眼/修额纹微改被 16x16 缩略网格误伤）
     if (
       effectiveProviderTag === "agy_builtin" &&
       this.drawingMgr &&
@@ -2710,10 +2711,13 @@ export class QqMcpService {
       turn.lastReferenceImagePaths.length > 0
     ) {
       const sim = this.drawingMgr.detectReturnedOriginalImage(realTarget, turn.lastReferenceImagePaths);
-      if (sim.isSameAsOriginal) {
+      const treatAsReturnedOriginal = turn.explicitBuiltinDraw
+        ? sim.isSameAsOriginal && sim.reason === "sha256_identical"
+        : sim.isSameAsOriginal;
+      if (treatAsReturnedOriginal) {
         const redrawPrompt = String(args.prompt_summary ?? turn.lastGeneratedPrompt ?? "").trim();
         const prevFailed = turn.failedFallbackIds ?? [];
-        if (redrawPrompt && this.drawingMgr.hasEnabledFallbacks(true, prevFailed)) {
+        if (!turn.explicitBuiltinDraw && redrawPrompt && this.drawingMgr.hasEnabledFallbacks(true, prevFailed)) {
           const fbRes = await this.drawingMgr.runFallbackChain(
             {
               scopeKey: turn.scopeKey,

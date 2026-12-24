@@ -32,7 +32,11 @@ try {
   const roleMode = process.env.BOT_AGY_ROLE_MODE || "chat";
 
   if (roleMode === "sleep_distill") {
-    deny("Sleep distillation mode is pure text/JSON extraction; tool execution is disabled.");
+    const toolName = String((payload && payload.toolCall && payload.toolCall.name) || "").trim();
+    if (toolName === "finish") {
+      allow();
+    }
+    deny("Sleep distillation mode is pure text/JSON extraction; only the finish tool is allowed.");
   }
 
   if (!port || !secret) {

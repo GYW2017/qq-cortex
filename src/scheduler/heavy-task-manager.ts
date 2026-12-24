@@ -8,7 +8,7 @@ import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { HeavyTaskLedgerStatus, RuntimeDB } from "../db.ts";
 import { detectValidImageBufferExt } from "../drawing/image-provider.ts";
 import { redactInternalCredentials } from "../guard/outbound-guard.ts";
-import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import { prefersDirectBuiltinDraw, type ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
 import type { BackgroundResourceScheduler } from "./background-resources.ts";
 import type { TurnTrace } from "./turn-trace.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
@@ -40,6 +40,7 @@ export interface CompletedHeavyTaskRecord {
   status: "completed" | "timed_out";
   reportSnippet: string;
   stagedImagePaths: string[];
+  unlockedBuiltinFallback?: boolean;
   finishedAtMs: number;
 }
 
@@ -50,6 +51,7 @@ export interface HeavyTaskDispatchArgs {
   ack_text?: string;
   quote_msg_id?: string;
   resume_task_id?: string;
+  prefer_builtin_draw?: boolean;
 }
 
 export interface HeavyWorkerRunInput {
@@ -70,6 +72,7 @@ export interface HeavyWorkerRunOutput {
   responseText: string;
   durationMs: number;
   timedOut: boolean;
+  timeoutKind?: "idle" | "max_total";
   error?: string;
 }
 
@@ -101,6 +104,7 @@ interface ManagedHeavyTask {
   turnAuth: ActiveTurnAuth;
   capturedImages: string[];
   unresolvedFailedTools: Set<string>;
+  lastDeniedToolNote: string;
   originTrace?: TurnTrace;
   resumedFromTaskId?: string;
   resumeConversationId?: string;
@@ -145,7 +149,8 @@ tools:
    - **深度查资料 / 实时搜 X**：灵活组合 \`qq_search_x\`（查 X 最新推文/额度重置/官号动态）与 \`search_web\`（查网页百科/攻略数据），附带核实过的关键时间与来源链接。
    - **私聊复杂文件改写**：调 \`qq_prepare_file\` + \`sandbox_run_script\` 生成修改后的新文件，校验无误后在最终报告里明确写出**生成文件的完整本地路径**与修改摘要，供主会话调 \`qq_send_private_file\` 发还。
    - **生图 / 改图 / GIF 动图制作**：
-     - 普通静态生图/改图：优先调 \`qq_draw_fallback\`（支持传入历史自绘图 \`gen_xxx\`、聊天图 \`img_xxx\` 或本会话沙箱图片路径作参考；失败解锁后调 \`generate_image\` + \`qq_send_image\`），系统会自动捕获生成的图片交由主会话回送。
+     - 普通静态生图/改图：默认优先调 \`qq_draw_fallback\`（支持传入历史自绘图 \`gen_xxx\`、聊天图 \`img_xxx\` 或本会话沙箱图片路径作参考；失败解锁后调 \`generate_image\` + \`qq_send_image\`），系统会自动捕获生成的图片交由主会话回送。
+     - **点名大香蕉（内置 \`generate_image\`）直出铁律**：当任务单明确指示使用大香蕉 / 内置 \`generate_image\`（或已标注“本任务已直接解锁内置 generate_image”）时，直接调用 \`generate_image\` 并用 \`read_file\` 验收后调 \`qq_send_image\` 提交。**硬上限注意**：内置 \`generate_image\` 的 \`ImagePaths\` 最多只允许传入 **3 张**参考图（\`maxItems: 3\`）！若任务提供了 4 张或更多参考图，必须先精选最核心的 3 张传入，严禁传 4 张报错；且若生图工具被前置钩子策略拦截，必须立即结束并在报告中原样如实说明拦截原因，**严禁改写复杂的 Python 像素脚本试图手工修画角色五官硬撑（必卡单步超时）**！
      - **制作 GIF 动图标准三步**：① 先调 \`qq_draw_fallback(..., save_only=true)\` 生成背景固定、角色位置统一的 \`2×2\`（或 \`3×2\`）多格连续动作/表情精灵图草稿（\`save_only=true\` 只存本地并返回 \`img_draft_xxx\` 与路径，绝不会把未切开的网格原图发到聊天里；若只有单张静态基准图 \`gen_xxx\` 需要做眨眼/弹跳/摇摆特效，也可直接传进脚本处理）；② 调 \`sandbox_run_script(language="python", input_media_ids=["img_draft_xxx"])\` 用 Pillow 切分各格、按主体像素质心/边界对齐消除抖动并按合适帧间隔导出 \`.gif\`；③ 用 \`read_file\` 抽检确认画面无错位后，**对最终成品 \`.gif\` 调 \`qq_send_image\`** 交由主会话回送！
 3. **最终输出格式**：直接输出结构清晰、干货完整的中文分析结论（保留关键数据、具体建议、必要链接或产出文件路径），无需写客套寒暄套话。
 `;
@@ -259,7 +264,7 @@ export class HeavyTaskManager {
     this.bgResources = opts.bgResources;
     this.maxConcurrency = opts.maxConcurrency ?? 3;
     this.maxQueued = opts.maxQueued ?? 10;
-    this.idleTimeoutMs = opts.idleTimeoutMs ?? 120_000; // 单步无响应空闲超时 120s
+    this.idleTimeoutMs = opts.idleTimeoutMs ?? 150_000; // 单步无响应空闲超时 150s（兼顾高推理模型与多图精修）
     this.maxTotalTimeoutMs = opts.maxTotalTimeoutMs ?? 540_000; // 活跃滑动总上限 540s (9分钟)
     this.softDeadlineMs =
       opts.softDeadlineMs ?? Math.min(360_000, Math.floor(this.maxTotalTimeoutMs * 0.67));
@@ -327,6 +332,10 @@ export class HeavyTaskManager {
     if (!task || task.turnAuth.cancelled) return;
     task.toolStepCount += 1;
     task.lastToolName = toolName;
+    if (task.lastDeniedToolNote.startsWith(`${toolName}:`)) {
+      task.lastDeniedToolNote = "";
+      task.unresolvedFailedTools.delete(toolName);
+    }
     if (toolName === "qq_draw_fallback" || toolName === "generate_image") {
       task.hasGeneratedDraft = true;
       task.postDrawExportScripts = 0;
@@ -351,6 +360,18 @@ export class HeavyTaskManager {
       task.unresolvedFailedTools.add(safe);
     } else {
       task.unresolvedFailedTools.delete(safe);
+    }
+  }
+
+  notePreToolDenial(procGen: string, toolName: string, reason: string): void {
+    if (!procGen) return;
+    const task = this.activeTurnsByProcGen.get(procGen);
+    if (!task || task.turnAuth.cancelled) return;
+    const safe = /^[a-zA-Z0-9_.:-]{1,80}$/.test(toolName) ? toolName : "tool";
+    task.unresolvedFailedTools.add(safe);
+    const cleanReason = String(reason ?? "").replace(/\s+/g, " ").trim().slice(0, 180);
+    if (cleanReason) {
+      task.lastDeniedToolNote = `${safe}: ${cleanReason}`;
     }
   }
 
@@ -810,6 +831,13 @@ export class HeavyTaskManager {
     const procGen = `hvpg_${crypto.randomBytes(8).toString("hex")}`;
     const ac = new AbortController();
     const capturedImages: string[] = [];
+    const explicitBuiltin =
+      Boolean(turn.explicitBuiltinDraw) ||
+      Boolean(turn.unlockedBuiltinFallback) ||
+      Boolean(args.prefer_builtin_draw) ||
+      Boolean(resumedRecord?.unlockedBuiltinFallback) ||
+      prefersDirectBuiltinDraw(brief) ||
+      prefersDirectBuiltinDraw(contextHint);
 
     const bgTurnAuth: ActiveTurnAuth = {
       backend: "agy",
@@ -829,6 +857,8 @@ export class HeavyTaskManager {
       isGroup: turn.isGroup,
       triggerMsgId: turn.triggerMsgId,
       triggerSenderId: turn.triggerSenderId,
+      explicitBuiltinDraw: explicitBuiltin,
+      unlockedBuiltinFallback: explicitBuiltin,
       triggeredByHumanAt: turn.triggeredByHumanAt,
       targetIsPeerBot: false,
       webSearchCount: 0,
@@ -862,6 +892,7 @@ export class HeavyTaskManager {
       turnAuth: bgTurnAuth,
       capturedImages,
       unresolvedFailedTools: new Set<string>(),
+      lastDeniedToolNote: "",
       originTrace: turn.trace,
       resumedFromTaskId: resumedRecord?.taskId,
       resumeConversationId: resumedRecord?.workerConvId || undefined,
@@ -1060,6 +1091,9 @@ export class HeavyTaskManager {
       task.mediaIds.length > 0
         ? `- 关联会话媒体/文件 ID: ${task.mediaIds.join(", ")}（看图/听音请先调 qq_prepare_media，私聊文件请调 qq_prepare_file）`
         : "",
+      task.turnAuth.unlockedBuiltinFallback
+        ? `- 生图通道授权: 本任务已直接解锁内置 generate_image（大香蕉接口），可直接调用 generate_image（注意 ImagePaths 硬上限最多 3 张参考图，若超过 3 张请精选最关键的 3 张）并调 qq_send_image 回传，无需先调 qq_draw_fallback`
+        : "",
       contextHint ? `- 补充背景提示: ${contextHint}` : "",
       `请立即开始调用所需只读/沙箱/检索/生图工具彻底完成任务，并在最终回复中给出完整详实的中文结果（严禁调用 qq_send_message 等出站工具）。`,
     ].filter(Boolean);
@@ -1127,12 +1161,25 @@ export class HeavyTaskManager {
         ? "failed"
         : "completed";
 
+    const elapsedSec = Math.round(res.durationMs / 1000);
+    const totalLimitMin = Math.max(1, Math.round(this.maxTotalTimeoutMs / 60_000));
+    const idleLimitSec = Math.max(1, Math.round(this.idleTimeoutMs / 1000));
+    const isIdleTimeout =
+      res.timeoutKind === "idle" ||
+      (res.timeoutKind === undefined && res.durationMs < this.maxTotalTimeoutMs - 15_000);
+    const deniedSuffix = task.lastDeniedToolNote
+      ? `（期间曾遇前置策略拦截：${task.lastDeniedToolNote}）`
+      : "";
+    const timeoutDetailText = isIdleTimeout
+      ? `后台重活分身已运行 ${elapsedSec} 秒（已完成 ${task.toolStepCount} 步工具${task.lastToolName ? `，上一步工具: ${task.lastToolName}` : ""}），因下一步模型长推理或单次工具等待超过 ${idleLimitSec} 秒单步无输出上限而被安全中止（并非触及 ${totalLimitMin} 分钟总时长上限）${deniedSuffix}。`
+      : `后台重活分身已努力处理了 ${elapsedSec} 秒（执行了 ${task.toolStepCount} 步工具），触及单任务 ${totalLimitMin} 分钟总时长安全上限${deniedSuffix}，建议缩小范围分段处理。`;
+
     const rawReportText =
       res.responseText.trim() ||
       (status === "timed_out"
-        ? `后台重活分身已努力处理了 ${Math.round(res.durationMs / 1000)} 秒（执行了 ${task.toolStepCount} 步工具），但因内容过于庞大触及单任务 ${Math.max(1, Math.round(this.maxTotalTimeoutMs / 60_000))} 分钟安全上限，建议缩小范围分段查看。`
+        ? timeoutDetailText
         : status === "failed"
-          ? `后台重活分身执行遇到异常：${(res.error ?? "未知错误").slice(0, 220)}`
+          ? `后台重活分身执行遇到异常：${(res.error ?? "未知错误").slice(0, 220)}${deniedSuffix}`
           : stagedImages.length > 0
             ? "后台分身已完成图片生成与处理。"
             : "后台分身已完成处理，但未输出文字摘要。");
@@ -1151,6 +1198,7 @@ export class HeavyTaskManager {
         status,
         reportSnippet: reportText.slice(0, 1500),
         stagedImagePaths: [...stagedImages],
+        unlockedBuiltinFallback: Boolean(task.turnAuth.unlockedBuiltinFallback),
         finishedAtMs: Date.now(),
       });
     }
@@ -1384,12 +1432,14 @@ export class HeavyTaskManager {
             scheduleWatchdog(nextMs);
             return;
           }
+          const hitMaxTotal = totalElapsed >= input.maxTotalTimeoutMs;
           finish(
             {
               conversationId,
               responseText: chunks.join("").trim(),
               durationMs: totalElapsed,
               timedOut: true,
+              timeoutKind: hitMaxTotal ? "max_total" : "idle",
               error: `Heavy worker timeout (idle=${idleElapsed}ms, total=${totalElapsed}ms)`,
             },
             true,

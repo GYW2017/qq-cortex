@@ -1,4 +1,4 @@
-# `qq-cortex`（v2.5.0）技术架构深度解析与安全白皮书
+# `qq-cortex`（v2.5.1）技术架构深度解析与安全白皮书
 
 > **核心技术栈**：Node.js 24 LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
 
@@ -161,5 +161,5 @@ qq-cortex/
 │   └── webui/                            # ActivityBus / TurnReviewStore / WebUiController / 单页前端 UI
 ├── extensions/                           # 自定义扩展工具插件目录
 ├── scripts/                              # 服务启停、离线语音/yt-dlp 安装、零明文隐私门禁与双平台 CI 模板
-└── test/                                 # 38 个核心安全边界、门控、分身、沙箱、单次DNS绑定、智能周期闹钟与证据画像测试套件 (224+ 用例)
+└── test/                                 # 39 个核心安全边界、门控、分身、沙箱、单次DNS绑定、智能周期闹钟与生图诊断测试套件 (228+ 用例)
 ```
