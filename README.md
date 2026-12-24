@@ -3,7 +3,7 @@
 > **Agentic OneBot v11 QQ Assistant Daemon** — powered by Antigravity CLI (`agy`) / Codex CLI (`codex app-server`), a local `Qwen3.5-4B` attention gatekeeper, `PreInvocation` mid-turn steering, non-blocking background subagents, Markdown memory drawers, and an embedded localhost WebUI.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-24%20LTS%20(Native%20TS%20%2B%20SQLite)-339933)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D24.5.0%20LTS%20(Native%20TS%20%2B%20SQLite)-339933)](https://nodejs.org/)
 
 ---
 
@@ -44,7 +44,7 @@ flowchart LR
 ## 快速开始 (Quick Start)
 
 ### 1. 环境准备
-- **Node.js `>= 24.0.0`**（利用原生 TypeScript 直跑与内置 `node:sqlite`，无需额外构建编译步骤；也可将便携版 Node 放入 `runtime/node/node.exe`）
+- **Node.js `>= 24.5.0`**（推荐 `24.24.0 LTS`，利用原生 TypeScript 直跑、内置 `node:sqlite` 与 `--use-env-proxy` 环境代理解析，无需额外构建编译步骤；也可将便携版 Node 放入 `runtime/node/node.exe`）
 - **OneBot v11 协议端**（如 SnowLuma / LLOneBot / NapCat，开启正向 WebSocket `:3002` 与 HTTP `:3003`）
 - **对话后端 CLI（二选一）**：
   - [Antigravity CLI (`agy`)](https://antigravity.google/)（默认 `backend = "agy"`，已完成本机账号登录）

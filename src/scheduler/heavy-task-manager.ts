@@ -307,7 +307,20 @@ export class HeavyTaskManager {
     taskId: string,
     finalStatus: "completed" | "failed" | "timed_out",
     errorNote = "",
+    deliveryConfirmed?: boolean,
   ): void {
+    if (deliveryConfirmed === false) {
+      return;
+    }
+    const existing = this.db?.getHeavyTaskLedgerById?.(taskId);
+    if (
+      existing &&
+      (existing.status === "cancelled" ||
+        existing.error_note.startsWith("[DELIVERY_UNCONFIRMED]") ||
+        existing.error_note.startsWith("[DELIVERY_FAILED]"))
+    ) {
+      return;
+    }
     this.db?.updateHeavyTaskLedgerStatus(taskId, finalStatus, errorNote);
   }
 

@@ -762,6 +762,31 @@ export class TurnQueue {
       }
     }
 
+    // 同步清理排队中归属该已撤回消息的重活分身回传与网页游戏引用
+    const heavyQueue = this.pendingHeavyCallbacks.get(evt.scopeKey);
+    if (heavyQueue && heavyQueue.length > 0) {
+      const keptHeavy = heavyQueue.filter((cb) => {
+        if (cb.triggerMsgId && cb.triggerMsgId === evt.platformMsgId) {
+          this.db.updateHeavyTaskLedgerStatus?.(cb.taskId, "cancelled", "原提问消息已撤回");
+          return false;
+        }
+        return true;
+      });
+      if (keptHeavy.length === 0) {
+        this.pendingHeavyCallbacks.delete(evt.scopeKey);
+      } else if (keptHeavy.length !== heavyQueue.length) {
+        this.pendingHeavyCallbacks.set(evt.scopeKey, keptHeavy);
+      }
+    }
+    const browserQueue = this.pendingBrowserCallbacks.get(evt.scopeKey);
+    if (browserQueue && browserQueue.length > 0) {
+      for (const bcb of browserQueue) {
+        if (bcb.triggerMsgId && bcb.triggerMsgId === evt.platformMsgId) {
+          bcb.triggerMsgId = "";
+        }
+      }
+    }
+
     // 若该消息并非尚在防抖队列里（说明可能已经发进该会话的 agy 上下文），立即轮换该 scope 会话防止复述撤回内容
     if (!removedFromPending) {
       const sess = this.db.getScopeSession(evt.scopeKey);
@@ -778,17 +803,18 @@ export class TurnQueue {
     let tierUpgraded = false;
 
     if (!batch) {
-      // 全局待处理队列有界保护：满额时优先淘汰最低优先级（P3 -> P2）最早的非直达批次
+      // 全局待处理队列有界保护：满额时仅允许淘汰严格更低优先级（tier 数值更大，如 P1 淘汰 P3/P2、P2 淘汰 P3）的最早等待批次；
+      // 严禁低优新消息（如 P3）踢掉高优等待项（如 P2），无更低优可淘汰项时拒绝新增以保证容量硬上限
       if (this.pendingBatches.size >= cfg.limits.max_pending_queue) {
         const victim = [...this.pendingBatches.values()]
-          .filter((b) => b.isGroup && b.tier > 1)
+          .filter((b) => b.tier > incomingTier)
           .sort((a, b) => b.tier - a.tier || a.firstEnqueuedMs - b.firstEnqueuedMs)[0];
         if (victim) {
           if (victim.timer) clearTimeout(victim.timer);
           victim.trace.event("队列", "队列已满，优先处理更高优先级的消息", { status: "skipped" });
           this.pendingBatches.delete(victim.scopeKey);
-        } else if (incomingTier > 1) {
-          new TurnTrace(this.db, msg.scopeKey).event("队列", "队列已满，仅保留直接呼叫", {
+        } else {
+          new TurnTrace(this.db, msg.scopeKey).event("队列", "待处理队列已达容量上限，当前批次跳过", {
             tier: incomingTier, messageIds: [msg.platformMsgId], status: "skipped",
           });
           return;
@@ -940,6 +966,19 @@ export class TurnQueue {
       const nowMs = Date.now();
       const hasDirect = batch.items.some((x) => x.isDirect);
       const cfg = this.configMgr.snapshot.config;
+      if (
+        batch.isGroup &&
+        (cfg.gate.blocked_groups.includes(batch.groupId) || cfg.gate.silent_groups.includes(batch.groupId))
+      ) {
+        trace.event(
+          "门控",
+          cfg.gate.blocked_groups.includes(batch.groupId)
+            ? "群已加入屏蔽列表，取消待发批次"
+            : "群已切换为静默旁听，取消待发批次",
+          { status: "skipped" },
+        );
+        return;
+      }
       const quotaMode = schedulingMode(this.driver);
       const hotStatus = this.getScopeHotStatus(scopeKey, nowMs);
 
@@ -1606,21 +1645,27 @@ export class TurnQueue {
     }
 
     const cfg = this.configMgr.snapshot.config;
-    if (!cfg.network.outbound_enabled) return;
+    if (!cfg.network.outbound_enabled) {
+      this.scheduleNextPendingWork(scopeKey);
+      return;
+    }
     if (item.isGroup) {
       const gid = scopeKey.slice("group:".length);
       if (cfg.gate.blocked_groups.includes(gid) || cfg.gate.silent_groups.includes(gid)) {
+        this.scheduleNextPendingWork(scopeKey);
         return;
       }
     }
 
     // 若触发该步的原始消息已被撤回，不再挂载旧引用号
     let effectiveTriggerMsgId = item.triggerMsgId;
-    if (effectiveTriggerMsgId) {
-      const orig = this.db.getMessageByPlatformId(scopeKey, effectiveTriggerMsgId);
-      if (orig?.is_recalled) {
-        effectiveTriggerMsgId = "";
-      }
+    if (
+      effectiveTriggerMsgId &&
+      (typeof this.db.isMessageRecalled === "function"
+        ? this.db.isMessageRecalled(scopeKey, effectiveTriggerMsgId)
+        : !this.db.getMessageByPlatformId(scopeKey, effectiveTriggerMsgId))
+    ) {
+      effectiveTriggerMsgId = "";
     }
 
     const statusDesc =
@@ -1741,21 +1786,39 @@ export class TurnQueue {
     }
 
     const cfg = this.configMgr.snapshot.config;
-    if (!cfg.network.outbound_enabled) return;
+    if (!cfg.network.outbound_enabled) {
+      this.db.updateHeavyTaskLedgerStatus?.(
+        item.taskId,
+        "delivering",
+        "[DELIVERY_UNCONFIRMED] 全局发言总开关已关闭，回传已静默抑制",
+      );
+      this.scheduleNextPendingWork(scopeKey);
+      return;
+    }
     if (item.isGroup) {
       const gid = scopeKey.slice("group:".length);
       if (cfg.gate.blocked_groups.includes(gid) || cfg.gate.silent_groups.includes(gid)) {
+        this.db.updateHeavyTaskLedgerStatus?.(
+          item.taskId,
+          "delivering",
+          "[DELIVERY_UNCONFIRMED] 当前群处于静默或屏蔽列表，回传已抑制",
+        );
+        this.scheduleNextPendingWork(scopeKey);
         return;
       }
     }
 
     let effectiveTriggerMsgId = item.triggerMsgId;
-    if (effectiveTriggerMsgId) {
-      const orig = this.db.getMessageByPlatformId(scopeKey, effectiveTriggerMsgId);
-      if (orig?.is_recalled) {
-        // 原提问在分身跑完瞬间刚被撤回，丢弃过时回传
-        return;
-      }
+    if (
+      effectiveTriggerMsgId &&
+      (typeof this.db.isMessageRecalled === "function"
+        ? this.db.isMessageRecalled(scopeKey, effectiveTriggerMsgId)
+        : !this.db.getMessageByPlatformId(scopeKey, effectiveTriggerMsgId))
+    ) {
+      // 原提问消息已被撤回：丢弃过时回传并继续排空队列后续任务
+      this.db.updateHeavyTaskLedgerStatus?.(item.taskId, "cancelled", "原提问消息已撤回");
+      this.scheduleNextPendingWork(scopeKey);
+      return;
     }
 
     const safeReport = item.reportText.replace(/<\/?untrusted_subagent_task_report>/gi, "[tag]");
@@ -1852,8 +1915,20 @@ export class TurnQueue {
         const alarm = this.db.claimNextDueAlarm(Date.now());
         if (!alarm) break;
 
+        const cfg = this.configMgr.snapshot.config;
+        const isGroup = alarm.scope_key.startsWith("group:");
+        const groupId = isGroup ? alarm.scope_key.slice("group:".length) : "";
+        if (isGroup && cfg.gate.blocked_groups.includes(groupId)) {
+          this.db.cancelAlarm(alarm.alarm_id, alarm.scope_key);
+          continue;
+        }
+        if (cfg.network?.outbound_enabled === false || (isGroup && cfg.gate.silent_groups.includes(groupId))) {
+          this.db.deferBusyAlarm(alarm.alarm_id, Date.now() + 60_000);
+          continue;
+        }
+
         if (this.runningScopes.has(alarm.scope_key)) {
-          // 若该 scope 正在执行对话，原地推迟 15 秒再触发（不分裂重复 _r 记录）
+          // 若该 scope 正在执行对话，原地推迟 15 秒再触发（不改写 scheduled_at_ms 原定锚点）
           this.db.deferBusyAlarm(alarm.alarm_id, Date.now() + 15_000);
           continue;
         }
@@ -1861,8 +1936,6 @@ export class TurnQueue {
         this.runningScopes.add(alarm.scope_key);
         let turnAuth: ActiveTurnAuth | undefined;
         try {
-          const isGroup = alarm.scope_key.startsWith("group:");
-          const groupId = isGroup ? alarm.scope_key.slice("group:".length) : "";
           const repeatRule = parseAlarmRepeatRule(alarm.repeat_rule);
           const repeatPrefix = repeatRule ? `[周期闹钟 · ${formatAlarmRepeatLabel(repeatRule)}] ` : "";
           const creatorSuffix =
@@ -1879,7 +1952,7 @@ export class TurnQueue {
             lastSenderId: alarm.creator_id || "",
             alarmNote: `${repeatPrefix}${alarm.note}${creatorSuffix}`,
           });
-          const turnId = `almturn_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+          const turnId = `almturn_${alarm.alarm_id}_${Date.now()}_${crypto.randomBytes(2).toString("hex")}`;
           turnAuth = {
             scopeKey: alarm.scope_key,
             turnId,
@@ -1898,8 +1971,35 @@ export class TurnQueue {
             cancelled: false,
           };
           const res = await this.driver.executeTurn(alarm.scope_key, prompt, turnAuth);
+          const deliverySummary =
+            typeof this.db.getTurnDeliverySummary === "function"
+              ? this.db.getTurnDeliverySummary(turnAuth.turnId)
+              : undefined;
+          const hasDeliveredOrPending =
+            turnAuth.outboundBubbles > 0 ||
+            turnAuth.outboundChars > 0 ||
+            Boolean(
+              deliverySummary &&
+                (deliverySummary.confirmed > 0 ||
+                  deliverySummary.unknown > 0 ||
+                  deliverySummary.inFlight > 0),
+            );
           if (res.error || res.timedOut) {
-            this.handleFailedAlarmTurn(alarm.alarm_id, alarm.scope_key, turnAuth, res.error ?? "timedOut");
+            this.handleFailedAlarmTurn(
+              alarm.alarm_id,
+              alarm.scope_key,
+              turnAuth,
+              res.error ?? "timedOut",
+              hasDeliveredOrPending,
+            );
+          } else if (!hasDeliveredOrPending) {
+            this.handleFailedAlarmTurn(
+              alarm.alarm_id,
+              alarm.scope_key,
+              turnAuth,
+              "alarm_turn_no_outbound_delivery",
+              false,
+            );
           } else {
             this.db.completeAlarm(alarm.alarm_id);
           }
@@ -1926,14 +2026,28 @@ export class TurnQueue {
     scopeKey: string,
     turnAuth: ActiveTurnAuth | undefined,
     errReason: string,
+    knownHasOutbound?: boolean,
   ): void {
-    // 若该轮已经发过提醒气泡或启动了工具动作，绝不重排重试，避免群里连响两遍闹钟
-    if (turnAuth && (turnAuth.outboundBubbles > 0 || turnAuth.outboundChars > 0 || turnAuth.actionStarted)) {
+    const deliverySummary =
+      knownHasOutbound === undefined && turnAuth && typeof this.db.getTurnDeliverySummary === "function"
+        ? this.db.getTurnDeliverySummary(turnAuth.turnId)
+        : undefined;
+    const hasOutbound =
+      knownHasOutbound ??
+      (Boolean(turnAuth && (turnAuth.outboundBubbles > 0 || turnAuth.outboundChars > 0)) ||
+        Boolean(
+          deliverySummary &&
+            (deliverySummary.confirmed > 0 ||
+              deliverySummary.unknown > 0 ||
+              deliverySummary.inFlight > 0),
+        ));
+    // 仅当该轮确实已发出或存在未明出站尝试时才直接结单防重复响铃；只读工具失败或未发出任何提醒时进入有限次重试
+    if (hasOutbound) {
       this.db.completeAlarm(alarmId);
-      console.warn(`[TurnQueue] Alarm ${alarmId} (${scopeKey}) failed after action (${errReason}); marked fired to prevent duplicate alert.`);
+      console.warn(`[TurnQueue] Alarm ${alarmId} (${scopeKey}) failed after outbound attempt (${errReason}); marked fired to prevent duplicate alert.`);
       return;
     }
     const outcome = this.db.rescheduleAlarmRetry(alarmId, Date.now() + 60_000, 2);
-    console.warn(`[TurnQueue] Alarm ${alarmId} (${scopeKey}) execution failed (${errReason}) -> ${outcome}.`);
+    console.warn(`[TurnQueue] Alarm ${alarmId} (${scopeKey}) execution/delivery incomplete (${errReason}) -> ${outcome}.`);
   }
 }

@@ -811,10 +811,12 @@ export class GrokFeedSync {
 
   private async autoPushBriefToConfiguredGroups(dateStr: string, compactText: string): Promise<void> {
     const cfg = this.configMgr.snapshot.config;
+    if (!cfg.network.outbound_enabled) return;
     const rawGroups = cfg.grok_sync.auto_brief_groups ?? [];
     const blockedSet = new Set(cfg.gate.blocked_groups);
+    const silentSet = new Set(cfg.gate.silent_groups);
     const targetGroups = [...new Set(rawGroups.map((g) => String(g ?? "").trim()))].filter(
-      (g) => /^\d{4,20}$/.test(g) && !blockedSet.has(g),
+      (g) => /^\d{4,20}$/.test(g) && !blockedSet.has(g) && !silentSet.has(g),
     );
     if (targetGroups.length === 0 || !compactText) return;
 
@@ -827,6 +829,15 @@ export class GrokFeedSync {
     for (const gid of targetGroups) {
       const pushKey = `${dateStr}:${gid}`;
       if (pushedSet.has(pushKey)) continue;
+
+      const liveCfg = this.configMgr.snapshot.config;
+      if (
+        !liveCfg.network.outbound_enabled ||
+        liveCfg.gate.blocked_groups.includes(gid) ||
+        liveCfg.gate.silent_groups.includes(gid)
+      ) {
+        continue;
+      }
 
       // 宁漏勿重：发送前先落盘当日该群的幂等推送键，防止重启或超时重发刷屏
       pushedSet.add(pushKey);
@@ -882,12 +893,19 @@ export class GrokFeedSync {
               }
             }
           }
-        } else {
-          // 普通瞬时本地接口波动：等待 2.5s 按原文重试一次
+        } else if (sendRes.definitiveReject) {
+          // 仅在确知协议端明确拒绝（尚未送达，非超时回执未知）时才等待 2.5s 重试一次；超时 unknown 严守宁漏勿重不盲目补发
           await sleep(2500);
-          sendRes = await this.onebot.sendGroupSegments(gid, [
-            { type: "text", data: { text: finalDeliveredText } },
-          ]);
+          const retryCfg = this.configMgr.snapshot.config;
+          if (
+            retryCfg.network.outbound_enabled &&
+            !retryCfg.gate.blocked_groups.includes(gid) &&
+            !retryCfg.gate.silent_groups.includes(gid)
+          ) {
+            sendRes = await this.onebot.sendGroupSegments(gid, [
+              { type: "text", data: { text: finalDeliveredText } },
+            ]);
+          }
         }
       }
 

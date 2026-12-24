@@ -318,7 +318,7 @@ test("v2.5.0-2: Recurring alarms, missed-tick coalescing, life_update_alarm, cre
     assert.equal(retryOutcome, "advanced_next_cycle");
     const survived = db.getAlarmById("alm_intv_test");
     assert.equal(survived?.status, "pending");
-    assert.equal(formatBeijingDateTime(survived!.fire_at_ms), "2027-03-22 10:31:00");
+    assert.equal(formatBeijingDateTime(survived!.fire_at_ms), "2027-03-22 10:30:00");
 
     // 7. Bot owner (100000001) CAN cancel Member A's group alarm
     const ownerTurn = makeTurn({

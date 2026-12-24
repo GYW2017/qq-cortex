@@ -258,6 +258,47 @@ def _main():
 
     # Pre-import safe stdlib, MIME table, Pillow image codecs, and numpy before activating lockdown
     try:
+        import types as _types
+        import collections as _coll
+        import platform as _plat
+        _real_sys_name = "Windows" if sys.platform == "win32" else ("Darwin" if sys.platform == "darwin" else "Linux")
+        if hasattr(_plat, "_Processor"):
+            try:
+                _plat._Processor.get = classmethod(lambda cls: "Sandbox Virtual CPU")
+            except Exception:
+                pass
+        _VirtUname = _coll.namedtuple(
+            "uname_result",
+            ["system", "node", "release", "version", "machine", "processor"],
+        )
+        _virt_uname = _VirtUname(
+            _real_sys_name,
+            "sandbox",
+            "0.0.0-sandbox",
+            "Sandbox",
+            "x86_64",
+            "Sandbox Virtual CPU",
+        )
+        _plat._uname_cache = _virt_uname
+        _plat.uname = lambda: _virt_uname
+        _plat.system = lambda: _real_sys_name
+        _plat.node = lambda: "sandbox"
+        _plat.processor = lambda: "Sandbox Virtual CPU"
+        _plat.release = lambda: "0.0.0-sandbox"
+        _plat.version = lambda: "Sandbox"
+        _plat.machine = lambda: "x86_64"
+        _plat.win32_ver = lambda *a, **kw: ("", "", "", "")
+        _plat.win32_edition = lambda: ""
+        _plat.mac_ver = lambda *a, **kw: ("", ("", "", ""), "")
+        _plat.libc_ver = lambda *a, **kw: ("", "")
+        if hasattr(_plat, "freedesktop_os_release"):
+            _plat.freedesktop_os_release = lambda: {"NAME": "Sandbox", "ID": "sandbox"}
+        if hasattr(os, "uname"):
+            os.uname = lambda: _virt_uname
+    except Exception:
+        pass
+
+    try:
         import math, random, statistics, json, re, datetime, collections, itertools, functools
         import decimal, fractions, csv, io, base64, hashlib, logging, traceback, pathlib, zipfile, shutil, tempfile
         import mimetypes, uuid, xml.etree.ElementTree, typing, enum, dataclasses
@@ -302,7 +343,7 @@ def _main():
     BLOCKED_MODS = (
         "ctypes", "_ctypes", "cffi", "_cffi_backend",
         "socket", "_socket", "ssl", "_ssl", "_overlapped",
-        "subprocess", "_winapi", "msvcrt", "winreg", "mmap",
+        "_winapi", "_posixsubprocess", "msvcrt", "winreg", "mmap",
         "multiprocessing", "_multiprocessing", "concurrent.futures.process",
         "urllib.request", "http.client", "http.server", "ftplib", "smtplib",
         "poplib", "imaplib", "telnetlib", "xmlrpc", "webbrowser",
@@ -312,7 +353,7 @@ def _main():
         "psutil", "_psutil_windows", "_psutil_linux", "_psutil_osx",
         "cpuinfo", "pynvml", "nvidia_smi", "GPUtil", "wmi", "win32api", "win32com", "pythoncom",
     )
-    for m in BLOCKED_MODS:
+    for m in (*BLOCKED_MODS, "subprocess"):
         existing = sys.modules.get(m)
         if existing is not None:
             try:
@@ -321,9 +362,81 @@ def _main():
                 pass
         sys.modules[m] = None
 
-    BLOCKED_IMPORT_SET = frozenset(BLOCKED_MODS)
+    # Provide an inert, locked-down subprocess stub so pure-Python libraries with a passive
+    # top-level 'import subprocess' (such as pypdf 6.x filters.py) import cleanly, while any
+    # process execution or sys.modules pop+reload remains 100% blocked.
+    def _build_locked_subprocess_stub():
+        import types as _stypes
+        stub = _stypes.ModuleType("subprocess")
+        stub.__spec__ = None
+        stub.PIPE = -1
+        stub.STDOUT = -2
+        stub.DEVNULL = -3
+        stub.CREATE_NO_WINDOW = 0x08000000
+        stub.STARTF_USESHOWWINDOW = 1
+        stub.SW_HIDE = 0
+
+        class SubprocessError(Exception):
+            pass
+
+        class CalledProcessError(SubprocessError):
+            def __init__(self, returncode, cmd, output=None, stderr=None):
+                self.returncode = returncode
+                self.cmd = cmd
+                self.output = output
+                self.stdout = output
+                self.stderr = stderr
+
+        class TimeoutExpired(SubprocessError):
+            def __init__(self, cmd, timeout, output=None, stderr=None):
+                self.cmd = cmd
+                self.timeout = timeout
+                self.output = output
+                self.stdout = output
+                self.stderr = stderr
+
+        class CompletedProcess:
+            def __init__(self, args, returncode, stdout=None, stderr=None):
+                self.args = args
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        class STARTUPINFO:
+            def __init__(self, *a, **kw):
+                self.dwFlags = 0
+                self.wShowWindow = 0
+
+        def _deny_subproc(*a, **kw):
+            raise PermissionError("Sandbox security policy: subprocess execution is disabled")
+
+        class Popen:
+            def __new__(cls, *a, **kw):
+                raise PermissionError("Sandbox security policy: subprocess execution is disabled")
+
+        stub.SubprocessError = SubprocessError
+        stub.CalledProcessError = CalledProcessError
+        stub.TimeoutExpired = TimeoutExpired
+        stub.CompletedProcess = CompletedProcess
+        stub.STARTUPINFO = STARTUPINFO
+        stub.Popen = Popen
+        for _fn in ("run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"):
+            setattr(stub, _fn, _deny_subproc)
+
+        def _stub_getattr(name):
+            if str(name).startswith("_"):
+                raise AttributeError(name)
+            raise PermissionError("Sandbox security policy: subprocess execution is disabled")
+
+        stub.__getattr__ = _stub_getattr
+        return stub
+
+    sys.modules["subprocess"] = _build_locked_subprocess_stub()
+    del _build_locked_subprocess_stub
+
+    BLOCKED_IMPORT_SET = frozenset((*BLOCKED_MODS, "subprocess"))
     BLOCKED_BIN_PREFIXES = (
-        "_ctypes", "_socket", "_ssl", "_sqlite3", "_overlapped",
+        "_ctypes", "_socket", "_ssl", "_sqlite3", "_overlapped", "_posixsubprocess",
         "_multiprocessing", "_msi", "winsound", "_tkinter", "_testcapi", "_testinternalcapi",
     )
 
@@ -608,44 +721,6 @@ def _main():
                     except Exception:
                         pass
 
-    try:
-        import collections as _coll
-        import platform as _plat
-        _real_sys_name = _plat.system()
-        if hasattr(_plat, "_Processor"):
-            try:
-                _plat._Processor.get = classmethod(lambda cls: "Sandbox Virtual CPU")
-            except Exception:
-                pass
-        _VirtUname = _coll.namedtuple(
-            "uname_result",
-            ["system", "node", "release", "version", "machine", "processor"],
-        )
-        _virt_uname = _VirtUname(
-            _real_sys_name,
-            "sandbox",
-            "0.0.0-sandbox",
-            "Sandbox",
-            "x86_64",
-            "Sandbox Virtual CPU",
-        )
-        _plat._uname_cache = _virt_uname
-        _plat.uname = lambda: _virt_uname
-        _plat.node = lambda: "sandbox"
-        _plat.processor = lambda: "Sandbox Virtual CPU"
-        _plat.release = lambda: "0.0.0-sandbox"
-        _plat.version = lambda: "Sandbox"
-        _plat.machine = lambda: "x86_64"
-        _plat.win32_ver = lambda *a, **kw: ("", "", "", "")
-        _plat.win32_edition = lambda: ""
-        _plat.mac_ver = lambda *a, **kw: ("", ("", "", ""), "")
-        _plat.libc_ver = lambda *a, **kw: ("", "")
-        if hasattr(_plat, "freedesktop_os_release"):
-            _plat.freedesktop_os_release = lambda: {"NAME": "Sandbox", "ID": "sandbox"}
-        if hasattr(os, "uname"):
-            os.uname = lambda: _virt_uname
-    except Exception:
-        pass
     BOOTSTRAP_FILE = NORMCASE(REALPATH(ABSPATH(__file__))) if "__file__" in globals() else ""
     PY_TRUSTED_PREFIXES = tuple(_norm_prefix(p) for p in (py_prefix, py_base_prefix) if p)
     _orig_getframe = getattr(sys, "_getframe", None)

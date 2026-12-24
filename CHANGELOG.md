@@ -2,6 +2,25 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.7.0] - 2026-12-24
+
+### Fixed & Hardened
+- **End-to-End Recall Concurrency Closure (`RuntimeDB` / `SleepRunner` / `TurnQueue` / `QqMcpService`)**:
+  - Added `recall_tombstones(scope_key, platform_msg_id, recalled_ms)` so recall notices arriving while an inbound message is still awaiting slow remote quote resolution (`/get_msg`) prevent the message from ever entering active history or wake batches.
+  - Added post-inference and in-lock `isMessageRecalled` re-verification in `SleepRunner.distillSingleScope` so summaries containing mid-distillation recalled messages are discarded before writing private or group Markdown notes.
+  - Hardened `TurnQueue.handleRecall`, `drainHeavyCallbacks`, `drainBrowserCallbacks`, and `ensureBrowserCallbackDelivered` to purge recalled queued callbacks, avoid quoting recalled message IDs, and always invoke `scheduleNextPendingWork(scopeKey)` so subsequent callbacks in the same scope never stall.
+- **Live Outbound Policy Enforcement & Delivery-vs-Execution Accounting (`QqMcpService` / `OneBotClient` / `HeavyTaskManager` / `TurnQueue` / `GrokFeedSync`)**:
+  - Added unified `evaluateLiveOutboundPolicy` checks before batch execution, before every outbound tool action, and before/after each multi-bubble typing delay, as well as in `tickAlarms` and `GrokFeedSync.autoPushBriefToConfiguredGroups`, ensuring hot-reloaded `silent_groups`, `blocked_groups`, and `outbound_enabled = false` suppress outbound traffic immediately.
+  - `OneBotClient.callApi` now suppresses outbound calls cleanly when `outbound_enabled = false` without fabricating `dryrun_*` `confirmed` receipts or fake `is_self = 1` chat rows; alarm turns verify actual `turn_sent_log` delivery before marking `fired`, and heavy-task callbacks distinguish confirmed delivery (`completed`) from ambiguous receipts (`delivering` / `[DELIVERY_UNCONFIRMED]`) and rejected sends (`failed` / `[DELIVERY_FAILED]`).
+- **Zero-Drift Recurring Alarms, Crash-Recovery Receipt Correlation & Timeout Anti-Duplicate Guard (`RuntimeDB` / `GrokFeedSync`)**:
+  - Added online-migrated `scheduled_at_ms` and `claimed_at_ms` columns to `alarms`: transient busy deferrals (`+15s`) and failure retries (`+60s`) only move the next attempt's `fire_at_ms` while preserving the recurring `scheduled_at_ms` anchor, and `recoverInterruptedAlarms` correlates `firing` rows with `turn_sent_log` (`confirmed` / `unknown`) to prevent duplicate post-crash re-firing while still resuming pre-send interruptions.
+  - Restricted `GrokFeedSync` morning-brief retries to `definitiveReject === true` so `unknown` transport timeouts never double-push.
+- **Template-Safe WebUI Persistence, Scoped Media Composite Key, Queue Capacity Bounds & Sandbox Compatibility (`ConfigManager` / `WebUiController` / `ScriptSandboxRunner` / `stop-bot-agy.ps1`)**:
+  - `ConfigManager` and `WebUiController` now redirect saves on template-only workspaces (`*.example.*`) to git-ignored local config/persona files (`config/config.toml`, `config/persona/agent.md`, `config/persona/attention_rules.md`) with clean rollback on validation failure.
+  - Online-migrated `media_items` to `PRIMARY KEY (scope_key, media_id)` so cross-group `avt_u_<qq>` avatar cache rows never overwrite each other, updated `findRecentSenderByNameInScope` to match each speaker's latest chronological `sender_name` (`ROW_NUMBER() OVER (PARTITION BY sender_id ORDER BY ts_ms DESC, id DESC)`), and fixed `TurnQueue.enqueueBatchItem` to enforce `max_pending_queue` with strict priority eviction (`b.tier > incomingTier`, preserving hot P2 batches over cold P3 arrivals).
+  - Decoupled Python sandbox `platform` virtualization from `platform.system()` via `sys.platform` (fixing clean Python 3.12.16 / 3.13.1 + Pillow 13 initialization) and provided an inert, execution-blocked `subprocess` stub module compatible with `pypdf 6.x` PDF parsing/writing while keeping all process execution and `sys.modules` reload attempts blocked.
+  - Updated `package.json` `engines.node` and `README.md` to `>=24.5.0`, added sanitized pre-ready CLI flag-mismatch diagnostics in `CodexClient`, and hardened `scripts/stop-bot-agy.ps1` with `pendingScopes` / Codex task idle checks and `Win32_Process` PID ownership verification.
+
 ## [2.6.1] - 2026-12-24
 
 ### Added & Improved

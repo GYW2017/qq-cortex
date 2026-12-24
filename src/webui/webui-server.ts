@@ -403,19 +403,25 @@ export class WebUiController {
     };
   }
 
-  private saveConfigAtomically(nextToml: string): { ok: boolean; version: number; error?: string } {
-    const cfgPath = this.configMgr.configPath;
-    const prevRaw = fs.readFileSync(cfgPath, "utf8");
+  saveConfigAtomically(nextToml: string): { ok: boolean; version: number; error?: string } {
+    const cfgPath = this.configMgr.writableConfigPath;
+    const existedBefore = fs.existsSync(cfgPath);
+    const prevRaw = existedBefore ? fs.readFileSync(cfgPath, "utf8") : null;
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
     const tmpPath = `${cfgPath}.webui.tmp`;
     fs.writeFileSync(tmpPath, nextToml, "utf8");
     fs.renameSync(tmpPath, cfgPath);
 
     const res = this.configMgr.reloadNow();
     if (!res.ok) {
-      // 校验未通过立即原子回滚磁盘文件
-      const rbTmp = `${cfgPath}.rollback.tmp`;
-      fs.writeFileSync(rbTmp, prevRaw, "utf8");
-      fs.renameSync(rbTmp, cfgPath);
+      // 校验未通过立即原子回滚磁盘文件（若原本只有 *.example.toml，则清理新建失败的本地文件）
+      if (existedBefore && prevRaw !== null) {
+        const rbTmp = `${cfgPath}.rollback.tmp`;
+        fs.writeFileSync(rbTmp, prevRaw, "utf8");
+        fs.renameSync(rbTmp, cfgPath);
+      } else {
+        fs.rmSync(cfgPath, { force: true });
+      }
       return { ok: false, version: res.version, error: res.error };
     }
     const { restartRequired } = this.backendInfo(this.configMgr.snapshot.config);
@@ -1296,21 +1302,35 @@ export class WebUiController {
         return;
       }
 
-      const prevPersona = fs.readFileSync(this.configMgr.personaPath, "utf8");
-      const prevRules = fs.readFileSync(this.configMgr.attentionRulesPath, "utf8");
+      const personaTarget = this.configMgr.writablePersonaPath;
+      const rulesTarget = this.configMgr.writableAttentionRulesPath;
+      const personaExisted = fs.existsSync(personaTarget);
+      const rulesExisted = fs.existsSync(rulesTarget);
+      const prevPersona = personaExisted ? fs.readFileSync(personaTarget, "utf8") : null;
+      const prevRules = rulesExisted ? fs.readFileSync(rulesTarget, "utf8") : null;
 
-      const pTmp = `${this.configMgr.personaPath}.webui.tmp`;
+      fs.mkdirSync(path.dirname(personaTarget), { recursive: true });
+      const pTmp = `${personaTarget}.webui.tmp`;
       fs.writeFileSync(pTmp, personaText + "\n", "utf8");
-      fs.renameSync(pTmp, this.configMgr.personaPath);
+      fs.renameSync(pTmp, personaTarget);
 
-      const rTmp = `${this.configMgr.attentionRulesPath}.webui.tmp`;
+      fs.mkdirSync(path.dirname(rulesTarget), { recursive: true });
+      const rTmp = `${rulesTarget}.webui.tmp`;
       fs.writeFileSync(rTmp, attentionRulesText + "\n", "utf8");
-      fs.renameSync(rTmp, this.configMgr.attentionRulesPath);
+      fs.renameSync(rTmp, rulesTarget);
 
       const reload = this.configMgr.reloadNow();
       if (!reload.ok) {
-        fs.writeFileSync(this.configMgr.personaPath, prevPersona, "utf8");
-        fs.writeFileSync(this.configMgr.attentionRulesPath, prevRules, "utf8");
+        if (personaExisted && prevPersona !== null) {
+          fs.writeFileSync(personaTarget, prevPersona, "utf8");
+        } else {
+          fs.rmSync(personaTarget, { force: true });
+        }
+        if (rulesExisted && prevRules !== null) {
+          fs.writeFileSync(rulesTarget, prevRules, "utf8");
+        } else {
+          fs.rmSync(rulesTarget, { force: true });
+        }
         sendJson(res, 400, { ok: false, error: reload.error });
         return;
       }

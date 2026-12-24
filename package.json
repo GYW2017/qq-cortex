@@ -1,10 +1,10 @@
 {
   "name": "qq-cortex",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=24.5.0"
   },
   "description": "Agentic OneBot v11 QQ assistant daemon powered by Antigravity CLI / Codex CLI, local Qwen 4B attention gate, PreInvocation mid-turn steering, and isolated background subagents.",
   "scripts": {

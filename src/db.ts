@@ -69,6 +69,8 @@ export interface AlarmRow {
   alarm_id: string;
   scope_key: string;
   fire_at_ms: number;
+  scheduled_at_ms?: number;
+  claimed_at_ms?: number;
   note: string;
   status: "pending" | "firing" | "fired" | "failed" | "cancelled";
   retry_count?: number;
@@ -209,6 +211,14 @@ export class RuntimeDB {
       );
       CREATE INDEX IF NOT EXISTS idx_alarms_pending ON alarms(status, fire_at_ms);
 
+      CREATE TABLE IF NOT EXISTS recall_tombstones (
+        scope_key TEXT NOT NULL,
+        platform_msg_id TEXT NOT NULL,
+        recalled_ms INTEGER NOT NULL,
+        PRIMARY KEY (scope_key, platform_msg_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_recall_tombstones_ts ON recall_tombstones(recalled_ms);
+
       CREATE TABLE IF NOT EXISTS stickers (
         md5 TEXT PRIMARY KEY,
         sha256 TEXT NOT NULL DEFAULT '',
@@ -221,7 +231,7 @@ export class RuntimeDB {
       );
 
       CREATE TABLE IF NOT EXISTS media_items (
-        media_id TEXT PRIMARY KEY,
+        media_id TEXT NOT NULL,
         scope_key TEXT NOT NULL,
         kind TEXT NOT NULL,
         md5 TEXT NOT NULL DEFAULT '',
@@ -237,7 +247,8 @@ export class RuntimeDB {
         local_path TEXT NOT NULL DEFAULT '',
         source_msg_id TEXT NOT NULL DEFAULT '',
         source_forward_id TEXT NOT NULL DEFAULT '',
-        created_ms INTEGER NOT NULL
+        created_ms INTEGER NOT NULL,
+        PRIMARY KEY (scope_key, media_id)
       );
       CREATE INDEX IF NOT EXISTS idx_media_scope ON media_items(scope_key, created_ms);
 
@@ -283,11 +294,11 @@ export class RuntimeDB {
       );
       CREATE INDEX IF NOT EXISTS idx_heavy_task_ledger_scope ON heavy_task_ledger(scope_key, updated_ms DESC);
     `);
-    const mediaCols = new Set(
-      (
-        this.db.prepare(`PRAGMA table_info(media_items)`).all() as Array<{ name?: string }>
-      ).map((c) => String(c.name ?? "")),
-    );
+    const mediaInfo = this.db.prepare(`PRAGMA table_info(media_items)`).all() as Array<{
+      name?: string;
+      pk?: number;
+    }>;
+    const mediaCols = new Set(mediaInfo.map((c) => String(c.name ?? "")));
     if (!mediaCols.has("file_name")) {
       this.db.exec(`ALTER TABLE media_items ADD COLUMN file_name TEXT NOT NULL DEFAULT ''`);
     }
@@ -300,6 +311,43 @@ export class RuntimeDB {
     if (!mediaCols.has("source_forward_id")) {
       this.db.exec(`ALTER TABLE media_items ADD COLUMN source_forward_id TEXT NOT NULL DEFAULT ''`);
     }
+    // R10-G: 旧库 media_items 单列主键平滑迁移为 (scope_key, media_id) 联合主键，避免同一用户头像跨群互相覆盖缓存索引
+    const mediaPkCount = mediaInfo.filter((c) => Number(c.pk ?? 0) > 0).length;
+    if (mediaPkCount === 1) {
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE media_items_v2 (
+          media_id TEXT NOT NULL,
+          scope_key TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          md5 TEXT NOT NULL DEFAULT '',
+          file_ref TEXT NOT NULL DEFAULT '',
+          file_name TEXT NOT NULL DEFAULT '',
+          file_hash TEXT NOT NULL DEFAULT '',
+          url TEXT NOT NULL DEFAULT '',
+          package_id TEXT NOT NULL DEFAULT '',
+          emoji_id TEXT NOT NULL DEFAULT '',
+          sub_type INTEGER NOT NULL DEFAULT 0,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          duration_sec INTEGER NOT NULL DEFAULT 0,
+          local_path TEXT NOT NULL DEFAULT '',
+          source_msg_id TEXT NOT NULL DEFAULT '',
+          source_forward_id TEXT NOT NULL DEFAULT '',
+          created_ms INTEGER NOT NULL,
+          PRIMARY KEY (scope_key, media_id)
+        );
+        INSERT OR IGNORE INTO media_items_v2
+          (media_id, scope_key, kind, md5, file_ref, file_name, file_hash, url, package_id, emoji_id, sub_type, size_bytes, duration_sec, local_path, source_msg_id, source_forward_id, created_ms)
+        SELECT
+          media_id, scope_key, kind, md5, file_ref, file_name, file_hash, url, package_id, emoji_id, sub_type, size_bytes, duration_sec, local_path, source_msg_id, source_forward_id, created_ms
+        FROM media_items;
+        DROP TABLE media_items;
+        ALTER TABLE media_items_v2 RENAME TO media_items;
+        CREATE INDEX IF NOT EXISTS idx_media_scope ON media_items(scope_key, created_ms);
+        COMMIT;
+      `);
+    }
+
     const alarmCols = new Set(
       (
         this.db.prepare(`PRAGMA table_info(alarms)`).all() as Array<{ name?: string }>
@@ -314,6 +362,13 @@ export class RuntimeDB {
     if (!alarmCols.has("repeat_rule")) {
       this.db.exec(`ALTER TABLE alarms ADD COLUMN repeat_rule TEXT NOT NULL DEFAULT ''`);
     }
+    if (!alarmCols.has("scheduled_at_ms")) {
+      this.db.exec(`ALTER TABLE alarms ADD COLUMN scheduled_at_ms INTEGER NOT NULL DEFAULT 0`);
+      this.db.exec(`UPDATE alarms SET scheduled_at_ms = fire_at_ms WHERE scheduled_at_ms = 0`);
+    }
+    if (!alarmCols.has("claimed_at_ms")) {
+      this.db.exec(`ALTER TABLE alarms ADD COLUMN claimed_at_ms INTEGER NOT NULL DEFAULT 0`);
+    }
     const socialCols = new Set(
       (
         this.db.prepare(`PRAGMA table_info(social_requests)`).all() as Array<{ name?: string }>
@@ -325,11 +380,22 @@ export class RuntimeDB {
     this.reviews = new TurnReviewStore(this.db);
   }
 
+  private hasRecallTombstone(scopeKey: string, platformMsgId: string): boolean {
+    if (!scopeKey || !platformMsgId) return false;
+    const hit = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM recall_tombstones WHERE scope_key = ? AND platform_msg_id = ? LIMIT 1`,
+      )
+      .get(scopeKey, platformMsgId) as { hit?: number } | undefined;
+    return Boolean(hit?.hit);
+  }
+
   insertMessage(msg: Omit<StoredMessage, "id" | "is_recalled" | "distilled">): boolean {
+    const preRecalled = this.hasRecallTombstone(msg.scope_key, msg.platform_msg_id) ? 1 : 0;
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO messages
-      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, media_json, ts_ms)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, media_json, is_recalled, distilled, ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       msg.scope_key,
@@ -341,8 +407,11 @@ export class RuntimeDB {
       msg.raw_text,
       msg.rendered_text,
       msg.media_json,
+      preRecalled,
+      preRecalled,
       msg.ts_ms,
     );
+    if (preRecalled) return false;
     return Number(res.changes) > 0;
   }
 
@@ -352,10 +421,11 @@ export class RuntimeDB {
    * - 默认标记 distilled=1，避免补拉几周前的陈旧漫游记录时污染今晚增量睡眠记忆蒸馏。
    */
   insertBackfilledMessage(msg: Omit<StoredMessage, "id" | "is_recalled" | "distilled">): boolean {
+    const preRecalled = this.hasRecallTombstone(msg.scope_key, msg.platform_msg_id) ? 1 : 0;
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO messages
-      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, media_json, distilled, ts_ms)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, media_json, is_recalled, distilled, ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
     `);
     const res = stmt.run(
       msg.scope_key,
@@ -367,13 +437,16 @@ export class RuntimeDB {
       msg.raw_text,
       msg.rendered_text,
       msg.media_json,
+      preRecalled,
       msg.ts_ms,
     );
+    if (preRecalled) return false;
     return Number(res.changes) > 0;
   }
 
   isMessageRecalled(scopeKey: string, platformMsgId: string): boolean {
     if (!platformMsgId) return false;
+    if (this.hasRecallTombstone(scopeKey, platformMsgId)) return true;
     const row = this.db
       .prepare(`SELECT is_recalled FROM messages WHERE scope_key = ? AND platform_msg_id = ? LIMIT 1`)
       .get(scopeKey, platformMsgId) as { is_recalled: number } | undefined;
@@ -448,7 +521,14 @@ export class RuntimeDB {
     return rows.reverse();
   }
 
-  markMessageRecalled(scopeKey: string, platformMsgId: string): boolean {
+  markMessageRecalled(scopeKey: string, platformMsgId: string, nowMs = Date.now()): boolean {
+    if (scopeKey && platformMsgId) {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO recall_tombstones (scope_key, platform_msg_id, recalled_ms) VALUES (?, ?, ?)`,
+        )
+        .run(scopeKey, platformMsgId, nowMs);
+    }
     const res = this.db
       .prepare(`UPDATE messages SET is_recalled = 1 WHERE scope_key = ? AND platform_msg_id = ?`)
       .run(scopeKey, platformMsgId);
@@ -603,7 +683,12 @@ export class RuntimeDB {
       .run(status, platformMsgId, turnId, segmentIdx);
   }
 
-  getOutboundCounts(turnId: string) {
+  getOutboundCounts(turnId: string): {
+    confirmed: number;
+    unknown: number;
+    failed: number;
+    inFlight: number;
+  } {
     const row = this.db.prepare(`
       SELECT COUNT(*) FILTER (WHERE status='confirmed') AS confirmed,
              COUNT(*) FILTER (WHERE status='unknown') AS unknown,
@@ -615,6 +700,15 @@ export class RuntimeDB {
       confirmed: Number(row.confirmed), unknown: Number(row.unknown),
       failed: Number(row.failed), inFlight: Number(row.inFlight),
     };
+  }
+
+  getTurnDeliverySummary(turnId: string): {
+    confirmed: number;
+    unknown: number;
+    failed: number;
+    inFlight: number;
+  } {
+    return this.getOutboundCounts(turnId);
   }
 
   upsertMediaItem(item: MediaItemRow): void {
@@ -660,7 +754,7 @@ export class RuntimeDB {
     return Boolean(row?.hit);
   }
 
-  /** 在当前会话近期发言人中按群名片/昵称匹配 QQ 号（精确匹配优先，其次包含匹配） */
+  /** 在当前会话近期发言人中按最新一条有效消息的群名片/昵称匹配 QQ 号（精确匹配优先，其次包含匹配） */
   findRecentSenderByNameInScope(
     scopeKey: string,
     nameQuery: string,
@@ -670,10 +764,17 @@ export class RuntimeDB {
     const rows = this.db
       .prepare(
         `
-        SELECT sender_id, MAX(sender_name) AS sender_name, MAX(ts_ms) AS last_ts
-        FROM messages
-        WHERE scope_key = ? AND sender_name != ''
-        GROUP BY sender_id
+        SELECT sender_id, sender_name, ts_ms AS last_ts
+        FROM (
+          SELECT
+            sender_id,
+            sender_name,
+            ts_ms,
+            ROW_NUMBER() OVER (PARTITION BY sender_id ORDER BY ts_ms DESC, id DESC) AS rn
+          FROM messages
+          WHERE scope_key = ? AND is_recalled = 0 AND sender_name != ''
+        )
+        WHERE rn = 1
         ORDER BY last_ts DESC
         LIMIT 200
       `,
@@ -781,14 +882,16 @@ export class RuntimeDB {
   }
 
   insertAlarm(alarm: AlarmRow): void {
+    const scheduledMs = alarm.scheduled_at_ms && alarm.scheduled_at_ms > 0 ? alarm.scheduled_at_ms : alarm.fire_at_ms;
     this.db
       .prepare(
-        `INSERT INTO alarms (alarm_id, scope_key, fire_at_ms, note, status, creator_id, repeat_rule, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO alarms (alarm_id, scope_key, fire_at_ms, scheduled_at_ms, claimed_at_ms, note, status, creator_id, repeat_rule, created_ms) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
       )
       .run(
         alarm.alarm_id,
         alarm.scope_key,
         alarm.fire_at_ms,
+        scheduledMs,
         alarm.note,
         alarm.status,
         alarm.creator_id ?? "",
@@ -816,13 +919,17 @@ export class RuntimeDB {
     const cur = this.getAlarmById(alarmId, scopeKey);
     if (!cur || cur.status !== "pending") return false;
     const nextFire = patch.fire_at_ms ?? cur.fire_at_ms;
+    const nextScheduled =
+      patch.fire_at_ms !== undefined
+        ? patch.fire_at_ms
+        : (cur.scheduled_at_ms && cur.scheduled_at_ms > 0 ? cur.scheduled_at_ms : cur.fire_at_ms);
     const nextNote = patch.note ?? cur.note;
     const nextRule = patch.repeat_rule !== undefined ? patch.repeat_rule : (cur.repeat_rule ?? "");
     const res = this.db
       .prepare(
-        `UPDATE alarms SET fire_at_ms = ?, note = ?, repeat_rule = ?, retry_count = 0 WHERE alarm_id = ? AND scope_key = ? AND status = 'pending'`,
+        `UPDATE alarms SET fire_at_ms = ?, scheduled_at_ms = ?, claimed_at_ms = 0, note = ?, repeat_rule = ?, retry_count = 0 WHERE alarm_id = ? AND scope_key = ? AND status = 'pending'`,
       )
-      .run(nextFire, nextNote, nextRule, alarmId, scopeKey);
+      .run(nextFire, nextScheduled, nextNote, nextRule, alarmId, scopeKey);
     return Number(res.changes ?? 0) > 0;
   }
 
@@ -847,12 +954,37 @@ export class RuntimeDB {
     return due;
   }
 
-  /** 启动时将上次异常退出时卡在 'firing' 状态的提醒恢复为 'pending'，防止提醒丢失 */
-  recoverInterruptedAlarms(): number {
-    const res = this.db
-      .prepare(`UPDATE alarms SET status = 'pending' WHERE status = 'firing'`)
-      .run();
-    return Number(res.changes ?? 0);
+  /**
+   * 启动时恢复上次异常退出时卡在 'firing' 状态的提醒：
+   * - 若该闹钟认领后已有已确认或未明出站记录（防止崩溃前已送达但尚未写回 alarms 终态导致跨重启重复响铃），直接结算本轮履约；
+   * - 否则尚未执行任何出站动作，恢复为 'pending' 继续履约。
+   */
+  recoverInterruptedAlarms(nowMs = Date.now()): number {
+    const firingRows = this.db
+      .prepare(`SELECT * FROM alarms WHERE status = 'firing'`)
+      .all() as unknown as AlarmRow[];
+    let recovered = 0;
+    for (const row of firingRows) {
+      const claimFloor = row.claimed_at_ms && row.claimed_at_ms > 0 ? row.claimed_at_ms : row.fire_at_ms;
+      const delivered = this.db
+        .prepare(
+          `SELECT 1 AS hit FROM turn_sent_log
+           WHERE scope_key = ?
+             AND status IN ('confirmed', 'unknown')
+             AND (turn_id LIKE ? OR created_ms >= ?)
+           LIMIT 1`,
+        )
+        .get(row.scope_key, `almturn_${row.alarm_id}_%`, claimFloor) as { hit?: number } | undefined;
+      if (delivered?.hit) {
+        this.completeAlarm(row.alarm_id, nowMs);
+      } else {
+        this.db
+          .prepare(`UPDATE alarms SET status = 'pending', claimed_at_ms = 0 WHERE alarm_id = ? AND status = 'firing'`)
+          .run(row.alarm_id);
+        recovered += 1;
+      }
+    }
+    return recovered;
   }
 
   /** 逐条原子认领到期闹钟（pending -> firing），避免批量预标 fired 后单条失败或重启丢失后续提醒 */
@@ -861,33 +993,38 @@ export class RuntimeDB {
       .prepare(`SELECT * FROM alarms WHERE status = 'pending' AND fire_at_ms <= ? ORDER BY fire_at_ms ASC LIMIT 1`)
       .get(nowMs) as unknown as AlarmRow | undefined;
     if (!candidate) return undefined;
+    const claimTs = Math.min(nowMs, Date.now());
     const res = this.db
-      .prepare(`UPDATE alarms SET status = 'firing' WHERE alarm_id = ? AND status = 'pending'`)
-      .run(candidate.alarm_id);
+      .prepare(`UPDATE alarms SET status = 'firing', claimed_at_ms = ? WHERE alarm_id = ? AND status = 'pending'`)
+      .run(claimTs, candidate.alarm_id);
     if (Number(res.changes ?? 0) === 0) return undefined;
-    return { ...candidate, status: "firing" };
+    return { ...candidate, status: "firing", claimed_at_ms: claimTs };
   }
 
   deferBusyAlarm(alarmId: string, nextFireAtMs: number): void {
     this.db
-      .prepare(`UPDATE alarms SET status = 'pending', fire_at_ms = ? WHERE alarm_id = ?`)
+      .prepare(`UPDATE alarms SET status = 'pending', claimed_at_ms = 0, fire_at_ms = ? WHERE alarm_id = ?`)
       .run(nextFireAtMs, alarmId);
   }
 
   completeAlarm(alarmId: string, nowMs = Date.now()): void {
     const row = this.db
-      .prepare(`SELECT fire_at_ms, repeat_rule FROM alarms WHERE alarm_id = ? LIMIT 1`)
-      .get(alarmId) as { fire_at_ms?: number; repeat_rule?: string } | undefined;
+      .prepare(`SELECT fire_at_ms, scheduled_at_ms, repeat_rule FROM alarms WHERE alarm_id = ? LIMIT 1`)
+      .get(alarmId) as { fire_at_ms?: number; scheduled_at_ms?: number; repeat_rule?: string } | undefined;
     const rule = parseAlarmRepeatRule(row?.repeat_rule);
     if (rule) {
-      const nextFireMs = computeNextRecurringFireMs(rule, nowMs, row?.fire_at_ms);
+      const anchorMs =
+        row?.scheduled_at_ms && row.scheduled_at_ms > 0 ? row.scheduled_at_ms : row?.fire_at_ms;
+      const nextFireMs = computeNextRecurringFireMs(rule, nowMs, anchorMs);
       this.db
-        .prepare(`UPDATE alarms SET status = 'pending', retry_count = 0, fire_at_ms = ? WHERE alarm_id = ?`)
-        .run(nextFireMs, alarmId);
+        .prepare(
+          `UPDATE alarms SET status = 'pending', retry_count = 0, claimed_at_ms = 0, fire_at_ms = ?, scheduled_at_ms = ? WHERE alarm_id = ?`,
+        )
+        .run(nextFireMs, nextFireMs, alarmId);
       return;
     }
     this.db
-      .prepare(`UPDATE alarms SET status = 'fired' WHERE alarm_id = ?`)
+      .prepare(`UPDATE alarms SET status = 'fired', claimed_at_ms = 0 WHERE alarm_id = ?`)
       .run(alarmId);
   }
 
@@ -898,32 +1035,41 @@ export class RuntimeDB {
     nowMs = Date.now(),
   ): "retried" | "exhausted" | "advanced_next_cycle" {
     const row = this.db
-      .prepare(`SELECT retry_count, fire_at_ms, repeat_rule FROM alarms WHERE alarm_id = ? LIMIT 1`)
-      .get(alarmId) as { retry_count?: number; fire_at_ms?: number; repeat_rule?: string } | undefined;
+      .prepare(`SELECT retry_count, fire_at_ms, scheduled_at_ms, repeat_rule FROM alarms WHERE alarm_id = ? LIMIT 1`)
+      .get(alarmId) as {
+      retry_count?: number;
+      fire_at_ms?: number;
+      scheduled_at_ms?: number;
+      repeat_rule?: string;
+    } | undefined;
     const nextCount = Number(row?.retry_count ?? 0) + 1;
     if (nextCount <= maxRetries) {
       this.db
-        .prepare(`UPDATE alarms SET status = 'pending', retry_count = ?, fire_at_ms = ? WHERE alarm_id = ?`)
+        .prepare(`UPDATE alarms SET status = 'pending', claimed_at_ms = 0, retry_count = ?, fire_at_ms = ? WHERE alarm_id = ?`)
         .run(nextCount, nextFireAtMs, alarmId);
       return "retried";
     }
     const rule = parseAlarmRepeatRule(row?.repeat_rule);
     if (rule) {
-      const nextCycleMs = computeNextRecurringFireMs(rule, nowMs, row?.fire_at_ms);
+      const anchorMs =
+        row?.scheduled_at_ms && row.scheduled_at_ms > 0 ? row.scheduled_at_ms : row?.fire_at_ms;
+      const nextCycleMs = computeNextRecurringFireMs(rule, nowMs, anchorMs);
       this.db
-        .prepare(`UPDATE alarms SET status = 'pending', retry_count = 0, fire_at_ms = ? WHERE alarm_id = ?`)
-        .run(nextCycleMs, alarmId);
+        .prepare(
+          `UPDATE alarms SET status = 'pending', claimed_at_ms = 0, retry_count = 0, fire_at_ms = ?, scheduled_at_ms = ? WHERE alarm_id = ?`,
+        )
+        .run(nextCycleMs, nextCycleMs, alarmId);
       return "advanced_next_cycle";
     }
     this.db
-      .prepare(`UPDATE alarms SET status = 'failed', retry_count = ? WHERE alarm_id = ?`)
+      .prepare(`UPDATE alarms SET status = 'failed', claimed_at_ms = 0, retry_count = ? WHERE alarm_id = ?`)
       .run(nextCount, alarmId);
     return "exhausted";
   }
 
   cancelAlarm(alarmId: string, scopeKey: string): boolean {
     const res = this.db
-      .prepare(`UPDATE alarms SET status = 'cancelled' WHERE alarm_id = ? AND scope_key = ? AND status = 'pending'`)
+      .prepare(`UPDATE alarms SET status = 'cancelled', claimed_at_ms = 0 WHERE alarm_id = ? AND scope_key = ? AND status IN ('pending', 'firing')`)
       .run(alarmId, scopeKey);
     return Number(res.changes) > 0;
   }
@@ -1179,6 +1325,7 @@ export class RuntimeDB {
     const mediaCutoff = nowMs - 30 * 86_400_000;
     try {
       this.db.prepare(`DELETE FROM turn_sent_log WHERE created_ms < ?`).run(sentLogCutoff);
+      this.db.prepare(`DELETE FROM recall_tombstones WHERE recalled_ms < ?`).run(sentLogCutoff);
       this.db
         .prepare(`DELETE FROM alarms WHERE status IN ('fired', 'cancelled', 'failed') AND fire_at_ms < ?`)
         .run(alarmCutoff);
@@ -1249,6 +1396,13 @@ export class RuntimeDB {
          WHERE task_id = ?`,
       )
       .run(status, errorNote, errorNote, nowMs, taskId);
+  }
+
+  getHeavyTaskLedgerById(taskId: string): HeavyTaskLedgerRow | undefined {
+    if (!taskId) return undefined;
+    return this.db
+      .prepare(`SELECT * FROM heavy_task_ledger WHERE task_id = ? LIMIT 1`)
+      .get(taskId) as unknown as HeavyTaskLedgerRow | undefined;
   }
 
   /**

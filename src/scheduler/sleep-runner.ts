@@ -420,6 +420,12 @@ export class SleepRunner {
           prompt,
           PRIVATE_DISTILL_SCHEMA,
         );
+        if (undistilled.some((m) => this.db.isMessageRecalled(scopeKey, m.platform_msg_id))) {
+          console.warn(
+            `[SleepRunner] Message recalled during private distillation for ${scopeKey}; discarding stale summary.`,
+          );
+          return false;
+        }
         const nextNote = String(out?.private_working_note ?? "").trim();
         if (batchIds.length > 0 || existingBody) {
           const check = validateMemoryRewrite({
@@ -443,7 +449,10 @@ export class SleepRunner {
             }
           } else {
             const committed = await withMemoryPathLock(privPath, () => {
-              if (getMemoryFileSnapshotVersion(privPath) !== snapVerBefore) {
+              if (
+                getMemoryFileSnapshotVersion(privPath) !== snapVerBefore ||
+                undistilled.some((m) => this.db.isMessageRecalled(scopeKey, m.platform_msg_id))
+              ) {
                 return false;
               }
               backupMemoryFilesBeforeWrite(this.backupRootDir, this.memoryRoot, [privPath]);
@@ -523,6 +532,12 @@ export class SleepRunner {
           prompt,
           GROUP_DISTILL_SCHEMA,
         );
+        if (undistilled.some((m) => this.db.isMessageRecalled(scopeKey, m.platform_msg_id))) {
+          console.warn(
+            `[SleepRunner] Message recalled during group distillation for ${scopeKey}; discarding stale summary.`,
+          );
+          return false;
+        }
         const hasDiary = Boolean(out?.diary_entry && out.diary_entry.trim());
         const nextGrpNote = String(out?.group_working_note ?? "").trim();
 
@@ -560,7 +575,10 @@ export class SleepRunner {
             if (hasDiary) candidatePaths.push(diaryPath);
 
             const grpCommitted = await withMemoryPathLock(grpPath, () => {
-              if (getMemoryFileSnapshotVersion(grpPath) !== snapVerBefore) {
+              if (
+                getMemoryFileSnapshotVersion(grpPath) !== snapVerBefore ||
+                undistilled.some((m) => this.db.isMessageRecalled(scopeKey, m.platform_msg_id))
+              ) {
                 return false;
               }
               backupMemoryFilesBeforeWrite(this.backupRootDir, this.memoryRoot, candidatePaths);

@@ -162,13 +162,38 @@ export class CodexClient {
       "app-server", "--stdio", ...settings.flatMap(setting => ["-c", setting]),
       "--enable", "skip_host_skill_discovery", ...DISABLED.flatMap(key => ["--disable", key]),
     ], { cwd: opts.cwd, windowsHide: true, env: childEnv(opts) });
-    const disconnected = () => this.disconnect(new Error("Codex app-server stdio 已断开，请检查 CLI 路径与版本。"));
+    let startupFlagMismatch = false;
+    let startupStderrBytes = 0;
+    let startupStderrHead = "";
+    const makeDisconnectError = (): Error => {
+      if (!this.ready && startupFlagMismatch) {
+        return new Error(
+          "Codex app-server 启动即退出：当前 Codex CLI 版本不支持所需的隔离参数（如 skip_host_skill_discovery 或 memories 配置），请升级或对齐 Codex CLI 版本。",
+        );
+      }
+      return new Error("Codex app-server stdio 已断开，请检查 CLI 路径与版本。");
+    };
+    const disconnected = () => this.disconnect(makeDisconnectError());
     child.on("error", disconnected);
     child.once("close", disconnected);
     child.stdin.on("error", disconnected);
     child.stdout.on("error", disconnected);
     child.stderr.on("error", disconnected);
-    child.stderr.resume(); // Do not log raw errors, which can contain user prompts and credentials.
+    // Only inspect bounded pre-ready startup stderr for static CLI flag incompatibilities;
+    // never log raw stderr (which can contain user prompts or credentials once turns run).
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      if (this.ready || startupFlagMismatch || startupStderrBytes >= 2048) return;
+      const piece = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      startupStderrBytes += piece.length;
+      startupStderrHead = (startupStderrHead + piece).slice(0, 2048);
+      if (
+        /unexpected argument|unrecognized|unknown (?:option|flag|feature)|invalid value for '--(?:enable|disable)'|skip_host_skill_discovery|use_memories/i.test(
+          startupStderrHead,
+        )
+      ) {
+        startupFlagMismatch = true;
+      }
+    });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on("error", disconnected);
     lines.on("line", line => this.receive(line));
@@ -185,6 +210,7 @@ export class CodexClient {
     verifyConfig(fields(loaded.config));
     const account = await this.checkAccount();
     if (this.closing) throw new Error("Codex client closed");
+    startupStderrHead = "";
     this.ready = true;
     return account;
   }
@@ -292,16 +318,17 @@ export class CodexClient {
   private disconnect(error: Error): void {
     if (this.closing) return;
     const notify = this.ready;
-    void this.close();
+    void this.close(notify ? undefined : error);
     if (notify) this.opts.onDisconnect?.(error);
   }
 
-  close(): Promise<void> {
+  close(startupError?: Error): Promise<void> {
     if (this.closing) return this.closing;
     this.ready = false;
+    const rejectErr = startupError ?? new Error("Codex app-server disconnected");
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
-      pending.reject(new Error("Codex app-server disconnected"));
+      pending.reject(rejectErr);
     }
     this.pending.clear();
     const child = this.child;

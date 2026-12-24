@@ -272,8 +272,13 @@ async function main(): Promise<void> {
       turnQueue.enqueueHeavyTaskCallback(payload);
     });
     turnQueue.setHeavyCallbackPostTurnHandler(async (payload, completedTurn) => {
-      await qqMcp.ensureHeavyTaskCallbackDelivered(payload, completedTurn);
-      heavyTasks.markCallbackDelivered(payload.taskId, payload.status);
+      const delivered = await qqMcp.ensureHeavyTaskCallbackDelivered(payload, completedTurn);
+      heavyTasks.markCallbackDelivered(
+        payload.taskId,
+        payload.status,
+        delivered.errorNote ?? "",
+        delivered.confirmed,
+      );
     });
     turnQueue.setHeavyTaskBannerProvider((scopeKey) => heavyTasks.getScopeProgressBanner(scopeKey));
     turnQueue.setTurnTimeoutFallbackHandler(async (timedOutTurn) => {

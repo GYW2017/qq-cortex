@@ -362,6 +362,29 @@ function scanFileForLeakedSecretsSync(absPath: string, snowToken: string): strin
   }
 }
 
+function evaluateLiveOutboundPolicy(
+  configMgr: ConfigManager,
+  turn: ActiveTurnAuth,
+): { ok: true; cfg: AppConfig } | { ok: false; text: string } {
+  const liveCfg = configMgr.snapshot.config;
+  if (turn.cancelled) {
+    return { ok: false, text: "当前轮次已结束或被取消，停止发送" };
+  }
+  if (liveCfg.network?.outbound_enabled === false) {
+    return { ok: false, text: "全局发言总开关已关闭（静默旁听模式），消息已静默抑制未发出" };
+  }
+  if (turn.isGroup && turn.scopeKey.startsWith("group:")) {
+    const gid = turn.scopeKey.slice("group:".length);
+    if (liveCfg.gate?.blocked_groups?.includes(gid)) {
+      return { ok: false, text: "当前群处于黑名单屏蔽列表，已停止外发" };
+    }
+    if (liveCfg.gate?.silent_groups?.includes(gid)) {
+      return { ok: false, text: "当前群处于纯静默旁听模式，已停止外发" };
+    }
+  }
+  return { ok: true, cfg: liveCfg };
+}
+
 export class QqMcpService {
   private readonly configMgr: ConfigManager;
   private readonly db: RuntimeDB;
@@ -445,6 +468,16 @@ export class QqMcpService {
     return path.resolve(this.configMgr.rootDir, "agent-home", "media_cache", scopeToSafeDir(scopeKey));
   }
 
+  /**
+   * 统一出站门禁（R02 / R03）：在每次发送前及多段气泡每一段提交前实时重查最新全局发言开关与群静默/屏蔽策略，
+   * 确保管理员热切换静默/屏蔽或关闭全局发言后零新增出站请求，且不产生虚假 confirmed/自发历史记录。
+   */
+  private checkLiveOutboundPolicy(
+    turn: ActiveTurnAuth,
+  ): { ok: true; cfg: AppConfig } | { ok: false; text: string } {
+    return evaluateLiveOutboundPolicy(this.configMgr, turn);
+  }
+
   async sendMessage(
     turn: ActiveTurnAuth,
     args: {
@@ -455,11 +488,12 @@ export class QqMcpService {
       mention_user_ids?: string[];
     },
   ): Promise<{ ok: boolean; text: string; lengthExceeded?: OutboundLengthExceeded }> {
-    if (turn.cancelled) {
-      return { ok: false, text: "当前轮次已结束或被取消，停止发送" };
+    const policy = evaluateLiveOutboundPolicy(this.configMgr, turn);
+    if (!policy.ok) {
+      return { ok: false, text: policy.text };
     }
 
-    const cfg = this.configMgr.snapshot.config;
+    const cfg = policy.cfg;
     const rawList = Array.isArray(args.segments)
       ? args.segments
       : typeof args.text === "string"
@@ -495,8 +529,9 @@ export class QqMcpService {
 
     const sentMsgIds: string[] = [];
     for (let i = 0; i < validated.segments.length; i++) {
-      if (turn.cancelled) {
-        return { ok: false, text: "轮次在中途被取消，终止后续分句发送" };
+      const segPolicyBefore = evaluateLiveOutboundPolicy(this.configMgr, turn);
+      if (!segPolicyBefore.ok) {
+        return { ok: false, text: segPolicyBefore.text };
       }
 
       let bubbleText = validated.segments[i]!;
@@ -504,6 +539,16 @@ export class QqMcpService {
       if (turn.targetIsPeerBot) {
         bubbleText = stripPeerBotMentionsOnly(bubbleText);
         if (!bubbleText) continue;
+      }
+
+      // 多气泡分段拟人打字停顿 (0.6s ~ 1.4s)，停顿结束后再次复核最新群静默/屏蔽策略再登记出站尝试
+      if (i > 0) {
+        const typingDelay = Math.min(1400, Math.max(600, [...bubbleText].length * 75));
+        await sleep(typingDelay);
+        const segPolicyAfterWait = evaluateLiveOutboundPolicy(this.configMgr, turn);
+        if (!segPolicyAfterWait.ok) {
+          return { ok: false, text: segPolicyAfterWait.text };
+        }
       }
 
       const segmentIdx = nextOutboundSegmentIdx(turn);
@@ -518,16 +563,6 @@ export class QqMcpService {
           ok: false,
           text: `宁漏勿重拦截：当前轮次第 ${segmentIdx} 条气泡已存在发送记录，拒绝重复发送`,
         };
-      }
-
-      // 多气泡分段拟人打字停顿 (0.6s ~ 1.4s)
-      if (i > 0) {
-        const typingDelay = Math.min(1400, Math.max(600, [...bubbleText].length * 75));
-        await sleep(typingDelay);
-        if (turn.cancelled) {
-          recordOutboundFailure(this.db, turn, segmentIdx, true);
-          return { ok: false, text: "轮次在打字等待期间被取消" };
-        }
       }
 
       const obSegments: OneBotSegment[] = [];
@@ -667,11 +702,12 @@ export class QqMcpService {
     turn: ActiveTurnAuth,
     args: { query?: string; md5?: string },
   ): Promise<{ ok: boolean; text: string }> {
-    if (turn.cancelled) {
-      return { ok: false, text: "当前轮次已结束或被取消" };
+    const policy = this.checkLiveOutboundPolicy(turn);
+    if (!policy.ok) {
+      return { ok: false, text: policy.text };
     }
 
-    const cfg = this.configMgr.snapshot.config;
+    const cfg = policy.cfg;
     if (turn.isGroup && turn.outboundBubbles >= cfg.limits.group_max_bubbles) {
       return {
         ok: false,
@@ -760,11 +796,12 @@ export class QqMcpService {
   }
 
   async sendPoke(turn: ActiveTurnAuth, args: { user_id: string }): Promise<{ ok: boolean; text: string }> {
-    if (turn.cancelled) return { ok: false, text: "当前轮次已取消" };
+    const policy = this.checkLiveOutboundPolicy(turn);
+    if (!policy.ok) return { ok: false, text: policy.text };
     const uid = String(args.user_id ?? "").trim();
     if (!/^[1-9]\d{4,19}$/.test(uid)) return { ok: false, text: "无效的目标 user_id" };
 
-    const cfg = this.configMgr.snapshot.config;
+    const cfg = policy.cfg;
     if (uid === cfg.bot.self_qq) {
       return { ok: false, text: "不能戳机器人自己" };
     }
@@ -1671,6 +1708,11 @@ export class QqMcpService {
     }
     const finalMessage = cleanGreeting ? `${cleanGreeting}\n\n${compactBody}` : compactBody;
 
+    const livePolicy = this.checkLiveOutboundPolicy(turn);
+    if (!livePolicy.ok) {
+      return { ok: false, text: livePolicy.text };
+    }
+
     const segmentIdx = nextOutboundSegmentIdx(turn);
     if (
       !this.db.registerOutboundAttempt(
@@ -2430,6 +2472,11 @@ export class QqMcpService {
       finalAudio !== baseResolved.audioUrl ||
       finalImage !== baseResolved.track.coverUrl;
 
+    const livePolicy = this.checkLiveOutboundPolicy(turn);
+    if (!livePolicy.ok) {
+      return { ok: false, text: livePolicy.text };
+    }
+
     const segmentIdx = nextOutboundSegmentIdx(turn);
     if (
       !this.db.registerOutboundAttempt(
@@ -2818,8 +2865,12 @@ export class QqMcpService {
     turn: ActiveTurnAuth, images: Buffer[], caption?: string, quoteMsgId?: string,
     generated?: { realTarget: string; scopeGenDir: string; ext: string; provider: string; prompt: string; autoFallbackNote: string },
   ): Promise<ImageSendResult> {
-    const cfg = this.configMgr.snapshot.config;
-    if (turn.cancelled || turn.background || (turn.isGroup && turn.outboundBubbles >= cfg.limits.group_max_bubbles)) {
+    const policy = this.checkLiveOutboundPolicy(turn);
+    if (!policy.ok) {
+      return { ok: false, notSent: true, text: policy.text };
+    }
+    const cfg = policy.cfg;
+    if (turn.background || (turn.isGroup && turn.outboundBubbles >= cfg.limits.group_max_bubbles)) {
       return { ok: false, notSent: true, text: "当前轮次已结束或发送配额已满" };
     }
     // 可选配文通过 OutboundGuard 安全校验
@@ -4444,8 +4495,14 @@ export class QqMcpService {
       return;
     }
 
+    const safeQuoteId =
+      payload.triggerMsgId && !this.db.isMessageRecalled(payload.scopeKey, payload.triggerMsgId)
+        ? payload.triggerMsgId
+        : "";
     const fallbackTurn: ActiveTurnAuth = {
       ...completedTurn,
+      triggerMsgId: safeQuoteId,
+      triggeredByHumanAt: Boolean(safeQuoteId),
       cancelled: false,
     };
 
@@ -4465,7 +4522,7 @@ export class QqMcpService {
       const cleanText = `网页分身战况回来啦！${payload.summaryText.replace(/\s+/g, " ").slice(0, 320)}`;
       await this.sendMessage(fallbackTurn, {
         text: cleanText,
-        quote_msg_id: payload.triggerMsgId || undefined,
+        quote_msg_id: safeQuoteId || undefined,
       });
     }
   }
@@ -4553,12 +4610,25 @@ export class QqMcpService {
   async ensureHeavyTaskCallbackDelivered(
     payload: HeavyTaskCallbackPayload,
     completedTurn: ActiveTurnAuth,
-  ): Promise<void> {
+  ): Promise<{ confirmed: boolean; errorNote?: string }> {
+    if (payload.triggerMsgId && this.db.isMessageRecalled(payload.scopeKey, payload.triggerMsgId)) {
+      this.db.updateHeavyTaskLedgerStatus(payload.taskId, "cancelled", "原提问消息已撤回");
+      return { confirmed: false, errorNote: "原提问消息已撤回" };
+    }
+
     const cfg = this.configMgr.snapshot.config;
-    if (!cfg.network.outbound_enabled) return;
+    if (!cfg.network.outbound_enabled) {
+      const note = "[DELIVERY_UNCONFIRMED] 全局发言总开关已关闭，回传已静默抑制";
+      this.db.updateHeavyTaskLedgerStatus(payload.taskId, "delivering", note);
+      return { confirmed: false, errorNote: note };
+    }
     if (payload.isGroup) {
       const gid = payload.scopeKey.slice("group:".length);
-      if (cfg.gate.blocked_groups.includes(gid) || cfg.gate.silent_groups.includes(gid)) return;
+      if (cfg.gate.blocked_groups.includes(gid) || cfg.gate.silent_groups.includes(gid)) {
+        const note = "[DELIVERY_UNCONFIRMED] 当前群处于静默或屏蔽列表，回传已抑制";
+        this.db.updateHeavyTaskLedgerStatus(payload.taskId, "delivering", note);
+        return { confirmed: false, errorNote: note };
+      }
     }
 
     const validImgs = payload.stagedImagePaths.filter((p) => p && fs.existsSync(p));
@@ -4585,11 +4655,11 @@ export class QqMcpService {
           quote_msg_id: payload.triggerMsgId || undefined,
         });
       }
-      return;
-    }
-
-    // 主会话已发送了文字气泡，但若有分身生成的图片且本轮只发了纯文本（未发任何 gen_ 图片），补发第一张图
-    if (validImgs.length > 0 && (!payload.isGroup || completedTurn.outboundBubbles < cfg.limits.group_max_bubbles)) {
+    } else if (
+      validImgs.length > 0 &&
+      (!payload.isGroup || completedTurn.outboundBubbles < cfg.limits.group_max_bubbles)
+    ) {
+      // 主会话已发送了文字气泡，但若有分身生成的图片且本轮只发了纯文本（未发任何 gen_ 图片），补发第一张图
       const recentSelf = this.db.getRecentMessages(payload.scopeKey, 3).filter((m) => m.is_self === 1);
       const alreadySentGenImg = recentSelf.some((m) => m.media_json.includes("gen_"));
       if (!alreadySentGenImg) {
@@ -4599,6 +4669,20 @@ export class QqMcpService {
         });
       }
     }
+
+    const summary = this.db.getTurnDeliverySummary(completedTurn.turnId);
+    const totalConfirmed = summary.confirmed + (completedTurn.outboundBubbles > 0 && summary.confirmed === 0 ? 1 : 0);
+    if (totalConfirmed > 0) {
+      return { confirmed: true };
+    }
+    if (summary.unknown > 0 || summary.inFlight > 0) {
+      const note = "[DELIVERY_UNCONFIRMED] 分身计算已完成，回传投递回执未明（待核对）";
+      this.db.updateHeavyTaskLedgerStatus(payload.taskId, "delivering", note);
+      return { confirmed: false, errorNote: note };
+    }
+    const failNote = "[DELIVERY_FAILED] 分身计算已完成，但回传消息被协议端拒绝或发送失败";
+    this.db.updateHeavyTaskLedgerStatus(payload.taskId, "failed", failNote);
+    return { confirmed: false, errorNote: failNote };
   }
 
   /**

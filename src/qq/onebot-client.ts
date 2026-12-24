@@ -303,8 +303,9 @@ export class OneBotClient extends EventEmitter {
     const cfg = this.configMgr.snapshot.config;
     if (isOutboundAction && !cfg.network.outbound_enabled) {
       return {
-        ok: true,
-        data: { message_id: `dryrun_${Date.now()}` } as unknown as T,
+        ok: false,
+        definitiveReject: true,
+        error: "全局发言总开关已关闭 (outbound_enabled=false)，出站请求已静默抑制",
       };
     }
 

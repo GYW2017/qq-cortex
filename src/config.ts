@@ -199,9 +199,10 @@ function resolveConfigFile(candidates: string[]): string {
 
 export class ConfigManager extends EventEmitter {
   readonly rootDir: string;
-  readonly configPath: string;
-  readonly personaPath: string;
-  readonly attentionRulesPath: string;
+  configPath: string;
+  personaPath: string;
+  attentionRulesPath: string;
+  private readonly preferExample: boolean;
   private readonly syncMirrorEnabled: boolean;
   private current: ConfigSnapshot;
   private watchers: fs.FSWatcher[] = [];
@@ -210,45 +211,84 @@ export class ConfigManager extends EventEmitter {
   constructor(rootDir: string, opts?: { preferExample?: boolean; skipAgentMirrorSync?: boolean }) {
     super();
     this.rootDir = path.resolve(rootDir);
-    const preferExample = Boolean(opts?.preferExample);
+    this.preferExample = Boolean(opts?.preferExample);
     this.syncMirrorEnabled = !Boolean(opts?.skipAgentMirrorSync);
 
-    this.configPath = preferExample
-      ? resolveConfigFile([
-          path.join(this.rootDir, "config", "config.example.toml"),
-          path.join(this.rootDir, "config", "config.toml"),
-        ])
-      : resolveConfigFile([
-          path.join(this.rootDir, "config", "config.toml"),
-          path.join(this.rootDir, "config", "config.example.toml"),
-        ]);
+    const initialPaths = this.resolveActivePaths();
+    this.configPath = initialPaths.configPath;
+    this.personaPath = initialPaths.personaPath;
+    this.attentionRulesPath = initialPaths.attentionRulesPath;
 
-    this.personaPath = preferExample
-      ? resolveConfigFile([
-          path.join(this.rootDir, "config", "persona", "agent.example.md"),
-          path.join(this.rootDir, "config", "persona", "agent.md"),
-          path.join(this.rootDir, "config", "persona", "furry_dragon_agent.md"),
-        ])
-      : resolveConfigFile([
-          path.join(this.rootDir, "config", "persona", "agent.md"),
-          path.join(this.rootDir, "config", "persona", "furry_dragon_agent.md"),
-          path.join(this.rootDir, "config", "persona", "agent.example.md"),
-        ]);
-
-    this.attentionRulesPath = preferExample
-      ? resolveConfigFile([
-          path.join(this.rootDir, "config", "persona", "attention_rules.example.md"),
-          path.join(this.rootDir, "config", "persona", "attention_rules.md"),
-        ])
-      : resolveConfigFile([
-          path.join(this.rootDir, "config", "persona", "attention_rules.md"),
-          path.join(this.rootDir, "config", "persona", "attention_rules.example.md"),
-        ]);
-
-    this.current = this.loadValidated(1);
+    this.current = this.loadValidated(1, initialPaths);
     if (this.syncMirrorEnabled) {
       this.syncAgentMirror(this.current.personaText);
     }
+  }
+
+  private resolveActivePaths(): {
+    configPath: string;
+    personaPath: string;
+    attentionRulesPath: string;
+  } {
+    const configPath = this.preferExample
+      ? resolveConfigFile([
+          path.join(this.rootDir, "config", "config.example.toml"),
+          path.join(this.rootDir, "config", "config.toml"),
+        ])
+      : resolveConfigFile([
+          path.join(this.rootDir, "config", "config.toml"),
+          path.join(this.rootDir, "config", "config.example.toml"),
+        ]);
+
+    const personaPath = this.preferExample
+      ? resolveConfigFile([
+          path.join(this.rootDir, "config", "persona", "agent.example.md"),
+          path.join(this.rootDir, "config", "persona", "agent.md"),
+          path.join(this.rootDir, "config", "persona", "furry_dragon_agent.md"),
+        ])
+      : resolveConfigFile([
+          path.join(this.rootDir, "config", "persona", "agent.md"),
+          path.join(this.rootDir, "config", "persona", "furry_dragon_agent.md"),
+          path.join(this.rootDir, "config", "persona", "agent.example.md"),
+        ]);
+
+    const attentionRulesPath = this.preferExample
+      ? resolveConfigFile([
+          path.join(this.rootDir, "config", "persona", "attention_rules.example.md"),
+          path.join(this.rootDir, "config", "persona", "attention_rules.md"),
+        ])
+      : resolveConfigFile([
+          path.join(this.rootDir, "config", "persona", "attention_rules.md"),
+          path.join(this.rootDir, "config", "persona", "attention_rules.example.md"),
+        ]);
+
+    return { configPath, personaPath, attentionRulesPath };
+  }
+
+  /**
+   * 返回允许被 WebUI 持久化落盘的本地配置文件路径：
+   * 若当前回退读取的是版本库跟踪的 `*.example.*` 模板，自动重定向到受 `.gitignore` 保护的本地文件，
+   * 绝不直接改写仓库模板。
+   */
+  get writableConfigPath(): string {
+    if (path.basename(this.configPath).toLowerCase().endsWith(".example.toml")) {
+      return path.join(this.rootDir, "config", "config.toml");
+    }
+    return this.configPath;
+  }
+
+  get writablePersonaPath(): string {
+    if (path.basename(this.personaPath).toLowerCase().endsWith(".example.md")) {
+      return path.join(this.rootDir, "config", "persona", "agent.md");
+    }
+    return this.personaPath;
+  }
+
+  get writableAttentionRulesPath(): string {
+    if (path.basename(this.attentionRulesPath).toLowerCase().endsWith(".example.md")) {
+      return path.join(this.rootDir, "config", "persona", "attention_rules.md");
+    }
+    return this.attentionRulesPath;
   }
 
   get agentMirrorPath(): string {
@@ -264,8 +304,11 @@ export class ConfigManager extends EventEmitter {
     return this.current;
   }
 
-  private loadValidated(nextVersion: number): ConfigSnapshot {
-    const rawToml = fs.readFileSync(this.configPath, "utf8");
+  private loadValidated(
+    nextVersion: number,
+    paths = this.resolveActivePaths(),
+  ): ConfigSnapshot {
+    const rawToml = fs.readFileSync(paths.configPath, "utf8");
     const parsed = ConfigSchema.parse(parseToml(rawToml));
     if (parsed.script_sandbox.python_bin === "python") {
       const envPy = (process.env.QQ_CORTEX_PYTHON_BIN ?? "").trim();
@@ -273,7 +316,7 @@ export class ConfigManager extends EventEmitter {
         parsed.script_sandbox.python_bin = envPy;
       } else {
         const repoLocalCfg = path.resolve(import.meta.dirname, "..", "config", "config.toml");
-        if (path.resolve(this.configPath) !== repoLocalCfg && fs.existsSync(repoLocalCfg)) {
+        if (path.resolve(paths.configPath) !== repoLocalCfg && fs.existsSync(repoLocalCfg)) {
           try {
             const localParsed = parseToml(fs.readFileSync(repoLocalCfg, "utf8")) as {
               script_sandbox?: { python_bin?: unknown };
@@ -298,11 +341,11 @@ export class ConfigManager extends EventEmitter {
       }
     }
 
-    const personaText = fs.readFileSync(this.personaPath, "utf8").trim();
+    const personaText = fs.readFileSync(paths.personaPath, "utf8").trim();
     if (personaText.length < 50) {
       throw new Error("Persona file is unexpectedly empty or truncated.");
     }
-    const attentionRulesText = fs.readFileSync(this.attentionRulesPath, "utf8").trim();
+    const attentionRulesText = fs.readFileSync(paths.attentionRulesPath, "utf8").trim();
     if (attentionRulesText.length < 20) {
       throw new Error("Attention rules file is unexpectedly empty or truncated.");
     }
@@ -347,7 +390,11 @@ export class ConfigManager extends EventEmitter {
   reloadNow(): { ok: boolean; version: number; personaChanged: boolean; error?: string } {
     try {
       const prevHash = this.current.personaHash;
-      const next = this.loadValidated(this.current.version + 1);
+      const nextPaths = this.resolveActivePaths();
+      const next = this.loadValidated(this.current.version + 1, nextPaths);
+      this.configPath = nextPaths.configPath;
+      this.personaPath = nextPaths.personaPath;
+      this.attentionRulesPath = nextPaths.attentionRulesPath;
       const personaChanged = next.personaHash !== prevHash;
       this.current = next;
       if (personaChanged && this.syncMirrorEnabled) {

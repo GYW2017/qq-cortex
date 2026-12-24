@@ -13,23 +13,54 @@ $RunnerPath = Join-Path $RootDir "scripts\run-service.ps1"
 
 if ($WaitIdleSec -gt 0) {
     $deadline = (Get-Date).AddSeconds($WaitIdleSec)
+    $confirmedIdle = $false
+    $healthReachable = $true
     while ((Get-Date) -lt $deadline) {
         try {
             $h = Invoke-RestMethod -Uri "http://127.0.0.1:18790/health" -TimeoutSec 2 -ErrorAction Stop
+            $pendingScopes = if ($null -ne $h.queue.pendingScopes) { [int]($h.queue.pendingScopes) } else { 0 }
             $activeScopes = [int]($h.queue.activeScopes)
             $pendingCb = if ($null -ne $h.queue.pendingCallbacks) { [int]($h.queue.pendingCallbacks) } else { 0 }
+            $codexTasks = 0
+            if ($null -ne $h.queue.tasks) {
+                $codexTasks = [int]($h.queue.tasks.pending) + [int]($h.queue.tasks.running) + [int]($h.queue.tasks.delivering)
+            }
             $heavyCnt = if ($null -ne $h.heavyTasks) { @($h.heavyTasks).Count } else { 0 }
             $bgActive = [bool]($h.browserGame.active)
-            if ($activeScopes -eq 0 -and $pendingCb -eq 0 -and $heavyCnt -eq 0 -and (-not $bgActive)) {
-                Write-Host "[IDLE] Daemon confirmed idle (activeScopes=0, pendingCallbacks=0, heavyTasks=0)."
+            if ($pendingScopes -eq 0 -and $activeScopes -eq 0 -and $pendingCb -eq 0 -and $codexTasks -eq 0 -and $heavyCnt -eq 0 -and (-not $bgActive)) {
+                $confirmedIdle = $true
+                Write-Host "[IDLE] Daemon confirmed idle (pendingScopes=0, activeScopes=0, pendingCallbacks=0, codexTasks=0, heavyTasks=0)."
                 break
             }
-            Write-Host "[WAIT] Daemon busy (activeScopes=$activeScopes, pendingCallbacks=$pendingCb, heavyTasks=$heavyCnt, browserGame=$bgActive); waiting..."
+            Write-Host "[WAIT] Daemon busy (pendingScopes=$pendingScopes, activeScopes=$activeScopes, pendingCallbacks=$pendingCb, codexTasks=$codexTasks, heavyTasks=$heavyCnt, browserGame=$bgActive); waiting..."
         } catch {
+            $healthReachable = $false
+            Write-Host "[INFO] Daemon /health unreachable ($($_.Exception.Message)); proceeding to stop."
             break
         }
         Start-Sleep -Seconds 2
     }
+    if ($healthReachable -and (-not $confirmedIdle)) {
+        Write-Warning "[WARN] WaitIdleSec (${WaitIdleSec}s) elapsed before daemon became completely idle; proceeding with stop."
+    }
+}
+
+function Test-BotProcessOwnership([int]$TargetPid, [string]$Role) {
+    if ($TargetPid -le 0) { return $false }
+    $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$TargetPid" -ErrorAction SilentlyContinue
+    if (-not $cim) { return $false }
+    $exePath = [string]$cim.ExecutablePath
+    $cmdLine = [string]$cim.CommandLine
+    $procName = [string]$cim.Name
+    if ($exePath -and $exePath -like "$RootDir\*") { return $true }
+    if ($cmdLine -and $cmdLine -like "*$RootDir*") { return $true }
+    if ($Role -eq "daemon") {
+        return ($procName -like "node*") -and ($cmdLine -like "*src\index.ts*" -or $cmdLine -like "*src/index.ts*")
+    }
+    if ($Role -eq "gate4b") {
+        return ($procName -like "llama-server*") -or ($cmdLine -like "*llama-server*" -and $cmdLine -like "*18791*")
+    }
+    return $false
 }
 
 function Stop-ProcessTreeByPid([int]$TargetPid, [string]$Label) {
@@ -63,25 +94,34 @@ foreach ($w in $wrappers) {
     Stop-ProcessTreeByPid -TargetPid ([int]$w.ProcessId) -Label "qq-cortex run-service wrapper"
 }
 
-# 3. 终止 PID 文件记录的子进程树
+# 3. 终止 PID 文件记录的子进程树（先核验进程命令行/路径归属，防止旧 PID 被系统复用误杀无关进程）
 foreach ($pair in @(@{ Name = "daemon"; File = "daemon.pid" }, @{ Name = "gate4b"; File = "gate4b.pid" })) {
     $pf = Join-Path $StateDir $pair.File
     if (Test-Path $pf) {
         $rawPid = (Get-Content -Path $pf -ErrorAction SilentlyContinue | Select-Object -First 1)
         if ($rawPid -match '^\d+$') {
-            Stop-ProcessTreeByPid -TargetPid ([int]$rawPid) -Label $pair.Name
+            $candidatePid = [int]$rawPid
+            $existingProc = Get-Process -Id $candidatePid -ErrorAction SilentlyContinue
+            if ($existingProc) {
+                if (Test-BotProcessOwnership -TargetPid $candidatePid -Role $pair.Name) {
+                    Stop-ProcessTreeByPid -TargetPid $candidatePid -Label $pair.Name
+                } else {
+                    Write-Warning "[SKIP] Stale $($pair.File) PID=$candidatePid belongs to unrelated process ($($existingProc.ProcessName)); skipping taskkill."
+                }
+            }
         }
         Remove-Item -Path $pf -Force -ErrorAction SilentlyContinue
     }
 }
 
 # 4. 兜底清理仍占用 :18790 / :18791 的当前项目进程树
-foreach ($port in @(18790, 18791)) {
+foreach ($portInfo in @(@{ Port = 18790; Role = "daemon" }, @{ Port = 18791; Role = "gate4b" })) {
+    $port = $portInfo.Port
     $conns = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
     foreach ($c in $conns) {
-        $proc = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue
-        if ($proc -and $proc.Path -like "$RootDir\*") {
-            Stop-ProcessTreeByPid -TargetPid ([int]$proc.Id) -Label "port :$port listener"
+        $ownerPid = [int]$c.OwningProcess
+        if (Test-BotProcessOwnership -TargetPid $ownerPid -Role $portInfo.Role) {
+            Stop-ProcessTreeByPid -TargetPid $ownerPid -Label "port :$port listener"
         }
     }
 }

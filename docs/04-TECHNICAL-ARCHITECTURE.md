@@ -1,6 +1,6 @@
-# `qq-cortex`（v2.6.1）技术架构深度解析与安全白皮书
+# `qq-cortex`（v2.7.0）技术架构深度解析与安全白皮书
 
-> **核心技术栈**：Node.js 24 LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
+> **核心技术栈**：Node.js `>= 24.5.0` LTS 原生 TypeScript (`node:sqlite` WAL) + `llama.cpp` (`Qwen3.5-4B-Q4_K_M`) + Antigravity CLI (`agy` `stream-json` 温热进程池) / Codex CLI (`codex app-server`) + 内嵌零构建依赖 WebUI (REST + SSE)
 
 ---
 
@@ -37,7 +37,7 @@ flowchart TB
         OG["L3 OutboundGuard & turn_sent_log<br/>篇幅护栏 + 宁漏勿重幂等 + @自动挂引用"]
         SR["SleepRunner 双缓冲睡眠记忆蒸馏器<br/>热聊无锁后台提炼 + 轮转过渡对话桥接"]
         WUI["WebUiController (:18790/)<br/>多板块控制台 + SSE 思考流 + CSRF防护"]
-        DB[("runtime.sqlite (WAL)<br/>messages / scope_sessions / stickers<br/>media_items / alarms / heavy_task_ledger")]
+        DB[("runtime.sqlite (WAL)<br/>messages / recall_tombstones / scope_sessions<br/>media_items(scope,id) / alarms / heavy_task_ledger")]
         MEM[("memory/ Markdown 记忆库<br/>public/{groups,people,surfing,diary}<br/>private/<uid>/ | review_pending/")]
     end
 
@@ -103,7 +103,7 @@ flowchart TB
   2. **P2 热群跟进窗口（`hot_window_sec = 240s`）**：机器人在某群发言后的 **4 分钟内**自动将该群置为 `hot` 热聊态（首条 `4.5s` 防抖，追发延长 `2.5s`，上限 `10s`）。支持 4B 返回 `defer` 时顺延 `3.5s`（最多 1 次）等群友把半截话或截图发完。
   3. **P3 冷群固定窗口聚合与冷却（`cold_aggregate_ms = 15000ms`、`cold_cooldown_sec = 600s`）**：超过 4 分钟未发言退回冷群观察态，固定聚合 15 秒内的新消息一次性送审。
 - **`PreInvocation` 主聊白名单插话与未消费回退**：仅当某会话正在跑**主聊轮次**（`isMainChatTurn === true`，排除闹钟与分身回调轮次）时，新到达的同会话消息可在下一步模型调用前由 `PreInvocation` 钩子实时拉取并通过 `injectSteps` 注入当前轮；若模型恰好处在收尾阶段未消费该注入消息，轮次结束时自动退回 `pendingBatches` 重新调度，确保 0 丢消息。
-- **两阶段单次/周期定时闹钟状态机与凌晨“明早”纠偏（`pending -> firing -> fired/pending`）**：支持 `once | daily | weekly | interval` 调度、离线错过周期单次合并防刷屏、北京时间凌晨 `00:00~05:59`“明早”自动对齐当天早晨、`life_update_alarm` 原地改期及群 `creator_id` 创建人权限隔离；`tickAlarms` 带防重入锁与会话忙碌原地顺延，异常中断最多重试 2 次（周期闹钟耗尽单轮重试后自动推进至下一周期 `advanced_next_cycle` 永不假死）。
+- **两阶段单次/周期定时闹钟状态机与零漂移锚点（`pending -> firing -> fired/pending`）**：支持 `once | daily | weekly | interval` 调度、离线错过周期单次合并防刷屏、北京时间凌晨 `00:00~05:59`“明早”自动对齐当天早晨、`life_update_alarm` 原地改期及群 `creator_id` 创建人权限隔离；内置 `scheduled_at_ms` 原定锚点（会话忙顺延 `+15s` 与失败重试 `+60s` 仅移动尝试时刻不漂移长周期）与 `claimed_at_ms` + `turn_sent_log` 崩溃重启出站对账（仅真实出站送达才结算 `fired`，未出站中断自动恢复重试，已送达崩溃绝不重复响铃）。
 
 ### 3.4 L2 本地显卡 4B 门控：冷群 `1-token top_logprobs` 初筛 + 三态 JSON（`Local4BGate`）
 对 P2 / P3 被动群聊批次，调用常驻本机 `127.0.0.1:18791` 的 `llama-server`（`Qwen3.5-4B-Q4_K_M.gguf`）：
@@ -161,5 +161,5 @@ qq-cortex/
 │   └── webui/                            # ActivityBus / TurnReviewStore / WebUiController / 单页前端 UI
 ├── extensions/                           # 自定义扩展工具插件目录
 ├── scripts/                              # 服务启停、离线语音/yt-dlp 安装、零明文隐私门禁与双平台 CI 模板
-└── test/                                 # 41 个核心安全边界、门控、分身、沙箱硬件虚拟化、单次DNS绑定、智能周期闹钟与智能画师质检测试套件 (234+ 用例)
+└── test/                                 # 42 个核心安全边界、门控、分身、撤回与投递回执对账、沙箱硬件虚拟化与智能画师质检测试套件 (239+ 用例)
 ```
