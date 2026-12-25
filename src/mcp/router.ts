@@ -1,5 +1,10 @@
 import type { AppConfig } from "../config.ts";
-import { checkAndNoteUpfrontTaskAck, type ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import {
+  BROWSER_WORKER_MCP_TOOLS,
+  checkAndNoteUpfrontTaskAck,
+  extractBareMcpToolName,
+  type ActiveTurnAuth,
+} from "../guard/pre-tool-hook.ts";
 import type { OutboundLengthExceeded } from "../guard/outbound-guard.ts";
 import { evaluateToolPolicy } from "../guard/tool-policy.ts";
 import type { ExtensionRegistry } from "../extensions/registry.ts";
@@ -768,7 +773,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_browser_game",
     description:
-      "【非阻塞后台网页游戏分身工具（主对话零阻塞 · 群友可共玩同一局）】在守护进程后台拉起或操控独立的保活浏览器分身去打开网页玩游戏（如打牌、2048、扫雷、汉兜/Wordle、数独、人生重开模拟器、文字冒险等）。调用后毫秒级异步返回，主对话先简短回一句预告即可立刻结束本轮，完全不影响在群里/私聊继续聊天！分身完成开局或每步出牌后会自动带着最新网页实况截图唤醒你汇报，且网页标签页在后台保活 15 分钟支持多回合续玩。注意：玩网页游戏请优先调本工具，不要在主对话直接调内置 invoke_subagent('browser') 以免阻塞聊天队列。",
+      "【非阻塞后台无头浏览器游戏与网页交互试玩分身工具（主对话零阻塞 · 零个人 Cookie 隔离沙箱 · 群友可共玩同一局）】在守护进程后台拉起或操控独立的隔离无头浏览器分身，打开公网网页亲自点击/拖拽/按键试玩网页 Demo、Web 小应用或网页游戏（如群友自制网页 Demo 上手实测锐评、打牌、2048、扫雷、汉兜/Wordle、数独、人生重开模拟器、文字冒险等）。调用后毫秒级异步返回，主对话先简短回一句预告即可立刻结束本轮，完全不阻塞聊天！分身完成交互后会自动带着 1280x800 真实网页实况截图唤醒你汇报，且网页标签页在后台保活 15 分钟支持多回合续玩。注意：凡需打开网页交互试玩或截图，一律调本工具，严禁在主对话调用内置 invoke_subagent('browser')（无头 CLI 下不可用且会阻塞队列）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -951,6 +956,124 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
 ];
 
+const BROWSER_WORKER_TOOL_DEFINITIONS: McpToolDefinition[] = [
+  {
+    name: "browser_open",
+    description:
+      "【仅限后台网页分身专用】在零个人 Cookie 的隔离无头浏览器沙箱中打开指定公网 http/https 网址（固定 1280x800 视口，内置全请求级防内网 SSRF 拦截），等待首屏渲染稳定后自动截取最新 PNG 实况截图，并返回页面可见文字、可交互元素编号列表 [e1..e80]（含视口像素中心坐标 @(x,y) 与 Canvas 画布尺寸）及最新截图路径（可配合 read_file 亲眼查看画面）。注意：跨步续玩同一局时严禁重复调用本工具刷新页面。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "要打开的公网 http/https 网页链接（严禁填 localhost、127.0.0.1 或内网地址）",
+        },
+        wait_ms: {
+          type: "number",
+          description: "可选：页面加载后额外等待首屏动画/Canvas 初始化的毫秒数（200~8000，默认 1600）",
+        },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "browser_act",
+    description:
+      "【仅限后台网页分身专用】在当前已打开的无头浏览器页面中执行交互动作（支持单步或传入 steps 数组批量连续执行最多 12 步），执行完毕后自动截取最新 1280x800 实况截图并返回最新 DOM 可交互元素与控制台状态。支持通过元素编号 ref（如 'e1'）或直接通过 1280x800 视口像素坐标 x, y 点击/拖拽 Canvas 画布与网页元素。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        steps: {
+          type: "array",
+          description:
+            "推荐用于连续动作：按顺序批量执行的动作数组（最多 12 步）。每项包含 action ('click'|'dblclick'|'rightclick'|'hover'|'drag'|'type'|'press'|'select'|'scroll'|'wait') 及对应目标参数（ref 或 x,y；drag 需额外传 to_ref 或 to_x,to_y；type 传 text 与可选 press_enter；press 传 key 如 'Enter'/'Space'/'ArrowLeft'；wait 传 wait_ms）。若只执行单步也可直接把字段填在顶层。",
+          items: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: [
+                  "click",
+                  "dblclick",
+                  "rightclick",
+                  "hover",
+                  "drag",
+                  "type",
+                  "press",
+                  "select",
+                  "scroll",
+                  "wait",
+                ],
+              },
+              ref: { type: "string", description: "目标可交互元素编号，如 'e1'" },
+              x: { type: "number", description: "目标视口像素横坐标 (0~1279)" },
+              y: { type: "number", description: "目标视口像素纵坐标 (0~799)" },
+              to_ref: { type: "string", description: "drag 拖拽终点元素编号，如 'e5'" },
+              to_x: { type: "number", description: "drag 拖拽终点视口横坐标 (0~1279)" },
+              to_y: { type: "number", description: "drag 拖拽终点视口纵坐标 (0~799)" },
+              text: { type: "string", description: "type 输入的文本内容" },
+              press_enter: { type: "boolean", description: "type 输入后是否紧接按下回车键" },
+              key: { type: "string", description: "press 按键名称，如 'Enter'、'Space'、'Escape'、'ArrowUp'" },
+              value: { type: "string", description: "select 下拉框选中的 value 或文本" },
+              delta_x: { type: "number", description: "scroll 横向滚轮像素偏移（默认 0）" },
+              delta_y: { type: "number", description: "scroll 纵向滚轮像素偏移（正数向下滚，默认 420）" },
+              wait_ms: { type: "number", description: "wait 等待毫秒数（100~8000）" },
+            },
+            required: ["action"],
+          },
+        },
+        action: {
+          type: "string",
+          enum: [
+            "click",
+            "dblclick",
+            "rightclick",
+            "hover",
+            "drag",
+            "type",
+            "press",
+            "select",
+            "scroll",
+            "wait",
+          ],
+          description: "单步简写模式：不传 steps 数组时可直接填单步动作类型",
+        },
+        ref: { type: "string", description: "单步目标元素编号，如 'e1'" },
+        x: { type: "number", description: "单步目标视口像素横坐标 (0~1279)" },
+        y: { type: "number", description: "单步目标视口像素纵坐标 (0~799)" },
+        to_ref: { type: "string", description: "单步 drag 终点元素编号" },
+        to_x: { type: "number", description: "单步 drag 终点视口横坐标" },
+        to_y: { type: "number", description: "单步 drag 终点视口纵坐标" },
+        text: { type: "string", description: "单步 type 输入文本" },
+        press_enter: { type: "boolean", description: "单步 type 后是否按回车" },
+        key: { type: "string", description: "单步 press 按键名" },
+        value: { type: "string", description: "单步 select 选项值" },
+        delta_x: { type: "number", description: "单步 scroll 横向滚轮偏移" },
+        delta_y: { type: "number", description: "单步 scroll 纵向滚轮偏移" },
+        wait_ms: { type: "number", description: "单步 wait 等待毫秒数" },
+        screenshot: {
+          type: "boolean",
+          description: "可选：执行完动作后是否自动截取最新 PNG 实况截图（默认 true）",
+        },
+      },
+    },
+  },
+  {
+    name: "browser_snapshot",
+    description:
+      "【仅限后台网页分身专用】不执行点击操作，仅刷新提取当前无头浏览器页面的最新可见文本、可交互元素列表 [e1..e80] 与最新 1280x800 PNG 实况截图路径（适合跨回合续玩开始前查看当前牌面或等待动画结束后重拍高清截图）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        screenshot: {
+          type: "boolean",
+          description: "可选：是否重新截取最新 PNG 画面（默认 true）",
+        },
+      },
+    },
+  },
+];
+
 export class DaemonMcpRouter {
   private readonly qqMcp: QqMcpService;
   private readonly memoryMcp: MemoryMcpService;
@@ -981,9 +1104,15 @@ export class DaemonMcpRouter {
   hasRegisteredTool(toolName: string): boolean {
     const clean = String(toolName ?? "").trim();
     if (!clean) return false;
-    return this.getAllRegisteredTools().some(
+    const all = [...this.getAllRegisteredTools(), ...BROWSER_WORKER_TOOL_DEFINITIONS];
+    return all.some(
       (t) => clean === t.name || clean.endsWith(`_${t.name}`) || clean.endsWith(`:${t.name}`),
     );
+  }
+
+  /** 仅向后台独立 `browser-player` 分身 (`procGen` 前缀 `bgpg_`) 暴露的最小权限无头浏览器工具集（主对话 0 Token 膨胀） */
+  getBrowserWorkerTools(): McpToolDefinition[] {
+    return BROWSER_WORKER_TOOL_DEFINITIONS;
   }
 
   getTools(scopeKey?: string): McpToolDefinition[] {
@@ -1004,6 +1133,33 @@ export class DaemonMcpRouter {
       return {
         isError: true,
         text: "鉴权失败：当前轮次已结束、超时或授权已吊销（拒绝执行任何工具副作用）",
+      };
+    }
+    const bareToolName = extractBareMcpToolName(toolName);
+    if (turn.isBrowserBackgroundWorker) {
+      if (!BROWSER_WORKER_MCP_TOOLS.has(bareToolName)) {
+        return {
+          isError: true,
+          text: `后台网页分身最小权限拦截：仅允许调用 browser_open / browser_act / browser_snapshot（拒绝 "${toolName}"）`,
+        };
+      }
+      const policyEval = evaluateToolPolicy(
+        this.qqMcp?.currentConfig,
+        turn.scopeKey,
+        "qq_browser_game",
+      );
+      if (!policyEval.allowed) {
+        return {
+          isError: true,
+          text: policyEval.reason ?? "当前会话策略已禁用后台网页交互功能",
+        };
+      }
+      return this.qqMcp.executeBrowserWorkerTool(turn, bareToolName, rawArgs);
+    }
+    if (BROWSER_WORKER_MCP_TOOLS.has(bareToolName)) {
+      return {
+        isError: true,
+        text: "安全隔离拦截：browser_open / browser_act / browser_snapshot 仅对后台网页分身进程开放，主会话请调用 qq_browser_game",
       };
     }
     const policyEval = evaluateToolPolicy(this.qqMcp?.currentConfig, turn.scopeKey, toolName);

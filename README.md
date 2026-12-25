@@ -19,7 +19,7 @@
    - 无需 PTY 伪终端，借助工作区 `PreInvocation` 钩子在主聊轮次每次模型推理步前拉取同会话新消息并以 `injectSteps` 动态注入当前轮（分身回调与闹钟轮次严格隔离不吞消息，未消费注入自动退回调度队列防丢），遇触发消息被撤回立即优雅停轮。
 4. **主聊零阻塞的后台重活分身与网页游戏子代理**
    - **重活分身 (`HeavyTaskManager`)**：遇到 GIF 逐帧拆解重绘合成、高清长图细读、多轮搜 X + 搜网页深查、长时段漫游历史汇总或私聊文件修改时，`qq_dispatch_task(ack_text=...)` 一步报信派单，SQLite 账本持久化排队执行，主对话继续畅聊不卡顿。
-   - **网页游戏分身 (`BrowserTaskManager`)**：支持群友合作指挥在线打牌/网页小游戏，后台标签页跨步保活并自动截图引用回传战况。
+   - **网页交互与小游戏试玩分身 (`BrowserTaskManager` + `HeadlessBrowserSession`)**：内置零个人 Cookie 隔离无头 Chrome/Edge 沙箱（全请求级防内网 SSRF 与 DNS 重绑定拦截），支持群友发来的公网网页 Demo 上手点击/拖拽实机评测与合作指挥网页小游戏，后台标签页跨步保活并自动截取 `1280x800` 高清实况图引用回传。
 5. **热聊零停顿双缓冲睡眠记忆蒸馏与两段式证据防幻觉 (`SleepRunner`)**
    - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing,diary/<gid>}` 与 `memory/private/<qq>/notes.md`），群聊间按群分桶隔离、群聊与非主人私聊在代码层 100% 物理隔离；人物印象卡支持**本人逐字原话证据核验**、**两段式回复偏好晋升（明确要求即刻生效，隐式习惯需跨 2 条独立消息佐证才转正）**、**长期特征与 7 天自动衰减近期话题分层**以及**消息撤回联动记忆回滚/降级**。
 6. **五层纵深安全防御、单次 DNS 绑定防重绑定、本机凭据 DPAPI 密封与前后台动态资源退让 (Defense-in-Depth)**
@@ -58,7 +58,7 @@ flowchart LR
 ### 2. 安装依赖与初始化本地配置
 
 ```powershell
-# 1. 安装轻量运行时依赖 (@modelcontextprotocol/sdk, smol-toml, ws, zod)
+# 1. 安装轻量运行时依赖 (@modelcontextprotocol/sdk, playwright-core, smol-toml, ws, zod；复用宿主机 Chrome/Edge，零浏览器二进制下载)
 npm install
 
 # 2. 复制配置模板与通用人设模板（本地真实配置已被 .gitignore 自动忽略，不会上传）

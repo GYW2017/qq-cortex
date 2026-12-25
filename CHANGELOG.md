@@ -2,6 +2,17 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.11.0] - 2026-12-25
+
+### Added & Fixed
+- **Zero-Cookie Isolated Headless Browser Sandbox for `qq_browser_game` (`src/browser/headless-browser-engine.ts` / `BrowserTaskManager`)**:
+  - Fixed headless `agy` CLI background browser workers failing with `subagent "browser" not found or not allowed to be invoked` (since built-in Webview `browser` subagents only exist in the desktop Antigravity App, while CLI `/browser` attaches to the user's personal browser with 60s manual approval prompts and shared personal cookies).
+  - Implemented daemon-managed `HeadlessBrowserSession` driving the host's installed Chromium / Google Chrome / Microsoft Edge via lazily imported `playwright-core` (zero bundled browser binary download) inside an ephemeral zero-cookie incognito `BrowserContext` (`1280x800` viewport).
+  - Enforced full-request network-level anti-SSRF & DNS-rebinding interception (`context.route("**/*", ...)` blocking loopback, RFC1918, CGNAT, link-local, protected daemon/OneBot ports, and unsafe schemes across all navigations, `fetch`/XHR, WebSockets, and popups) plus strict anti-CAPTCHA compliance (`antiBotGateDetected` halts immediately as `BLOCKED` without attempting to bypass challenges).
+  - Added DOM interactive element tagging (`[e1..e80]` with viewport pixel center `@(x,y)` and `<canvas>` bounding boxes), batched multi-step interactions (`click`, `dblclick`, `rightclick`, `hover`, `drag` [DOM + smooth 14-step Canvas mouse drag], `type`, `press`, `select`, `scroll`, `wait`), and automatic Priority-0 `1280x800` PNG screenshot staging across multi-round `start` / `act` sessions.
+- **Zero-Token-Bloat Worker-Scoped Browser MCP Tools (`PreToolGuard` / `DaemonMcpRouter` / `/internal/mcp`)**:
+  - Exposed `browser_open`, `browser_act`, and `browser_snapshot` exclusively to authenticated `browser-player` background worker processes (`procGen` prefix `bgpg_`), keeping main chat and heavy worker `tools/list` completely untouched (`0` extra schema tokens) while maintaining strict outbound/shell/memory isolation inside `browser-player`.
+
 ## [2.10.1] - 2026-12-25
 
 ### Added & Hardened

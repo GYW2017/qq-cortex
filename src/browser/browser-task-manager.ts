@@ -9,6 +9,10 @@ import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import { detectValidImageBufferExt } from "../drawing/image-provider.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
+import {
+  HeadlessBrowserSession,
+  type BrowserActionStep,
+} from "./headless-browser-engine.ts";
 
 export type BrowserGameStatusTag = "WAITING_INPUT" | "IN_PROGRESS" | "FINISHED" | "BLOCKED";
 
@@ -73,6 +77,8 @@ interface ActiveBrowserGameSession {
   currentStepStartedMs: number;
   currentTriggerMsgId: string;
   currentSenderQq: string;
+  screenshotWorkDir: string;
+  headlessBrowser: HeadlessBrowserSession | null;
   worker: BrowserWorkerHandle;
   activeTurnAuth: ActiveTurnAuth | null;
   idleTimer: NodeJS.Timeout | null;
@@ -95,30 +101,34 @@ const BROWSER_PLAYER_AGENT_NAME = "browser-player";
 
 const BROWSER_PLAYER_AGENT_MD = `---
 name: browser-player
-description: 后台网页游戏操作分身 —— 通过内置 browser 子代理打开并操作公网网页游戏，跨回合保持标签页存活，按阶段返回局面实况与截图路径。
+description: 后台无头浏览器交互与游戏试玩分身 —— 驱动零个人 Cookie 隔离无头浏览器沙箱执行公网网页打开、视觉看图、点击拖拽按键与跨回合保活续玩。
 tools:
-  - invoke_subagent
-  - send_message
   - read_file
 ---
 
-# 后台网页游戏操作分身
+# 后台无头浏览器交互与游戏试玩分身
 
-你是主对话派出的后台浏览器操作分身，仅负责操控内置 \`browser\` 子代理在公网网页上玩游戏/打牌/解谜，并把真实战况与截图路径汇报给守护进程（切勿尝试调用任何 QQ 发送工具）。
+你是主对话派出的后台独立网页交互与游戏试玩分身，拥有专属的零个人 Cookie 隔离无头浏览器沙箱 MCP 工具：\`browser_open\`、\`browser_act\`、\`browser_snapshot\`，以及用于亲眼查看网页实况截图的 \`read_file\`。
+**重要禁令**：严禁调用 \`invoke_subagent\`（无头 CLI 环境不存在内置 Webview 子代理），也严禁调用任何 \`qq_send_*\` 消息工具（所有战况、评测结论与截图路径直接写在你的最终文本回复中交回守护进程）。
 
 ## 核心操作纪律
-1. **保持同一网页标签页存活（跨步续玩）**：
-   - 第 1 步开局时，调用 \`invoke_subagent\`（\`TypeName: "browser"\`，\`Model: "flash"\`）打开目标网页并进入对局，牢记返回的浏览器子代理 \`conversationId\`。
-   - 后续每一步收到新出牌/操作指令时，**必须调用 \`send_message\` 发给同一个浏览器子代理 \`conversationId\`** 在原标签页继续操作，严禁重开新浏览器把正在进行的牌局/存档顶掉！
-2. **单段操作节奏（严控在 90～110 秒内返回，绝不卡死）**：
-   - **指挥/共玩模式**（如要求“开局发完牌截图等群友指挥”或“打出某张牌/选某个选项”）：完成该步点击/按键、等待 1～2 秒动画稳定后立即停下返回当前牌面/画面详情（手牌、分数、血量、可选操作等），在末尾标注 \`[GAME_STATUS: WAITING_INPUT]\`。
-   - **托管自玩模式**（如要求“你自己打完这局”）：连续推进约 6～10 个回合（控制在 90 秒内）。若本局已分出胜负/通关/Game Over，标注 \`[GAME_STATUS: FINISHED]\`；若牌局较长仍未结束，**保留网页不关闭**，先暂停汇报中场战况并标注 \`[GAME_STATUS: IN_PROGRESS]\`，方便群友看中场实况后决定继续托管或接手指挥。
+1. **三步闭环：打开网页 -> \`read_file\` 亲眼看图 -> \`browser_act\` 交互操作**：
+   - **第 1 步（开局/初探）**：调用 \`browser_open(url="...")\` 打开公网网页（若玩家只点了经典游戏名未给链接，可直接打开已知免登录公网网页版，如 2048 \`https://play2048.co/\`、扫雷 \`https://minesweeper.online/\`、汉兜 \`https://handle.antfu.me/\`、人生重开 \`https://liferestart.syaro.io/public/index.html\`）。
+   - **眼见为实**：每次 \`browser_open\` / \`browser_act\` / \`browser_snapshot\` 都会返回 \`【最新实况截图路径】\`（1280x800 PNG）与 \`【可交互元素列表】\`（含 \`[e1]\` 引用编号与 \`@(x,y)\` 视口像素中心坐标）。遇到 Canvas 画布游戏、拖拽整理类 Demo 或需要评价 UI 美术排版时，**务必先用 \`read_file\` 查看最新截图**，看清画面布局、按钮/物品像素坐标后再操作或点评！
+   - **精准操作（支持批量 \`steps\`）**：调用 \`browser_act\` 执行点击 (\`click\`/\`dblclick\`/\`rightclick\`)、拖拽 (\`drag\`，支持 \`ref\`->\`to_ref\` 或像素坐标 \`x,y\`->\`to_x,to_y\`)、输入 (\`type\`)、按键 (\`press\` 如 \`ArrowUp\`/\`Space\`/\`Enter\`)、滚轮 (\`scroll\`) 或等待 (\`wait\`)。单次 \`browser_act\` 可传入 \`steps\` 数组连续执行多步动作。
+   - **跨回合保活续玩（第 2 步及以后）**：同一个无头浏览器标签页在后台自动保持存活！收到后续 \`act\` 指令时，**严禁重新调用 \`browser_open\` 刷新掉当前牌局/进度**，直接调用 \`browser_act\`（或先 \`browser_snapshot\` 看一眼当前画面）在原页面继续操作！
+2. **单段操作节奏（严控在 90～110 秒内返回，绝不死循环）**：
+   - **试玩评测模式**（如要求“试玩/锐评一下这个网页 Demo”）：打开首页看图 -> 亲自点击开始/实际交互体验 2～4 轮核心玩法（试拖拽、点击、观察反馈与控制台报错） -> 截下最能代表实机体验的画面后立即收卷，结合实机手感客观给出亮点与改进建议，标注 \`[GAME_STATUS: FINISHED]\`（若玩家还想继续接着玩则标 \`WAITING_INPUT\`）。
+   - **指挥/共玩模式**（如“开局发完牌截图等群友指挥”或“打出某张牌/往左移”）：执行该步操作、等待动画稳定截好图后立即返回当前局面详情，标注 \`[GAME_STATUS: WAITING_INPUT]\`。
+   - **托管自玩模式**（如“你自己打完这局”）：连续推进约 6～10 个回合（控制在 90 秒内）。已通关/分出胜负标 \`[GAME_STATUS: FINISHED]\`；牌局较长未结束则**保留网页不关**，汇报中场战况标 \`[GAME_STATUS: IN_PROGRESS]\`。
 3. **安全红线**：
    - 仅访问公网 \`http/https\` 网页，严禁访问 \`localhost\`、\`127.0.0.1\`、内网 IP 或 \`file://\`。
-   - 遇到人机验证码（CAPTCHA / Cloudflare Turnstile）、强制手机号/密码登录或付费墙时，立即停止并如实说明原因，标注 \`[GAME_STATUS: BLOCKED]\`，严禁尝试绕过。
-4. **汇报格式（纯文本简明扼要）**：
-   - 用 80～220 字中文客观说清：刚才执行了什么操作、当前画面/手牌/比分/局势如何、下一步可做什么。
-   - 若系统 \`BROWSER_HOST_FACTS\` 提供了最新截图路径，必须在回复最后一行原样附上：\`[SCREENSHOT_PATH: 完整截图路径]\` 以及状态标签 \`[GAME_STATUS: WAITING_INPUT|IN_PROGRESS|FINISHED|BLOCKED]\`。
+   - 遇到人机验证码（CAPTCHA / Cloudflare Turnstile / hCaptcha / reCAPTCHA）、强制账号密码登录墙或付费墙时，**立即停止操作，严禁尝试点击或绕过验证码**，如实说明原因并标注 \`[GAME_STATUS: BLOCKED]\`。
+4. **汇报格式（纯文本干脆利落）**：
+   - 用 80～280 字中文客观讲清：刚才实际操作了哪几步、亲眼看到的画面/数值/手感表现如何、下一步可做什么（或评测结论）。
+   - 回复最后两行务必附上最新实况截图路径与状态标签：
+     \`[SCREENSHOT_PATH: 完整截图路径]\`
+     \`[GAME_STATUS: WAITING_INPUT|IN_PROGRESS|FINISHED|BLOCKED]\`
 `;
 
 function killProcessTreeWindows(pid: number | undefined): void {
@@ -240,6 +250,7 @@ export class BrowserTaskManager {
   private activeSession: ActiveBrowserGameSession | null = null;
   private readonly activeTurnsByProcGen = new Map<string, ActiveTurnAuth>();
   private readonly lastGameEndedMsByScope = new Map<string, number>();
+  private readonly pendingBrowserCloses = new Set<Promise<void>>();
   private onStepCompleted?: (payload: BrowserGameCallbackPayload) => void;
   private closed = false;
 
@@ -510,6 +521,12 @@ export class BrowserTaskManager {
     });
 
     const now = Date.now();
+    const screenshotWorkDir = path.join(
+      this.generatedRootDir,
+      scopeToSafeDir(turn.scopeKey),
+      ".browser_work",
+      sessionId,
+    );
     const session: ActiveBrowserGameSession = {
       sessionId,
       scopeKey: turn.scopeKey,
@@ -524,6 +541,8 @@ export class BrowserTaskManager {
       currentStepStartedMs: 0,
       currentTriggerMsgId: turn.triggerMsgId,
       currentSenderQq: String(turn.triggerSenderId ?? ""),
+      screenshotWorkDir,
+      headlessBrowser: null,
       worker,
       activeTurnAuth: null,
       idleTimer: null,
@@ -537,10 +556,10 @@ export class BrowserTaskManager {
         : `在公网找到免登录可直接游玩的网页版「${rawGame}」打开并开始新对局，进入可操作画面后截图汇报当前局面。`);
 
     const stepPrompt = [
-      `【第 1 步 · 开局任务】（对局 #${sessionId}）`,
+      `【第 1 步 · 开局/试玩任务】（对局 #${sessionId}）`,
       candidateUrl ? `目标公网网址：${candidateUrl}` : `目标网页游戏：${rawGame}`,
       `玩家指令：${firstInstruction}`,
-      `请调用 browser 子代理打开网页完成开局/首轮操作（单段操作控制在 90～110 秒内），保留标签页不要关闭，返回当前画面详情、最新截图路径 [SCREENSHOT_PATH: ...] 与状态标签 [GAME_STATUS: WAITING_INPUT|IN_PROGRESS|FINISHED|BLOCKED]。`,
+      `请直接使用无头浏览器 MCP 工具 browser_open 打开目标网页，用 read_file 查看返回的实况截图看清画面与坐标，再调用 browser_act 完成开局/试玩交互（单段控制在 90～110 秒内；严禁调用 invoke_subagent），完成后返回画面/手感详情、最新截图路径 [SCREENSHOT_PATH: ...] 与状态标签 [GAME_STATUS: WAITING_INPUT|IN_PROGRESS|FINISHED|BLOCKED]。`,
     ].join("\n");
 
     this.launchAsyncStep(session, "start", firstInstruction, stepPrompt, turn);
@@ -604,7 +623,7 @@ export class BrowserTaskManager {
     const stepPrompt = [
       `【第 ${nextStep} 步 · 续玩指令】（对局 #${s.sessionId}：${s.gameLabel}）`,
       `玩家最新指令（来自 QQ ${turn.triggerSenderId || "群友"}${isOwner ? " [主人]" : ""}）：${instr}`,
-      `请通过 send_message 发给刚才已打开的同一个 browser 子代理会话，在原网页标签页中执行该步操作（严禁重开网页刷新掉当前牌局；单段操作控制在 90～110 秒内），完成后返回最新局面详情、最新截图路径 [SCREENSHOT_PATH: ...] 与状态标签 [GAME_STATUS: WAITING_INPUT|IN_PROGRESS|FINISHED|BLOCKED]。`,
+      `当前无头浏览器标签页已在后台保持原页面存活！请直接调用 browser_act（或先 browser_snapshot + read_file 看一眼当前画面）在原页面执行该步操作（严禁重新调用 browser_open 刷新掉当前牌局/进度；单段控制在 90～110 秒内），完成后返回最新局面详情、最新截图路径 [SCREENSHOT_PATH: ...] 与状态标签 [GAME_STATUS: WAITING_INPUT|IN_PROGRESS|FINISHED|BLOCKED]。`,
     ].join("\n");
 
     this.launchAsyncStep(s, "act", instr, stepPrompt, turn);
@@ -638,6 +657,7 @@ export class BrowserTaskManager {
     const bgTurnAuth: ActiveTurnAuth = {
       backend: "agy",
       isBrowserBackgroundWorker: true,
+      browserScreenshotDir: session.screenshotWorkDir,
       scopeKey: session.scopeKey,
       turnId: `${session.sessionId}_step${stepNum}`,
       procGen: session.worker.procGen,
@@ -775,6 +795,132 @@ export class BrowserTaskManager {
     session.idleTimer.unref();
   }
 
+  /**
+   * 仅限后台 `browser-player` 分身进程调用的受控无头浏览器沙箱工具执行器：
+   * 支持 `browser_open`、`browser_act`、`browser_snapshot`，全程绑定当前活跃对局会话并强制公网防 SSRF 校验。
+   */
+  async executeWorkerBrowserTool(
+    turn: ActiveTurnAuth,
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+  ): Promise<{ isError: boolean; text: string }> {
+    if (this.closed || turn.cancelled || !turn.isBrowserBackgroundWorker) {
+      return {
+        isError: true,
+        text: "鉴权失败：无头浏览器工具仅允许活跃的后台网页分身轮次调用",
+      };
+    }
+    const s = this.activeSession;
+    if (!s || s.scopeKey !== turn.scopeKey || s.worker.procGen !== turn.procGen) {
+      return {
+        isError: true,
+        text: "当前后台网页对局会话已关闭或已被回收，停止浏览器操作",
+      };
+    }
+
+    s.lastActiveAtMs = Date.now();
+    if (!s.headlessBrowser) {
+      s.headlessBrowser = new HeadlessBrowserSession({
+        sessionId: s.sessionId,
+        screenshotDir: s.screenshotWorkDir,
+        proxyUrl: this.configMgr.snapshot.config.network.proxy_url,
+      });
+    }
+
+    try {
+      if (toolName === "browser_open") {
+        const rawUrl = String(rawArgs.url ?? "").trim();
+        if (!rawUrl) {
+          return { isError: true, text: "参数缺失：browser_open 需要提供公网 http/https 网址 url" };
+        }
+        const check = validatePublicGameUrl(rawUrl);
+        if (!check.ok) {
+          return { isError: true, text: check.reason! };
+        }
+        const waitMs = Number.isFinite(Number(rawArgs.wait_ms)) ? Number(rawArgs.wait_ms) : 1600;
+        const snap = await s.headlessBrowser.openUrl(check.normalizedUrl!, waitMs);
+        s.targetUrl = snap.url || check.normalizedUrl;
+        return {
+          isError: false,
+          text: s.headlessBrowser.formatSnapshotForAgent(snap),
+        };
+      }
+
+      if (toolName === "browser_snapshot") {
+        const takeShot = rawArgs.screenshot !== false;
+        const snap = await s.headlessBrowser.captureSnapshot(takeShot);
+        return {
+          isError: false,
+          text: s.headlessBrowser.formatSnapshotForAgent(snap),
+        };
+      }
+
+      if (toolName === "browser_act") {
+        const rawSteps = Array.isArray(rawArgs.steps) ? rawArgs.steps : null;
+        const normalizedSteps: BrowserActionStep[] = [];
+        const toOptNum = (v: unknown): number | undefined =>
+          v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v))
+            ? Number(v)
+            : undefined;
+        const parseOneStep = (item: Record<string, unknown>): BrowserActionStep | null => {
+          const action = String(item.action ?? "").trim().toLowerCase();
+          if (!action) return null;
+          return {
+            action: action as BrowserActionStep["action"],
+            ...(typeof item.ref === "string" && item.ref.trim() ? { ref: item.ref.trim() } : {}),
+            ...(toOptNum(item.x) !== undefined ? { x: toOptNum(item.x) } : {}),
+            ...(toOptNum(item.y) !== undefined ? { y: toOptNum(item.y) } : {}),
+            ...(typeof item.to_ref === "string" && item.to_ref.trim() ? { to_ref: item.to_ref.trim() } : {}),
+            ...(toOptNum(item.to_x) !== undefined ? { to_x: toOptNum(item.to_x) } : {}),
+            ...(toOptNum(item.to_y) !== undefined ? { to_y: toOptNum(item.to_y) } : {}),
+            ...(item.text !== undefined ? { text: String(item.text) } : {}),
+            ...(typeof item.key === "string" && item.key.trim() ? { key: item.key.trim() } : {}),
+            ...(item.value !== undefined ? { value: String(item.value) } : {}),
+            ...(toOptNum(item.delta_x) !== undefined ? { delta_x: toOptNum(item.delta_x) } : {}),
+            ...(toOptNum(item.delta_y) !== undefined ? { delta_y: toOptNum(item.delta_y) } : {}),
+            ...(toOptNum(item.wait_ms) !== undefined ? { wait_ms: toOptNum(item.wait_ms) } : {}),
+            ...(typeof item.press_enter === "boolean" ? { press_enter: item.press_enter } : {}),
+          };
+        };
+
+        if (rawSteps && rawSteps.length > 0) {
+          for (const item of rawSteps) {
+            if (item && typeof item === "object" && !Array.isArray(item)) {
+              const parsed = parseOneStep(item as Record<string, unknown>);
+              if (parsed) normalizedSteps.push(parsed);
+            }
+          }
+        } else {
+          const single = parseOneStep(rawArgs);
+          if (single) normalizedSteps.push(single);
+        }
+
+        if (normalizedSteps.length === 0) {
+          return {
+            isError: true,
+            text: "参数错误：browser_act 需要传入 action（如 'click'/'drag'/'type'/'press'/'scroll'/'wait'）或非空 steps 数组",
+          };
+        }
+
+        const res = await s.headlessBrowser.executeActions({
+          steps: normalizedSteps,
+          takeScreenshot: rawArgs.screenshot !== false,
+        });
+        return {
+          isError: false,
+          text: s.headlessBrowser.formatSnapshotForAgent(res.snapshot, res.actionLogs),
+        };
+      }
+
+      return { isError: true, text: `未知无头浏览器工具: "${toolName}"` };
+    } catch (err) {
+      return {
+        isError: true,
+        text: `无头浏览器执行失败: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
   private destroyActiveSession(reason: string, recordGroupCooldown: boolean): void {
     const s = this.activeSession;
     if (!s) return;
@@ -791,11 +937,18 @@ export class BrowserTaskManager {
     if (recordGroupCooldown && s.isGroup) {
       this.lastGameEndedMsByScope.set(s.scopeKey, Date.now());
     }
+    const hb = s.headlessBrowser;
+    s.headlessBrowser = null;
+    if (hb) {
+      const p = hb.close().catch(() => {});
+      this.pendingBrowserCloses.add(p);
+      void p.finally(() => this.pendingBrowserCloses.delete(p));
+    }
     s.worker.destroy(reason);
   }
 
   /**
-   * 从 ~/.gemini/antigravity-cli/brain/ 安全提取本步刚生成的 browser_evidence 网页截图，
+   * 从当前无头浏览器会话工作目录（优先）或 ~/.gemini/antigravity-cli/brain/ 安全提取本步网页截图，
    * 校验魔数后归档到当前会话的 data/generated/<safeScope>/bgame_xxx_stepN.<ext> 供主对话发送。
    */
   private captureAndStageStepScreenshot(
@@ -806,13 +959,17 @@ export class BrowserTaskManager {
     stepStartedMs: number,
   ): string | undefined {
     const allowedBrainBases = [
+      session.screenshotWorkDir,
       path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
       path.join(os.homedir(), ".gemini", "antigravity", "brain"),
       ...(this.extraScreenshotRoot ? [this.extraScreenshotRoot] : []),
     ];
     const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
 
-    const verifyInsideBrain = (rawPath: string): { filePath: string; mtimeMs: number } | null => {
+    const verifyInsideBrain = (
+      rawPath: string,
+      minMtimeMs = stepStartedMs - 5000,
+    ): { filePath: string; mtimeMs: number } | null => {
       if (!rawPath || !fs.existsSync(rawPath)) return null;
       try {
         if (fs.lstatSync(rawPath).isSymbolicLink()) return null;
@@ -829,7 +986,7 @@ export class BrowserTaskManager {
         if (!insideAny) return null;
         const st = fs.statSync(realTarget);
         if (!st.isFile() || st.size <= 64 || st.size > 20 * 1024 * 1024) return null;
-        if (st.mtimeMs < stepStartedMs - 5000) return null;
+        if (st.mtimeMs < minMtimeMs) return null;
         const buf = fs.readFileSync(realTarget);
         if (!detectValidImageBufferExt(buf)) return null;
         return { filePath: realTarget, mtimeMs: st.mtimeMs };
@@ -838,7 +995,14 @@ export class BrowserTaskManager {
       }
     };
 
-    // 1. 优先检查回复末尾 [SCREENSHOT_PATH: ...] 明确上报的路径（严格校验位于 brain 目录内且为本步新文件）
+    // 0. 直接纳入无头浏览器引擎本局最新生成的实况截图（即使模型漏写 [SCREENSHOT_PATH] 也能 100% 兜底归档）
+    const latestHeadlessShot = session.headlessBrowser?.getLatestScreenshotPath();
+    if (latestHeadlessShot) {
+      const v = verifyInsideBrain(latestHeadlessShot, session.createdAtMs - 5000);
+      if (v) candidates.push(v);
+    }
+
+    // 1. 优先检查回复末尾 [SCREENSHOT_PATH: ...] 明确上报的路径（严格校验位于允许目录内且为本步新文件）
     const explicitMatches = responseText.matchAll(/\[SCREENSHOT_PATH:\s*([^\]]+)\]/gi);
     for (const m of explicitMatches) {
       const cleaned = String(m[1] ?? "").trim().replace(/^["']|["']$/g, "");
@@ -1124,5 +1288,8 @@ export class BrowserTaskManager {
   async shutdown(): Promise<void> {
     this.closed = true;
     this.destroyActiveSession("daemon_shutdown", false);
+    if (this.pendingBrowserCloses.size > 0) {
+      await Promise.allSettled([...this.pendingBrowserCloses]);
+    }
   }
 }

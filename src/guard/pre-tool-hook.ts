@@ -55,6 +55,8 @@ export interface ActiveTurnAuth {
   scriptRunCount?: number;
   sentPrivateFileKeys?: string[];
   isBrowserBackgroundWorker?: boolean;
+  /** 仅由守护进程为活跃后台浏览器分身注入的会话专属截图目录白名单（绝不从外部入参读取） */
+  browserScreenshotDir?: string;
   isHeavyBackgroundWorker?: boolean;
   heavyBudgetCheck?: (toolName: string) => { block: boolean; reason?: string };
   heavySoftNotice?: () => string;
@@ -108,6 +110,11 @@ const PASSIVE_AUX_TOOLS = new Set([
 const FILE_READ_TOOLS = new Set(["read_file", "view_file"]);
 const WEB_SEARCH_TOOLS = new Set(["search_web", "read_url_content"]);
 const ALLOWED_MCP_SERVERS = new Set(["bot-agy", "bot-agy-core_bot-agy"]);
+export const BROWSER_WORKER_MCP_TOOLS = new Set([
+  "browser_open",
+  "browser_act",
+  "browser_snapshot",
+]);
 const ALLOWED_DIRECT_MCP_PREFIXES = [
   "mcp_bot-agy-core_bot-agy_",
   "mcp_bot-agy_",
@@ -138,6 +145,7 @@ function classifyMcpToolName(
   }
   if (
     /^(?:qq|memory|life|sandbox|ext)_[a-zA-Z0-9_]+$/.test(toolName) ||
+    BROWSER_WORKER_MCP_TOOLS.has(toolName) ||
     Boolean(isCustomTool?.(toolName))
   ) {
     return { kind: "direct", subToolName: toolName };
@@ -189,7 +197,7 @@ export const FOREGROUND_TASK_TOOLS = new Set([
 
 export function extractBareMcpToolName(rawName: string): string {
   const s = String(rawName ?? "").trim();
-  const m = s.match(/(?:^|[_:])((?:qq|sandbox|memory|life)_[a-zA-Z0-9_]+)$/);
+  const m = s.match(/(?:^|[_:])((?:qq|sandbox|memory|life)_[a-zA-Z0-9_]+|browser_(?:open|act|snapshot))$/);
   return m ? m[1]! : s;
 }
 
@@ -464,8 +472,39 @@ export class PreToolGuard {
       return { decision: "deny", reason: "缺少工具名称" };
     }
 
-    // 0. 后台独立网页游戏分身进程最小权限白名单：仅允许操作 browser 子代理与读取其自身 brain 证据目录，严禁直接发 QQ 或调外部命令
+    // 0. 后台独立网页游戏分身进程最小权限白名单：仅允许调用专属无头浏览器 MCP 工具 (browser_open/act/snapshot) 与读取其自身截图证据目录，严禁直接发 QQ 或调外部命令
     if (turn.isBrowserBackgroundWorker) {
+      const bgMcpKind = classifyMcpToolName(toolName, this.isOwnerOnlyCustomTool);
+      if (bgMcpKind.kind === "foreign_mcp") {
+        return {
+          decision: "deny",
+          reason: `后台网页分身安全拦截：禁止调用外部 MCP 服务工具 "${toolName}"`,
+        };
+      }
+      if (bgMcpKind.kind === "wrapper" || bgMcpKind.kind === "direct") {
+        if (bgMcpKind.kind === "wrapper") {
+          const serverName = String(args.ServerName ?? args.serverName ?? "").trim();
+          if (serverName && !ALLOWED_MCP_SERVERS.has(serverName)) {
+            return {
+              decision: "deny",
+              reason: `后台网页分身安全拦截：禁止调用外部 MCP 服务 "${serverName}"`,
+            };
+          }
+        }
+        const subToolName =
+          bgMcpKind.kind === "wrapper"
+            ? String(args.ToolName ?? args.toolName ?? args.name ?? "").trim()
+            : bgMcpKind.subToolName;
+        const bareSub = extractBareMcpToolName(subToolName);
+        if (BROWSER_WORKER_MCP_TOOLS.has(bareSub)) {
+          turn.usedBrowserSubagent = true;
+          return { decision: "allow" };
+        }
+        return {
+          decision: "deny",
+          reason: `后台网页分身最小权限拦截：仅允许调用 browser_open / browser_act / browser_snapshot（拒绝 "${subToolName || toolName}"）`,
+        };
+      }
       if (toolName === "invoke_subagent" || toolName === "browser_subagent") {
         if (toolName === "invoke_subagent") {
           const subType = String(args.TypeName ?? args.typeName ?? "").trim();
@@ -486,16 +525,23 @@ export class PreToolGuard {
         const rawPath = String(
           args.AbsolutePath ?? args.Path ?? args.path ?? args.file_path ?? "",
         ).trim();
-        const brainRoots = [
+        const scopeGeneratedBrowserRoot = this.drawingMgr
+          ? path.resolve(this.drawingMgr.generatedRootDir, scopeToSafeDir(turn.scopeKey), ".browser_work")
+          : path.resolve(this.agentHomeDir, "..", "data", "generated", scopeToSafeDir(turn.scopeKey), ".browser_work");
+        const allowedBrowserReadRoots = [
+          scopeGeneratedBrowserRoot,
+          ...(turn.browserScreenshotDir ? [path.resolve(turn.browserScreenshotDir)] : []),
           path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
           path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+          path.join(os.homedir(), ".gemini", "antigravity-cli", "mcp", "bot-agy-core_bot-agy"),
+          path.join(os.homedir(), ".gemini", "antigravity-cli", "mcp", "bot-agy"),
         ];
-        if (rawPath && this.isPathInsideAllowedRoots(rawPath, brainRoots)) {
+        if (rawPath && this.isPathInsideAllowedRoots(rawPath, allowedBrowserReadRoots)) {
           return { decision: "allow" };
         }
         return {
           decision: "deny",
-          reason: "后台网页分身安全拦截：read_file 仅允许读取自身 browser 截图证据目录",
+          reason: "后台网页分身安全拦截：read_file 仅允许读取当前对局专属无头浏览器截图目录",
         };
       }
       return {
@@ -530,6 +576,12 @@ export class PreToolGuard {
         return {
           decision: "deny",
           reason: "MCP 调用缺少目标子工具名 ToolName",
+        };
+      }
+      if (BROWSER_WORKER_MCP_TOOLS.has(extractBareMcpToolName(subToolName))) {
+        return {
+          decision: "deny",
+          reason: "安全隔离拦截：browser_open / browser_act / browser_snapshot 仅限后台网页分身进程调用，主会话请调用 qq_browser_game",
         };
       }
       if (turn.isHeavyBackgroundWorker) {

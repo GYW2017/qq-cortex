@@ -592,12 +592,16 @@ async function main(): Promise<void> {
           };
 
           if (rpc.method === "tools/list") {
+            const isBrowserWorker = procGenHdr.startsWith("bgpg_");
+            const tools = isBrowserWorker
+              ? mcpRouter.getBrowserWorkerTools()
+              : mcpRouter.getTools(scopeHdr || undefined);
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
             res.end(
               JSON.stringify({
                 jsonrpc: "2.0",
                 id: rpc.id,
-                result: { tools: mcpRouter.getTools(scopeHdr || undefined) },
+                result: { tools },
               }),
             );
             return;
@@ -611,7 +615,8 @@ async function main(): Promise<void> {
             }
             const turn =
               sessionPool.resolveTurnAuth(scopeHdr, procGenHdr, convId) ??
-              heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, convId);
+              heavyTasks?.resolveTurnAuth(scopeHdr, procGenHdr, convId) ??
+              browserTasks?.resolveTurnAuth(scopeHdr, procGenHdr, convId);
             const toolName = String(rpc.params?.name ?? "");
             const toolArgs = ((rpc.params?.arguments ?? {}) as Record<string, unknown>) || {};
             if (turn && !turn.cancelled) {

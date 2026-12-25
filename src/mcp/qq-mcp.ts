@@ -4522,6 +4522,20 @@ export class QqMcpService {
   }
 
   /**
+   * 仅供后台 `browser-player` 分身进程调用的受控无头浏览器沙箱工具桥接。
+   */
+  async executeBrowserWorkerTool(
+    turn: ActiveTurnAuth,
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+  ): Promise<{ isError: boolean; text: string }> {
+    if (!this.browserTasks) {
+      return { isError: true, text: "当前守护进程未启用后台无头浏览器沙箱模块" };
+    }
+    return this.browserTasks.executeWorkerBrowserTool(turn, toolName, rawArgs);
+  }
+
+  /**
    * 后台网页游戏分身阶段完成后的兜底投递保障：
    * - 若主对话已通过 qq_send_image 把实况截图 + 解说一并发出，则无需任何额外动作；
    * - 若主对话只发了文字解说而漏发了已捕获的牌面/游戏截图，自动补发该实况截图；
