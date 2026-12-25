@@ -54,6 +54,7 @@ export class MemoryMcpService {
     this.indexDb.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
+      PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS memory_docs (
         rel_path TEXT PRIMARY KEY,
         mtime_ms INTEGER NOT NULL,

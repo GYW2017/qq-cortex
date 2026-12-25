@@ -14,7 +14,7 @@ export const TOOL_CAPABILITY_GROUPS: Record<string, readonly string[]> = {
   browser_game: ["qq_browser_game", "browser_subagent"],
   voice: ["qq_send_voice"],
   sandbox_script: ["sandbox_run_script"],
-  web_search: ["search_web", "read_url_content", "search_images", "qq_search_x"],
+  web_search: ["search_web", "read_url_content", "search_images", "qq_search_x", "qq_searxng_search"],
   alarm: ["life_set_alarm", "life_update_alarm", "life_list_alarms", "life_cancel_alarm"],
   poke: ["qq_poke"],
 };
@@ -118,12 +118,22 @@ export function evaluateToolPolicy(
     return { allowed: true, hidden: false };
   }
 
-  // 1. TTS 原生语音开关：默认关闭时完全隐藏 qq_send_voice
+  // 1. TTS 原生语音与本机 SearXNG 开关：默认关闭时完全隐藏对应扩展工具，零上下文开销
   if (bareName === "qq_send_voice" && !config.tts?.enabled) {
     return {
       allowed: false,
       hidden: true,
       reason: "当前未启用 TTS 语音合成服务 (tts.enabled=false)，请直接调用 qq_send_message 用文字回复",
+    };
+  }
+  if (
+    bareName === "qq_searxng_search" &&
+    (!config.search || config.search.provider === "default")
+  ) {
+    return {
+      allowed: false,
+      hidden: true,
+      reason: "当前未启用本机 SearXNG 检索通道 (search.provider=default)，请使用默认联网检索工具",
     };
   }
 

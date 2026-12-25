@@ -541,6 +541,16 @@
               <label>已蒸馏历史消息保留天数 (0=永久保留)
                 <input type="number" id="cfMsgRetentionDays" min="0" max="3650" class="input" />
               </label>
+              <label>公网搜索通道 (SearXNG 零配额)
+                <select id="cfSearchProvider" class="input">
+                  <option value="default">default (默认云端检索)</option>
+                  <option value="searxng_first">searxng_first (本机 SearXNG 优先 → 云端兜底)</option>
+                  <option value="searxng">searxng (仅走本机 127.0.0.1 SearXNG)</option>
+                </select>
+              </label>
+              <label>本机 SearXNG 端口 (127.0.0.1)
+                <input type="number" id="cfSearxngPort" min="1" max="65535" class="input" placeholder="18794" />
+              </label>
               <label class="checkbox-row" style="margin-top:20px">
                 <input type="checkbox" id="cfTtsEnabled" />
                 <span>开启原生 QQ 语音条回复 (qq_send_voice)</span>

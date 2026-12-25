@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scopeToSafeDir, type AppConfig } from "../config.ts";
+import { isStrictLoopbackHttpUrl, loopbackHttpRequest } from "../security/loopback-http.ts";
 
 export const MAX_VOICE_SYNTH_BYTES = 8 * 1024 * 1024; // 8 MiB
 const MAX_QUEUED_SYNTH_REQUESTS = 2;
@@ -273,18 +274,34 @@ export class VoiceSynthesizer {
               response_format: ttsCfg.response_format || "wav",
             };
 
-      const resp = await fetch(apiUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-        redirect: "error",
-        signal,
-      });
-      if (!resp.ok) {
-        throw new Error(`VOICE_HTTP_${resp.status}`);
+      let audioBuf: Buffer;
+      if (isStrictLoopbackHttpUrl(apiUrl)) {
+        // 本机回环 TTS 走纯隔离 loopback 请求器：强制 agent:false、绕过全局 HTTP_PROXY 且拒绝任何 3xx 重定向
+        const loopResp = await loopbackHttpRequest({
+          url: apiUrl,
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          maxBytes: MAX_VOICE_SYNTH_BYTES,
+          signal,
+        });
+        if (loopResp.status !== 200) {
+          throw new Error(`VOICE_HTTP_${loopResp.status}`);
+        }
+        audioBuf = loopResp.body;
+      } else {
+        const resp = await fetch(apiUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          redirect: "error",
+          signal,
+        });
+        if (!resp.ok) {
+          throw new Error(`VOICE_HTTP_${resp.status}`);
+        }
+        audioBuf = await readBoundedResponseBuffer(resp, MAX_VOICE_SYNTH_BYTES, signal);
       }
-
-      const audioBuf = await readBoundedResponseBuffer(resp, MAX_VOICE_SYNTH_BYTES, signal);
       const ext = detectValidAudioBufferExt(audioBuf);
       if (!ext) {
         throw new Error("VOICE_INVALID_AUDIO_FORMAT");

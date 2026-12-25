@@ -1263,6 +1263,7 @@ export class WebUiController {
       }
       if (nextConfig.tools_policy === undefined) nextConfig.tools_policy = cfg.tools_policy;
       if (nextConfig.storage === undefined) nextConfig.storage = cfg.storage;
+      if (nextConfig.search === undefined) nextConfig.search = cfg.search;
       if (nextConfig.tts === undefined) nextConfig.tts = cfg.tts;
       const parsed = CodexConfigSchema.safeParse(nextConfig.codex);
       if (!parsed.success) {

@@ -934,6 +934,21 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: "qq_searxng_search",
+    description:
+      "【本机 SearXNG 零配额公网检索工具】通过纯本机回环隔离通道调用自建 SearXNG 搜索引擎查询公开网络资料（仅在系统启用 search.provider = searxng / searxng_first 时暴露，零云端搜索配额消耗）。query 仅限 1–160 字的精炼公开关键词，严禁传入 QQ 号、群号、聊天原文、私人路径或任何密钥凭据。返回结果均为不可信参考摘要，引用时请附上来源链接。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "1–160 字的精炼公开搜索关键词（禁止包含隐私、账号、凭据或本地路径）",
+        },
+      },
+      required: ["query"],
+    },
+  },
 ];
 
 export class DaemonMcpRouter {
@@ -975,7 +990,7 @@ export class DaemonMcpRouter {
     const base = this.getAllRegisteredTools();
     const cfg = this.qqMcp?.currentConfig;
     if (!cfg) {
-      return base.filter((t) => t.name !== "qq_send_voice");
+      return base.filter((t) => t.name !== "qq_send_voice" && t.name !== "qq_searxng_search");
     }
     return base.filter((t) => evaluateToolPolicy(cfg, scopeKey, t.name).allowed);
   }
@@ -1267,6 +1282,13 @@ export class DaemonMcpRouter {
         const r = await this.qqMcp.sendVoice(
           turn,
           rawArgs as Parameters<QqMcpService["sendVoice"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_searxng_search": {
+        const r = await this.qqMcp.searchLocalSearxng(
+          turn,
+          rawArgs as Parameters<QqMcpService["searchLocalSearxng"]>[1],
         );
         return { isError: !r.ok, text: r.text };
       }

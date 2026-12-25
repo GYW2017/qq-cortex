@@ -185,6 +185,13 @@ const ConfigSchema = z.object({
       message_retention_days: z.number().int().min(0).max(3650).default(0),
     })
     .default({}),
+  search: z
+    .object({
+      provider: z.enum(["default", "searxng_first", "searxng"]).default("default"),
+      searxng_port: z.number().int().min(1).max(65535).default(18794),
+      max_results: z.number().int().min(1).max(8).default(6),
+    })
+    .default({}),
   tts: z
     .object({
       enabled: z.boolean().default(false),

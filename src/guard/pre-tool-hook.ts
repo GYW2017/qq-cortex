@@ -174,6 +174,7 @@ export const FOREGROUND_TASK_TOOLS = new Set([
   "invoke_subagent",
   "browser_subagent",
   "qq_search_x",
+  "qq_searxng_search",
   "qq_draw_fallback",
   "qq_draw_local",
   "sandbox_run_script",

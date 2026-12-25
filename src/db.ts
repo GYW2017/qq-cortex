@@ -161,6 +161,7 @@ export class RuntimeDB {
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
+      PRAGMA secure_delete = ON;
 
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -405,9 +406,9 @@ export class RuntimeDB {
       msg.sender_name,
       msg.is_bot,
       msg.is_self,
-      msg.raw_text,
-      msg.rendered_text,
-      msg.media_json,
+      preRecalled ? "" : msg.raw_text,
+      preRecalled ? "[消息已撤回]" : msg.rendered_text,
+      preRecalled ? "[]" : msg.media_json,
       preRecalled,
       preRecalled,
       msg.ts_ms,
@@ -529,9 +530,16 @@ export class RuntimeDB {
           `INSERT OR IGNORE INTO recall_tombstones (scope_key, platform_msg_id, recalled_ms) VALUES (?, ?, ?)`,
         )
         .run(scopeKey, platformMsgId, nowMs);
+      this.db
+        .prepare(`DELETE FROM media_items WHERE scope_key = ? AND source_msg_id = ?`)
+        .run(scopeKey, platformMsgId);
     }
     const res = this.db
-      .prepare(`UPDATE messages SET is_recalled = 1 WHERE scope_key = ? AND platform_msg_id = ?`)
+      .prepare(
+        `UPDATE messages
+         SET is_recalled = 1, raw_text = '', rendered_text = '[消息已撤回]', media_json = '[]'
+         WHERE scope_key = ? AND platform_msg_id = ?`,
+      )
       .run(scopeKey, platformMsgId);
     return Number(res.changes) > 0;
   }
@@ -1455,7 +1463,7 @@ export class RuntimeDB {
     const scanWindow = Math.min(10_000, Math.max(limit + 16, Math.floor(opts.scanWindow ?? 2000)));
     const beforeId = Number(opts.beforeId ?? 0);
 
-    const baseClauses = ["scope_key = ?"];
+    const baseClauses = ["scope_key = ?", "is_recalled = 0"];
     const baseParams: Array<string | number> = [scopeKey];
     if (opts.selfOnly) {
       baseClauses.push("is_self = 1");

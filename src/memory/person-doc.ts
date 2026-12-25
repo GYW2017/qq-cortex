@@ -119,6 +119,67 @@ export function verifySpeakerUtteranceEvidence(
   };
 }
 
+/**
+ * 人物画像 / 回复偏好“防整句照抄原话”反偷懒校验：
+ * - 允许短词、称呼或经过第三人称抽象概括的特征（< 12 字短结论自动放行）；
+ * - 拒绝直接将 >= 12 字的本人原话整句原封不动搬入画像结论，或套上引号当聊天摘抄本。
+ */
+export function isLazyVerbatimUtteranceCopy(
+  conclusionText: string,
+  speakerMessages: ReadonlyArray<{ raw_text: string; rendered_text: string }>,
+  evidenceExcerpt?: string,
+  opts?: { allowShortNames?: boolean },
+): { isVerbatimCopy: boolean; reason?: string } {
+  const raw = String(conclusionText ?? "").trim();
+  if (!raw) return { isVerbatimCopy: false };
+
+  const cleanLineForCheck = (line: string): string =>
+    normalizeForExcerptMatch(
+      line
+        .replace(/^\s*[-*+]\s*/, "")
+        .replace(/\[(?:近期\s*\d{4}-\d{2}-\d{2})?(?:\s*\|?\s*msg:[^\]]+)?\]/gi, ""),
+    );
+
+  if (opts?.allowShortNames && [...cleanLineForCheck(raw)].length <= 16) {
+    return { isVerbatimCopy: false };
+  }
+
+  const utteranceNorms = speakerMessages
+    .map((m) => normalizeForExcerptMatch(m.raw_text || m.rendered_text))
+    .filter((u) => [...u].length >= 12);
+  const excerptNorm = normalizeForExcerptMatch(evidenceExcerpt ?? "");
+  const hasLongExcerpt = [...excerptNorm].length >= 12;
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmedLine = rawLine.trim();
+    if (!trimmedLine || trimmedLine.startsWith("#")) continue;
+    const claimNorm = cleanLineForCheck(trimmedLine);
+    if ([...claimNorm].length < 12) continue;
+
+    for (const utt of utteranceNorms) {
+      if (claimNorm.includes(utt)) {
+        return {
+          isVerbatimCopy: true,
+          reason: `反偷懒校验未通过：画像条目直接整句照搬了长度 >=12 字的聊天原话（"${trimmedLine.slice(0, 32)}…"），请提炼为精炼的第三人称特征总结`,
+        };
+      }
+    }
+
+    if (
+      hasLongExcerpt &&
+      claimNorm.includes(excerptNorm) &&
+      (claimNorm === excerptNorm || /[「」『』“”"']/u.test(trimmedLine))
+    ) {
+      return {
+        isVerbatimCopy: true,
+        reason: `反偷懒校验未通过：画像条目直接套引号复读或原样照抄了引文摘录（"${trimmedLine.slice(0, 32)}…"），请做抽象概括`,
+      };
+    }
+  }
+
+  return { isVerbatimCopy: false };
+}
+
 const LEGACY_BOILERPLATE_HEADINGS = new Set([
   "群聊印象概要",
   "身份设定",

@@ -6,6 +6,7 @@ import type { DaemonMcpRouter } from "../mcp/router.ts";
 import type { QqMcpService } from "../mcp/qq-mcp.ts";
 import { admitSearch, callCodexTool, validateCodexTool } from "../mcp/codex-tools.ts";
 import { grokWebSearch } from "../drivers/grok-search.ts";
+import { searxngWebSearch } from "../drivers/searxng-search.ts";
 import { searchImages } from "../drivers/image-search.ts";
 import { bindFollowupImages, followupImagesValid, followupImageSources } from "../drivers/followup-images.ts";
 import { TaskPool, type TaskKind, type TaskInfo, type TaskOutput } from "./task-pool.ts";
@@ -225,7 +226,35 @@ export class AssistantTasks {
         if (!found.files.length) throw new Error("无图片");
         return found;
       }
-      const text = await (this.opts.search ?? grokWebSearch)(configMgr.rootDir, cfg.network, query, signal);
+      let text = "";
+      if (this.opts.search) {
+        text = await this.opts.search(configMgr.rootDir, cfg.network, query, signal);
+      } else if (cfg.search?.provider === "searxng") {
+        text = (
+          await searxngWebSearch({
+            port: cfg.search.searxng_port,
+            query,
+            maxResults: cfg.search.max_results,
+            signal,
+          })
+        ).jsonText;
+      } else if (cfg.search?.provider === "searxng_first") {
+        try {
+          text = (
+            await searxngWebSearch({
+              port: cfg.search.searxng_port,
+              query,
+              maxResults: cfg.search.max_results,
+              signal,
+            })
+          ).jsonText;
+        } catch {
+          signal.throwIfAborted();
+          text = await grokWebSearch(configMgr.rootDir, cfg.network, query, signal);
+        }
+      } else {
+        text = await grokWebSearch(configMgr.rootDir, cfg.network, query, signal);
+      }
       if (!text.trim()) throw new Error("无结果");
       return {text};
     }

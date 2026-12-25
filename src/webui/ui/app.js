@@ -1596,6 +1596,12 @@ function populateVisualConfigForm() {
   const retEl = document.getElementById("cfMsgRetentionDays");
   if (retEl) retEl.value = c.storage.message_retention_days ?? 0;
 
+  c.search = c.search || { provider: "default", searxng_port: 18794, max_results: 6 };
+  if (document.getElementById("cfSearchProvider")) {
+    document.getElementById("cfSearchProvider").value = c.search.provider || "default";
+    document.getElementById("cfSearxngPort").value = c.search.searxng_port ?? 18794;
+  }
+
   c.tts = c.tts || {
     enabled: false,
     provider: "openai_compatible",
@@ -1958,6 +1964,16 @@ document.getElementById("btnCfgSave").addEventListener("click", async () => {
         3650,
         Math.max(0, Math.floor(Number(document.getElementById("cfMsgRetentionDays")?.value) || 0)),
       );
+
+      c.search = c.search || { provider: "default", searxng_port: 18794, max_results: 6 };
+      if (document.getElementById("cfSearchProvider")) {
+        c.search.provider = document.getElementById("cfSearchProvider").value || "default";
+        c.search.searxng_port = Math.min(
+          65535,
+          Math.max(1, Math.floor(Number(document.getElementById("cfSearxngPort").value) || 18794)),
+        );
+        c.search.max_results = c.search.max_results || 6;
+      }
 
       c.tts = c.tts || {};
       if (document.getElementById("cfTtsEnabled")) {

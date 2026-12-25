@@ -2,6 +2,17 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.10.1] - 2026-12-25
+
+### Added & Hardened
+- **SQLite `PRAGMA secure_delete = ON` & Physical Recall Payload Zeroing (`RuntimeDB` / `MemoryMcpService`)**:
+  - Enabled `PRAGMA secure_delete = ON` on both `runtime.sqlite` and `memory_index.sqlite`, and updated `markMessageRecalled` (plus pre-recalled tombstone hits in `insertMessage`) to wipe stored message payloads and associated `media_items` so recalled messages and scrubbed temporary tokens are physically zeroed out on SQLite disk pages instead of lingering in freelist blocks.
+- **Anti-Verbatim-Copy Person Profile & Reply-Preference Guard (`isLazyVerbatimUtteranceCopy` / `SleepRunner`)**:
+  - Added anti-lazy verbatim copy verification on top of speaker utterance evidence checks: rejects profile/topic/preference entries that copy `>= 12`-char raw chat sentences verbatim or wrap long quotes in quotation marks instead of distilling concise third-person traits (while exempting short names and `称呼` preferences).
+- **Proxy-Isolated Pure Loopback Requester & Zero-Quota Local `SearXNG` Search (`src/security/loopback-http.ts` / `src/drivers/searxng-search.ts` / `qq_searxng_search`)**:
+  - Added `loopbackHttpRequest` (`127.0.0.1` / `::1` only, `agent: false` bypassing global `HTTP_PROXY` / `--use-env-proxy`, zero 3xx redirects, bounded headers and bodies) for local TTS and local search endpoints.
+  - Added optional `[search]` configuration (`default | searxng_first | searxng` bound strictly to local `127.0.0.1:<searxng_port>`): hidden with zero token overhead on `default`, and unlocks zero-quota local SearXNG web search across both `Codex` `search_web` tasks and `Agy` MCP (`qq_searxng_search`) when enabled.
+
 ## [2.10.0] - 2026-12-24
 
 ### Added & Improved
