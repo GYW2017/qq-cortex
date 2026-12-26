@@ -1665,17 +1665,25 @@ export class WebUiController {
       let all = this.db.db.prepare(`SELECT * FROM stickers`).all() as unknown as StickerRow[];
       const totalAll = all.length;
       const totalNsfw = all.filter((s) => s.is_nsfw !== 0).length;
+      const totalScoped = all.filter((s) => (s.source_scope || "global") !== "global").length;
+      const totalFavorite = all.filter((s) => (s.is_favorite ?? 0) !== 0).length;
 
       if (filter === "safe") {
         all = all.filter((s) => s.is_nsfw === 0);
       } else if (filter === "nsfw") {
         all = all.filter((s) => s.is_nsfw !== 0);
+      } else if (filter === "fav") {
+        all = all.filter((s) => (s.is_favorite ?? 0) !== 0);
+      } else if (filter === "scoped") {
+        all = all.filter((s) => (s.source_scope || "global") !== "global");
+      } else if (filter === "disabled") {
+        all = all.filter((s) => s.enabled === 0);
       }
 
       if (q) {
         const terms = q.split(/[\s,，、/]+/).filter(Boolean);
         all = all.filter((s) => {
-          const hay = `${s.md5} ${s.emotion_tags} ${s.content_tags}`.toLowerCase();
+          const hay = `${s.md5} ${s.emotion_tags} ${s.content_tags} ${s.source_scope || "global"}`.toLowerCase();
           return terms.every((t) => hay.includes(t));
         });
       }
@@ -1683,7 +1691,12 @@ export class WebUiController {
       if (sort === "recent") {
         all.sort((a, b) => b.added_ms - a.added_ms || a.md5.localeCompare(b.md5));
       } else {
-        all.sort((a, b) => b.use_count - a.use_count || a.md5.localeCompare(b.md5));
+        all.sort(
+          (a, b) =>
+            (b.is_favorite ?? 0) - (a.is_favorite ?? 0) ||
+            b.use_count - a.use_count ||
+            a.md5.localeCompare(b.md5),
+        );
       }
 
       const filteredTotal = all.length;
@@ -1695,6 +1708,9 @@ export class WebUiController {
         is_nsfw: s.is_nsfw,
         use_count: s.use_count,
         added_ms: s.added_ms,
+        source_scope: s.source_scope || "global",
+        is_favorite: s.is_favorite ?? 0,
+        enabled: s.enabled ?? 1,
       }));
 
       sendJson(res, 200, {
@@ -1703,6 +1719,8 @@ export class WebUiController {
           totalAll,
           totalSafe: totalAll - totalNsfw,
           totalNsfw,
+          totalScoped,
+          totalFavorite,
         },
         filteredTotal,
         page,
@@ -1722,11 +1740,26 @@ export class WebUiController {
 
       if (method === "PUT") {
         const body = await readBodyJson(req);
+        let nextScope = existing.source_scope || "global";
+        if (typeof body.is_global === "boolean") {
+          if (body.is_global) {
+            nextScope = "global";
+          } else if (typeof body.source_scope === "string" && body.source_scope.startsWith("group:")) {
+            nextScope = body.source_scope.trim();
+          }
+        } else if (typeof body.source_scope === "string" && body.source_scope.trim()) {
+          nextScope = body.source_scope.trim();
+        }
         this.db.upsertSticker({
           ...existing,
           emotion_tags: String(body.emotion_tags ?? existing.emotion_tags).trim().slice(0, 160),
           content_tags: String(body.content_tags ?? existing.content_tags).trim().slice(0, 260),
-          is_nsfw: body.is_nsfw ? 1 : 0,
+          is_nsfw: body.is_nsfw !== undefined ? (body.is_nsfw ? 1 : 0) : existing.is_nsfw,
+          source_scope: nextScope,
+          source_msg_id: nextScope === "global" ? "" : (existing.source_msg_id ?? ""),
+          is_favorite:
+            body.is_favorite !== undefined ? (body.is_favorite ? 1 : 0) : (existing.is_favorite ?? 0),
+          enabled: body.enabled !== undefined ? (body.enabled ? 1 : 0) : (existing.enabled ?? 1),
         });
         sendJson(res, 200, { ok: true, sticker: this.db.getStickerByMd5(md5) });
         return;

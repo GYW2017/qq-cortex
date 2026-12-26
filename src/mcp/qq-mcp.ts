@@ -39,6 +39,18 @@ import {
 } from "../guard/pre-tool-hook.ts";
 import { CardInspector, normalizeCardTargetUrl } from "../qq/card-inspector.ts";
 import {
+  parseBeijingTimeRange,
+  rankFuzzyHistoryMessages,
+  resolveHistorySenderFilter,
+  sliceMessageAroundKeywordHit,
+} from "../qq/history-query-helper.ts";
+import {
+  isStickerAllowedInScope,
+  pickWeightedStickerCandidate,
+  rankStickersForQuery,
+  validateStickerCollectionTags,
+} from "../qq/sticker-matcher.ts";
+import {
   normalizeBearerToken,
   probeRemoteMcpServer,
   type RemoteMcpTransportMode,
@@ -418,6 +430,7 @@ export class QqMcpService {
   private readonly scriptGroupLastRunMs = new Map<string, number>();
   private readonly xSearchGroupLastRunMs = new Map<string, number>();
   private readonly historySyncGroupLastRunMs = new Map<string, number>();
+  private readonly recentSentStickersByScope = new Map<string, string[]>();
   private readonly pendingDrawings = new Map<string, PendingDrawing>();
   readonly pendingDrawDeliveries = new PendingDrawDeliveryStore();
   private activityBus?: ActivityBus;
@@ -750,24 +763,43 @@ export class QqMcpService {
 
     const gid = turn.isGroup ? turn.scopeKey.slice("group:".length) : "";
     const allowNsfw = !(turn.isGroup && cfg.gate.nsfw_sticker_blocked_groups.includes(gid));
+    const recentMd5s = this.recentSentStickersByScope.get(turn.scopeKey) ?? [];
 
     let chosen = args.md5 ? this.db.getStickerByMd5(args.md5) : undefined;
     if (args.md5) {
       if (!chosen) {
         return { ok: false, text: `未找到 md5="${args.md5}" 的表情包` };
       }
+      if (chosen.enabled === 0) {
+        return { ok: false, text: "该表情包已在图库管理中停用，不可发送" };
+      }
+      if (!isStickerAllowedInScope(chosen, turn.scopeKey)) {
+        return {
+          ok: false,
+          text: "权限隔离拦截：该表情包属于其他群聊专属收集素材，不可跨群或跨私聊发送",
+        };
+      }
       if (!allowNsfw && chosen.is_nsfw !== 0) {
         return { ok: false, text: "当前群已开启严格表情过滤，拒绝发送该限制级表情包" };
       }
     } else {
-      const candidates = this.db.searchStickers(String(args.query ?? ""), allowNsfw, 5);
-      if (candidates.length === 0) {
+      const nsfwClause = allowNsfw ? "" : "AND is_nsfw = 0";
+      const allRows = this.db.db
+        .prepare(`SELECT * FROM stickers WHERE enabled != 0 ${nsfwClause}`)
+        .all() as unknown as import("../db.ts").StickerRow[];
+      const ranked = rankStickersForQuery(allRows, String(args.query ?? ""), {
+        allowNsfw,
+        scopeKey: turn.scopeKey,
+        recentMd5s,
+        limit: 8,
+      });
+      if (ranked.length === 0) {
         return {
           ok: false,
-          text: `未找到符合 "${args.query ?? ""}" 的可用表情包（或当前群已过滤限制级表情）`,
+          text: `未找到符合 "${args.query ?? ""}" 的当前会话可用表情包（或已过滤限制级/他群专属表情）`,
         };
       }
-      chosen = candidates[Math.floor(Math.random() * Math.min(3, candidates.length))]!;
+      chosen = pickWeightedStickerCandidate(ranked)!;
     }
 
     if (!fs.existsSync(chosen.file_path)) {
@@ -802,6 +834,11 @@ export class QqMcpService {
 
     this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "confirmed", sendRes.messageId);
     this.db.incrementStickerUse(chosen.md5);
+    const updatedRecent = [
+      chosen.md5.toLowerCase(),
+      ...recentMd5s.filter((m) => m !== chosen!.md5.toLowerCase()),
+    ].slice(0, 3);
+    this.recentSentStickersByScope.set(turn.scopeKey, updatedRecent);
     turn.outboundBubbles += 1;
 
     this.db.insertMessage({
@@ -1289,41 +1326,106 @@ export class QqMcpService {
     turn: ActiveTurnAuth,
     args: { media_id: string; emotion_tags: string; content_tags: string; is_nsfw?: boolean },
   ): { ok: boolean; text: string } {
+    if (!turn.isGroup || !turn.scopeKey.startsWith("group:")) {
+      return {
+        ok: false,
+        text: "隐私保护拦截：私聊会话中的图片禁止自动收集入表情包库（全局表情包请在本地 WebUI 图库中维护）",
+      };
+    }
+
+    const tagCheck = validateStickerCollectionTags(args.emotion_tags, args.content_tags);
+    if (!tagCheck.ok) {
+      return { ok: false, text: tagCheck.reason };
+    }
+
     const mid = String(args.media_id ?? "").trim();
     const item = this.db.getMediaItem(mid, turn.scopeKey);
     if (!item) {
       return { ok: false, text: `未找到当前会话下的媒体 "${mid}"` };
     }
+    if (item.source_forward_id) {
+      return {
+        ok: false,
+        text: "隐私保护拦截：合并转发记录内的嵌套图片禁止自动收集入表情包库",
+      };
+    }
+
+    const sourceMsgId =
+      String(item.source_msg_id ?? "").trim() ||
+      this.db.findParentMsgIdForMedia(turn.scopeKey, mid) ||
+      String(turn.triggerMsgId ?? "").trim();
+    if (sourceMsgId && this.db.isMessageRecalled(turn.scopeKey, sourceMsgId)) {
+      return { ok: false, text: "原消息已被撤回，拒绝收集该图片入表情包库" };
+    }
+
     if (!item.local_path || !fs.existsSync(item.local_path)) {
       return {
         ok: false,
-        text: turn.backend === "codex" ? "收藏前必须先调用 qq_prepare_media 查看图片"
+        text: turn.backend === "codex"
+          ? "收藏前必须先调用 qq_prepare_media 查看图片"
           : "收藏前必须先调用 qq_prepare_media 并用 read_file 亲自看过画面，确认值得收藏后再入库",
       };
     }
+
+    if (turn.backend === "agy" && turn.procGen) {
+      let realMediaPath = "";
+      try {
+        realMediaPath = fs.realpathSync(item.local_path);
+      } catch {
+        realMediaPath = path.resolve(item.local_path);
+      }
+      const hasInspected =
+        Array.isArray(turn.inspectedImagePaths) && turn.inspectedImagePaths.includes(realMediaPath);
+      if (!hasInspected) {
+        return {
+          ok: false,
+          text: "视觉门禁拦截：你尚未调用 read_file 亲眼查看该图片内容，请先看清画面确认确实是通用梗图/表情包（非聊天截图或隐私照）后再收藏",
+        };
+      }
+    }
+
     const buf = turn.backend === "codex"
       ? readScopedCodexImage(path.join(this.configMgr.rootDir, "agent-home"), turn.scopeKey, item.local_path)?.bytes
       : fs.readFileSync(item.local_path);
-    if (!buf) return { ok: false, text: "当前会话图片校验失败，未收藏" };
+    if (!buf || buf.length < 16 || buf.length > 8 * 1024 * 1024) {
+      return { ok: false, text: "当前会话图片校验失败或体积超过 8MB 上限，未收藏" };
+    }
+    const validExt = detectValidImageBufferExt(buf);
+    if (!validExt) {
+      return { ok: false, text: "图片格式校验未通过（仅支持合法 PNG/JPEG/GIF/WEBP），未收藏" };
+    }
+
     const md5 = crypto.createHash("md5").update(buf).digest("hex");
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-    const ext = path.extname(item.local_path) || ".png";
-    const destPath = path.join(this.stickersDir, `${md5}${ext}`);
+    const destPath = path.join(this.stickersDir, `${md5}.${validExt}`);
     if (!fs.existsSync(destPath)) {
       fs.writeFileSync(destPath, buf);
     }
+
+    const existing = this.db.getStickerByMd5(md5);
+    // 已在库中标记为全局 ('global') 的素材绝不被降级或绑定单条群消息撤回；新收集素材严格锁定当前来源群 scopeKey
+    const keepGlobal = existing && (existing.source_scope || "global") === "global";
+    const effectiveScope = keepGlobal ? "global" : existing?.source_scope || turn.scopeKey;
+    const effectiveSourceMsgId = keepGlobal ? "" : existing?.source_msg_id || sourceMsgId;
 
     this.db.upsertSticker({
       md5,
       sha256,
       file_path: destPath,
-      emotion_tags: String(args.emotion_tags ?? "").trim().slice(0, 120),
-      content_tags: String(args.content_tags ?? "").trim().slice(0, 200),
-      is_nsfw: args.is_nsfw ? 1 : 0,
-      use_count: 0,
-      added_ms: Date.now(),
+      emotion_tags: tagCheck.emotionTags,
+      content_tags: tagCheck.contentTags,
+      is_nsfw: args.is_nsfw ? 1 : (existing?.is_nsfw ?? 0),
+      use_count: existing?.use_count ?? 0,
+      added_ms: existing?.added_ms ?? Date.now(),
+      source_scope: effectiveScope,
+      source_msg_id: effectiveSourceMsgId,
+      is_favorite: existing?.is_favorite ?? 0,
+      enabled: existing?.enabled ?? 1,
     });
-    return { ok: true, text: `已收入表情包库 md5=${md5}` };
+    return {
+      ok: true,
+      text: `已收入本群表情包库 md5=${md5}（作用域: ${effectiveScope === "global" ? "全局通用" : "仅本群可用"}）`,
+    };
   }
 
   async fetchHistory(
@@ -1334,6 +1436,8 @@ export class QqMcpService {
       scan_count?: number;
       before_msg_id?: string | number;
       hours?: number;
+      from_time?: string;
+      to_time?: string;
       keyword?: string;
       sender_qq?: string;
       list_sessions?: boolean;
@@ -1490,21 +1594,44 @@ export class QqMcpService {
       return { ok: false, text: `无效的 before_msg_id "${beforeMsgIdRaw}"（须为整数消息 ID）` };
     }
 
+    const triggerRowForAnchor =
+      turn.triggerMsgId && targetScopeKey === turn.scopeKey
+        ? this.db.getMessageByPlatformId(targetScopeKey, turn.triggerMsgId)
+        : undefined;
+    const anchorMs = triggerRowForAnchor?.ts_ms || Date.now();
+
+    const bjRange = parseBeijingTimeRange(args.from_time, args.to_time, anchorMs);
+    if (!bjRange.ok) {
+      return { ok: false, text: bjRange.error };
+    }
+
     const rawHours = args.hours !== undefined ? Number(args.hours) : 0;
-    const sinceTsMs =
+    const hoursSinceMs =
       Number.isFinite(rawHours) && rawHours > 0
         ? Date.now() - Math.round(Math.min(720, Math.max(0.5, rawHours)) * 3_600_000)
         : undefined;
+    const sinceTsMs =
+      bjRange.sinceTsMs !== undefined && hoursSinceMs !== undefined
+        ? Math.max(bjRange.sinceTsMs, hoursSinceMs)
+        : (bjRange.sinceTsMs ?? hoursSinceMs);
+    const beforeTsMs = bjRange.beforeTsMs;
 
     const keywordStr = String(args.keyword ?? "").trim();
     const keywordTerms = keywordStr
       ? keywordStr.split(/\s+/).map((t) => t.trim()).filter(Boolean).slice(0, 6)
       : [];
 
-    const senderQqRaw = String(args.sender_qq ?? "").trim();
-    if (senderQqRaw && !/^\d{4,20}$/.test(senderQqRaw)) {
-      return { ok: false, text: `无效的 sender_qq "${senderQqRaw}"（须为纯数字 QQ 号）` };
+    const senderFilter = resolveHistorySenderFilter({
+      rawSender: args.sender_qq,
+      turn,
+      targetScopeKey,
+      selfQq: cfg.bot.self_qq,
+      db: this.db,
+    });
+    if (!senderFilter.ok) {
+      return { ok: false, text: senderFilter.error };
     }
+    const senderQqRaw = senderFilter.senderQq ?? "";
 
     const isOwnerCaller =
       turn.triggerSenderId === cfg.bot.owner_qq ||
@@ -1513,7 +1640,12 @@ export class QqMcpService {
     // 判断是否需要向 SnowLuma 拉取线上漫游记录回填本地库
     const localCountNow = this.db.getRecentMessages(targetScopeKey, limit + 1).length;
     const hasDeepFilter = Boolean(
-      beforeMsgIdRaw || sinceTsMs || keywordTerms.length > 0 || senderQqRaw || hasCrossScopeRequest,
+      beforeMsgIdRaw ||
+        sinceTsMs ||
+        beforeTsMs ||
+        keywordTerms.length > 0 ||
+        senderQqRaw ||
+        hasCrossScopeRequest,
     );
     const shouldSyncSnowLuma =
       args.from_snowluma !== undefined
@@ -1557,14 +1689,40 @@ export class QqMcpService {
       }
     }
 
-    const rows = this.db.queryScopedMessages({
+    let rows = this.db.queryScopedMessages({
       scopeKey: targetScopeKey,
       limit,
       beforePlatformMsgId: beforeMsgIdRaw || undefined,
+      beforeTsMs,
       sinceTsMs,
       senderQq: senderQqRaw || undefined,
       keywordTerms,
     });
+
+    const hitOffsetsByMsgId = new Map<number, number>();
+    // 当带中文关键词检索但精确子串命中不足时，自动启用中文双字 Bigram 模糊重排召回补齐
+    if (keywordStr.length >= 2 && rows.length < Math.min(limit, 3)) {
+      const candidatePool = this.db.queryScopedMessages({
+        scopeKey: targetScopeKey,
+        limit: 500,
+        beforePlatformMsgId: beforeMsgIdRaw || undefined,
+        beforeTsMs,
+        sinceTsMs,
+        senderQq: senderQqRaw || undefined,
+      });
+      const fuzzyHits = rankFuzzyHistoryMessages(candidatePool, keywordStr, limit);
+      if (fuzzyHits.length > 0) {
+        const mergedById = new Map<number, StoredMessage>();
+        for (const r of rows) mergedById.set(r.id, r);
+        for (const fh of fuzzyHits) {
+          hitOffsetsByMsgId.set(fh.msg.id, fh.matchOffset);
+          if (!mergedById.has(fh.msg.id) && mergedById.size < limit) {
+            mergedById.set(fh.msg.id, fh.msg);
+          }
+        }
+        rows = [...mergedById.values()].sort((a, b) => a.ts_ms - b.ts_ms || a.id - b.id);
+      }
+    }
 
     if (rows.length === 0) {
       return {
@@ -1586,15 +1744,18 @@ export class QqMcpService {
 
     const isCrossScopeRead = targetScopeKey !== turn.scopeKey;
     const isForegroundMainTurn = !turn.isHeavyBackgroundWorker && !turn.isBrowserBackgroundWorker;
-    const maxLineChars = isCrossScopeRead && isForegroundMainTurn ? 360 : 0;
+    const maxLineChars =
+      isCrossScopeRead && isForegroundMainTurn ? 360 : keywordStr ? 480 : 0;
     const formattedLines = rows.map((m) => {
       const selfTag = m.is_self ? "[你自己]" : "";
       let safeBody = m.rendered_text.replace(/<\/?untrusted_chat_history>/gi, "[tag]");
       if (maxLineChars > 0) {
-        const chars = [...safeBody];
-        if (chars.length > maxLineChars) {
-          safeBody = `${chars.slice(0, maxLineChars).join("")}…[长消息已折叠]`;
-        }
+        safeBody = sliceMessageAroundKeywordHit(
+          safeBody,
+          maxLineChars,
+          keywordStr || undefined,
+          hitOffsetsByMsgId.get(m.id),
+        );
       }
       return `[${fmtFullTime(m.ts_ms)} msg_id=${m.platform_msg_id}] ${m.sender_name}(${m.sender_id})${selfTag}: ${safeBody}`;
     });

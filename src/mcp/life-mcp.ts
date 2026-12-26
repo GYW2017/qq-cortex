@@ -22,6 +22,7 @@ export interface SetAlarmArgs {
   weekdays?: number[] | string;
   every_minutes?: number;
   note: string;
+  task_prompt?: string;
 }
 
 export interface UpdateAlarmArgs {
@@ -33,6 +34,7 @@ export interface UpdateAlarmArgs {
   weekdays?: number[] | string;
   every_minutes?: number;
   note?: string;
+  task_prompt?: string;
 }
 
 export class LifeMcpService {
@@ -180,11 +182,15 @@ export class LifeMcpService {
     }
 
     const alarmId = `alm_${crypto.randomBytes(4).toString("hex")}`;
+    const cleanTaskPrompt = String(args.task_prompt ?? "").trim().slice(0, 1200);
+    const sourceMsgId = String(turn.triggerMsgId ?? "").trim();
     this.db.insertAlarm({
       alarm_id: alarmId,
       scope_key: turn.scopeKey,
       fire_at_ms: sched.fireAtMs,
       note: note.slice(0, 300),
+      task_prompt: cleanTaskPrompt,
+      source_msg_id: sourceMsgId,
       status: "pending",
       creator_id: String(turn.triggerSenderId ?? "").trim(),
       repeat_rule: sched.repeatRuleJson,
@@ -195,9 +201,10 @@ export class LifeMcpService {
     const midnightHint = sched.midnightAdjusted
       ? `（检测到当前处于凌晨熬夜时段，已按作息习惯将“明早”自动对齐为即将天亮的今天早晨 ${bjStr}）`
       : "";
+    const promptHint = cleanTaskPrompt ? "（已独立冻结保存完整执行指令）" : "";
     return {
       ok: true,
-      text: `已设定闹钟 ${alarmId} [${sched.repeatLabel}]，下次将在北京时间 ${bjStr} 唤醒当前会话${midnightHint}：${note.slice(0, 300)}`,
+      text: `已设定闹钟 ${alarmId} [${sched.repeatLabel}]，下次将在北京时间 ${bjStr} 唤醒当前会话${midnightHint}${promptHint}：${note.slice(0, 300)}`,
     };
   }
 
@@ -222,7 +229,12 @@ export class LifeMcpService {
 
     const nextNote = args.note !== undefined ? String(args.note).trim().slice(0, 300) : cur.note;
     if (!nextNote) return { ok: false, text: "修改后的提醒事项 note 不能为空" };
-    if (!hasTimingChange && nextNote === cur.note) {
+    const nextTaskPrompt =
+      args.task_prompt !== undefined
+        ? String(args.task_prompt).trim().slice(0, 1200)
+        : (cur.task_prompt ?? "");
+    const hasPromptChange = nextTaskPrompt !== (cur.task_prompt ?? "");
+    if (!hasTimingChange && nextNote === cur.note && !hasPromptChange) {
       return { ok: false, text: "未提供需要修改的时间、周期或提醒内容" };
     }
 
@@ -265,6 +277,7 @@ export class LifeMcpService {
     const updated = this.db.updatePendingAlarm(id, turn.scopeKey, {
       fire_at_ms: nextFireMs,
       note: nextNote,
+      task_prompt: args.task_prompt !== undefined ? nextTaskPrompt : undefined,
       repeat_rule: nextRepeatJson,
     });
     if (!updated) {
@@ -292,7 +305,8 @@ export class LifeMcpService {
           const ruleLabel = formatAlarmRepeatLabel(parseAlarmRepeatRule(a.repeat_rule));
           const bjStr = formatBeijingDateTime(a.fire_at_ms).slice(0, 16);
           const who = turn.isGroup && a.creator_id ? ` | 创建人:${a.creator_id}` : "";
-          return `- ${a.alarm_id} | [${ruleLabel}] 下次: ${bjStr}${who} | ${a.note}`;
+          const promptBadge = a.task_prompt ? " [含冻结执行指令]" : "";
+          return `- ${a.alarm_id} | [${ruleLabel}] 下次: ${bjStr}${who}${promptBadge} | ${a.note}`;
         })
         .join("\n"),
     };

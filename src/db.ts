@@ -6,6 +6,7 @@ import {
   computeNextRecurringFireMs,
   parseAlarmRepeatRule,
 } from "./scheduler/alarm-timing.ts";
+import { rankStickersForQuery } from "./qq/sticker-matcher.ts";
 
 export interface StoredMessage {
   id: number;
@@ -43,6 +44,10 @@ export interface StickerRow {
   is_nsfw: number;
   use_count: number;
   added_ms: number;
+  source_scope?: string;
+  source_msg_id?: string;
+  is_favorite?: number;
+  enabled?: number;
 }
 
 export interface MediaItemRow {
@@ -72,6 +77,8 @@ export interface AlarmRow {
   scheduled_at_ms?: number;
   claimed_at_ms?: number;
   note: string;
+  task_prompt?: string;
+  source_msg_id?: string;
   status: "pending" | "firing" | "fired" | "failed" | "cancelled";
   retry_count?: number;
   creator_id?: string;
@@ -371,6 +378,30 @@ export class RuntimeDB {
     if (!alarmCols.has("claimed_at_ms")) {
       this.db.exec(`ALTER TABLE alarms ADD COLUMN claimed_at_ms INTEGER NOT NULL DEFAULT 0`);
     }
+    if (!alarmCols.has("task_prompt")) {
+      this.db.exec(`ALTER TABLE alarms ADD COLUMN task_prompt TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!alarmCols.has("source_msg_id")) {
+      this.db.exec(`ALTER TABLE alarms ADD COLUMN source_msg_id TEXT NOT NULL DEFAULT ''`);
+    }
+
+    const stickerCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(stickers)`).all() as Array<{ name?: string }>
+      ).map((c) => String(c.name ?? "")),
+    );
+    if (!stickerCols.has("source_scope")) {
+      this.db.exec(`ALTER TABLE stickers ADD COLUMN source_scope TEXT NOT NULL DEFAULT 'global'`);
+    }
+    if (!stickerCols.has("source_msg_id")) {
+      this.db.exec(`ALTER TABLE stickers ADD COLUMN source_msg_id TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!stickerCols.has("is_favorite")) {
+      this.db.exec(`ALTER TABLE stickers ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!stickerCols.has("enabled")) {
+      this.db.exec(`ALTER TABLE stickers ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`);
+    }
     const socialCols = new Set(
       (
         this.db.prepare(`PRAGMA table_info(social_requests)`).all() as Array<{ name?: string }>
@@ -533,6 +564,38 @@ export class RuntimeDB {
       this.db
         .prepare(`DELETE FROM media_items WHERE scope_key = ? AND source_msg_id = ?`)
         .run(scopeKey, platformMsgId);
+
+      // 撤回联动 1：自动取消由该已撤回消息创建且尚未触发的定时闹钟，并物理擦除提醒正文与冻结提示词
+      this.db
+        .prepare(
+          `UPDATE alarms
+           SET status = 'cancelled', note = '[原消息已撤回]', task_prompt = ''
+           WHERE scope_key = ? AND source_msg_id = ? AND status = 'pending'`,
+        )
+        .run(scopeKey, platformMsgId);
+
+      // 撤回联动 2：自动从表情包库撤下由该已撤回消息自动收集的群专属表情包并清理磁盘孤儿原图（保护手动全局/收藏素材）
+      const recalledStickers = this.db
+        .prepare(
+          `SELECT md5, file_path FROM stickers
+           WHERE source_scope = ? AND source_msg_id = ? AND source_scope != 'global'`,
+        )
+        .all(scopeKey, platformMsgId) as Array<{ md5: string; file_path: string }>;
+      for (const st of recalledStickers) {
+        this.db.prepare(`DELETE FROM stickers WHERE md5 = ?`).run(st.md5);
+        if (st.file_path) {
+          const stillReferenced = this.db
+            .prepare(`SELECT 1 AS hit FROM stickers WHERE file_path = ? LIMIT 1`)
+            .get(st.file_path) as { hit?: number } | undefined;
+          if (!stillReferenced?.hit && fs.existsSync(st.file_path)) {
+            try {
+              fs.rmSync(st.file_path, { force: true });
+            } catch {
+              /* ignore unlink error */
+            }
+          }
+        }
+      }
     }
     const res = this.db
       .prepare(
@@ -885,15 +948,24 @@ export class RuntimeDB {
   }
 
   upsertSticker(row: StickerRow): void {
+    const sourceScope = String(row.source_scope ?? "global").trim() || "global";
+    const sourceMsgId = sourceScope === "global" ? "" : String(row.source_msg_id ?? "").trim();
+    const isFav = row.is_favorite !== undefined ? (row.is_favorite ? 1 : 0) : 0;
+    const enabled = row.enabled !== undefined ? (row.enabled ? 1 : 0) : 1;
     this.db
       .prepare(`
-        INSERT INTO stickers (md5, sha256, file_path, emotion_tags, content_tags, is_nsfw, use_count, added_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO stickers
+          (md5, sha256, file_path, emotion_tags, content_tags, is_nsfw, use_count, added_ms, source_scope, source_msg_id, is_favorite, enabled)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(md5) DO UPDATE SET
           file_path = excluded.file_path,
           emotion_tags = CASE WHEN excluded.emotion_tags != '' THEN excluded.emotion_tags ELSE stickers.emotion_tags END,
           content_tags = CASE WHEN excluded.content_tags != '' THEN excluded.content_tags ELSE stickers.content_tags END,
-          is_nsfw = excluded.is_nsfw
+          is_nsfw = excluded.is_nsfw,
+          source_scope = excluded.source_scope,
+          source_msg_id = excluded.source_msg_id,
+          is_favorite = excluded.is_favorite,
+          enabled = excluded.enabled
       `)
       .run(
         row.md5.toLowerCase(),
@@ -904,36 +976,30 @@ export class RuntimeDB {
         row.is_nsfw,
         row.use_count,
         row.added_ms,
+        sourceScope,
+        sourceMsgId,
+        isFav,
+        enabled,
       );
   }
 
-  searchStickers(query: string, allowNsfw: boolean, limit = 8): StickerRow[] {
-    const terms = query
-      .trim()
-      .split(/[\s,，、/]+/)
-      .map((t) => t.trim())
-      .filter(Boolean);
+  searchStickers(
+    query: string,
+    allowNsfw: boolean,
+    limit = 8,
+    opts?: { scopeKey?: string; includeAllScopes?: boolean; recentMd5s?: readonly string[] },
+  ): StickerRow[] {
     const nsfwClause = allowNsfw ? "" : "AND is_nsfw = 0";
-    if (terms.length === 0) {
-      return this.db
-        .prepare(`SELECT * FROM stickers WHERE 1=1 ${nsfwClause} ORDER BY RANDOM() LIMIT ?`)
-        .all(limit) as unknown as StickerRow[];
-    }
     const all = this.db
-      .prepare(`SELECT * FROM stickers WHERE 1=1 ${nsfwClause}`)
+      .prepare(`SELECT * FROM stickers WHERE enabled != 0 ${nsfwClause}`)
       .all() as unknown as StickerRow[];
-    const scored = all
-      .map((s) => {
-        const hay = `${s.emotion_tags} ${s.content_tags}`.toLowerCase();
-        let score = 0;
-        for (const t of terms) {
-          if (hay.includes(t.toLowerCase())) score += 2;
-        }
-        return { s, score };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score || b.s.use_count - a.s.use_count);
-    return scored.slice(0, limit).map((x) => x.s);
+    return rankStickersForQuery(all, query, {
+      allowNsfw,
+      scopeKey: opts?.scopeKey,
+      includeAllScopes: opts?.includeAllScopes,
+      recentMd5s: opts?.recentMd5s,
+      limit,
+    }).map((c) => c.sticker);
   }
 
   incrementStickerUse(md5: string): void {
@@ -944,7 +1010,7 @@ export class RuntimeDB {
     const scheduledMs = alarm.scheduled_at_ms && alarm.scheduled_at_ms > 0 ? alarm.scheduled_at_ms : alarm.fire_at_ms;
     this.db
       .prepare(
-        `INSERT INTO alarms (alarm_id, scope_key, fire_at_ms, scheduled_at_ms, claimed_at_ms, note, status, creator_id, repeat_rule, created_ms) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+        `INSERT INTO alarms (alarm_id, scope_key, fire_at_ms, scheduled_at_ms, claimed_at_ms, note, task_prompt, source_msg_id, status, creator_id, repeat_rule, created_ms) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         alarm.alarm_id,
@@ -952,6 +1018,8 @@ export class RuntimeDB {
         alarm.fire_at_ms,
         scheduledMs,
         alarm.note,
+        alarm.task_prompt ?? "",
+        alarm.source_msg_id ?? "",
         alarm.status,
         alarm.creator_id ?? "",
         alarm.repeat_rule ?? "",
@@ -973,7 +1041,7 @@ export class RuntimeDB {
   updatePendingAlarm(
     alarmId: string,
     scopeKey: string,
-    patch: { fire_at_ms?: number; note?: string; repeat_rule?: string },
+    patch: { fire_at_ms?: number; note?: string; task_prompt?: string; repeat_rule?: string },
   ): boolean {
     const cur = this.getAlarmById(alarmId, scopeKey);
     if (!cur || cur.status !== "pending") return false;
@@ -983,12 +1051,14 @@ export class RuntimeDB {
         ? patch.fire_at_ms
         : (cur.scheduled_at_ms && cur.scheduled_at_ms > 0 ? cur.scheduled_at_ms : cur.fire_at_ms);
     const nextNote = patch.note ?? cur.note;
+    const nextTaskPrompt =
+      patch.task_prompt !== undefined ? patch.task_prompt : (cur.task_prompt ?? "");
     const nextRule = patch.repeat_rule !== undefined ? patch.repeat_rule : (cur.repeat_rule ?? "");
     const res = this.db
       .prepare(
-        `UPDATE alarms SET fire_at_ms = ?, scheduled_at_ms = ?, claimed_at_ms = 0, note = ?, repeat_rule = ?, retry_count = 0 WHERE alarm_id = ? AND scope_key = ? AND status = 'pending'`,
+        `UPDATE alarms SET fire_at_ms = ?, scheduled_at_ms = ?, claimed_at_ms = 0, note = ?, task_prompt = ?, repeat_rule = ?, retry_count = 0 WHERE alarm_id = ? AND scope_key = ? AND status = 'pending'`,
       )
-      .run(nextFire, nextScheduled, nextNote, nextRule, alarmId, scopeKey);
+      .run(nextFire, nextScheduled, nextNote, nextTaskPrompt, nextRule, alarmId, scopeKey);
     return Number(res.changes ?? 0) > 0;
   }
 

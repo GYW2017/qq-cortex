@@ -2320,8 +2320,10 @@ async function loadStickers() {
   );
 
   state.stickerTotalPages = Math.max(1, Math.ceil(d.filteredTotal / d.pageSize));
+  const scopedCnt = d.summary.totalScoped ?? 0;
+  const favCnt = d.summary.totalFavorite ?? 0;
   document.getElementById("lblStickerSummary").textContent =
-    `筛选结果 ${d.filteredTotal} 张（总库 ${d.summary.totalAll} / 安全 ${d.summary.totalSafe} / 限制级 ${d.summary.totalNsfw}）`;
+    `筛选 ${d.filteredTotal} 张（总库 ${d.summary.totalAll} / ⭐收藏 ${favCnt} / 🔒群专属 ${scopedCnt} / 限制级 ${d.summary.totalNsfw}）`;
   document.getElementById("lblStickerPage").textContent =
     `${d.page} / ${state.stickerTotalPages}`;
 
@@ -2338,7 +2340,15 @@ async function loadStickers() {
 
     const tags = document.createElement("div");
     tags.className = "sticker-tags";
-    tags.textContent = `${s.is_nsfw ? "🔞 " : ""}${s.emotion_tags || s.content_tags || s.md5.slice(0, 8)}`;
+    const badges = [
+      s.enabled === 0 ? "🚫" : "",
+      s.is_favorite ? "⭐" : "",
+      s.source_scope && s.source_scope !== "global" ? "🔒" : "",
+      s.is_nsfw ? "🔞" : "",
+    ]
+      .filter(Boolean)
+      .join("");
+    tags.textContent = `${badges ? badges + " " : ""}${s.emotion_tags || s.content_tags || s.md5.slice(0, 8)}`;
 
     card.append(img, tags);
     card.addEventListener("click", () => inspectSticker(s));
@@ -2352,11 +2362,24 @@ function inspectSticker(s) {
   document.getElementById("stickerInspectorBody").classList.remove("hidden");
   document.getElementById("imgStickerLarge").src =
     `/api/webui/stickers/image/${s.md5}?csrf=${encodeURIComponent(CSRF_TOKEN)}`;
+  const scopeDesc =
+    !s.source_scope || s.source_scope === "global"
+      ? "🌐 全局通用"
+      : `🔒 仅限来源会话 (${s.source_scope})`;
   document.getElementById("lblStickerMd5").textContent =
-    `MD5: ${s.md5} | 累计发送: ${s.use_count} 次`;
+    `MD5: ${s.md5} | 发送: ${s.use_count} 次 | ${scopeDesc}`;
   document.getElementById("inpStkEmotion").value = s.emotion_tags || "";
   document.getElementById("txtStkContent").value = s.content_tags || "";
   document.getElementById("chkStkNsfw").checked = Boolean(s.is_nsfw);
+  document.getElementById("chkStkFavorite").checked = Boolean(s.is_favorite);
+  document.getElementById("chkStkEnabled").checked = s.enabled !== 0;
+  const isGlobal = !s.source_scope || s.source_scope === "global";
+  const chkGlobal = document.getElementById("chkStkGlobal");
+  chkGlobal.checked = isGlobal;
+  chkGlobal.disabled = isGlobal;
+  document.getElementById("lblStkScopeHint").textContent = isGlobal
+    ? "🌐 当前为全局共享表情包（所有会话可用）"
+    : `🌐 升级为全局共享（当前仅限 ${s.source_scope} 可用）`;
 }
 
 document.getElementById("btnStickerSearch").addEventListener("click", () => {
@@ -2393,15 +2416,22 @@ document.getElementById("btnStickerNext").addEventListener("click", () => {
 document.getElementById("btnSaveSticker").addEventListener("click", async () => {
   if (!state.selectedSticker) return;
   try {
-    await api(`/api/webui/stickers/${state.selectedSticker.md5}`, {
+    const res = await api(`/api/webui/stickers/${state.selectedSticker.md5}`, {
       method: "PUT",
       body: JSON.stringify({
         emotion_tags: document.getElementById("inpStkEmotion").value,
         content_tags: document.getElementById("txtStkContent").value,
         is_nsfw: document.getElementById("chkStkNsfw").checked,
+        is_favorite: document.getElementById("chkStkFavorite").checked,
+        enabled: document.getElementById("chkStkEnabled").checked,
+        is_global: document.getElementById("chkStkGlobal").checked,
+        source_scope: state.selectedSticker.source_scope,
       }),
     });
-    toast("表情包标签已更新");
+    if (res?.sticker) {
+      inspectSticker(res.sticker);
+    }
+    toast("表情包设置与标签已更新");
     await loadStickers();
   } catch (err) {
     toast(err.message, true);

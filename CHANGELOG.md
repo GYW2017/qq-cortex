@@ -2,6 +2,18 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.12.0] - 2026-12-26
+
+### Added & Hardened
+- **Per-Group Scoped Stickers, Recall Withdrawal, Vision/Privacy Gate & Mood-Synonym Anti-Repeat Matching (`src/qq/sticker-matcher.ts` / `RuntimeDB` / `QqMcpService` / WebUI)**:
+  - Extended `stickers` with online-migrated `source_scope`, `source_msg_id`, `is_favorite`, and `enabled` columns (preserving all existing and manually curated stickers as `'global'`): group auto-collections (`qq_collect_sticker`) now default strictly to `group:<gid>` (preventing insider group memes from leaking to other groups or private chats, with a one-click `global` promotion / `⭐` favorite / `🚫` enable toggle in WebUI), while private chats and nested forward images are barred from auto-collection.
+  - Added true vision-inspection gating (`inspectedImagePaths`) plus non-sticker/privacy tag filtering (rejecting chat screenshots, QR codes, selfies, IDs, and phone numbers), and wired atomic recall withdrawal in `RuntimeDB.markMessageRecalled` so recalling a source message immediately removes its auto-collected group sticker and unlinks unreferenced disk files.
+  - Upgraded `qq_send_sticker` with 16 Chinese mood-synonym clusters, CJK 2-char bigram recall, `1.85x` favorite & `1.25x` local-group affinity weighting, and per-scope recent-3 `0.1x` anti-repeat diversity scoring.
+- **Enhanced `qq_fetch_history`: Beijing Time Windows, Anti-Spoofed `sender_qq='quoted'`, CJK Bigram Fuzzy Recall & Hit-Centered Excerpts (`src/qq/history-query-helper.ts` / `QqMcpService`)**:
+  - Added `from_time` / `to_time` Beijing (`UTC+8`) wall-clock range filtering (`"HH:mm"` anchored to the trigger message's Beijing date or `"YYYY-MM-DD HH:mm"`), semantic `sender_qq` selectors (`"me"`, `"bot"`, and `"quoted"` resolved strictly from authoritative protocol reply edges rather than spoofable message text), CJK bigram fuzzy fallback ranking, and hit-centered code-point-safe excerpt slicing for long messages.
+- **Frozen Alarm Execution Prompts & Trigger-Message Recall Auto-Cancellation (`LifeMcpService` / `RuntimeDB` / `TurnQueue`)**:
+  - Added optional `task_prompt` and `source_msg_id` to `alarms`: separates the concise user-facing `note` from independent background/execution instructions (`task_prompt`) so time-only `life_update_alarm` reschedules never lose task details, injects the frozen instructions on alarm wake even after session rotations, and automatically cancels & scrubs unfired alarms if their originating chat message is recalled.
+
 ## [2.11.0] - 2026-12-25
 
 ### Added & Fixed

@@ -686,8 +686,11 @@
             <input type="text" id="inpStickerSearch" class="input input-sm" style="width:220px" placeholder="搜情绪 / 画面描述 / MD5..." />
             <select id="selStickerFilter" class="input input-sm">
               <option value="all">全部表情包</option>
+              <option value="fav">⭐ 收藏偏好表情</option>
+              <option value="scoped">🔒 群内专属收集 (非全局)</option>
               <option value="safe">全年龄安全 (is_nsfw=0)</option>
               <option value="nsfw">限制级/未审 (禁黄群自动过滤)</option>
+              <option value="disabled">🚫 已停用表情</option>
             </select>
             <select id="selStickerSort" class="input input-sm">
               <option value="popular">按使用次数排序</option>
@@ -721,6 +724,18 @@
                 <textarea id="txtStkContent" class="input mt-4" rows="3"></textarea>
               </label>
               <label class="checkbox-row mt-12">
+                <input type="checkbox" id="chkStkFavorite" />
+                <span>⭐ 设为收藏偏好（选图命中权重翻倍）</span>
+              </label>
+              <label class="checkbox-row mt-8">
+                <input type="checkbox" id="chkStkGlobal" />
+                <span id="lblStkScopeHint">🌐 允许全局所有会话使用</span>
+              </label>
+              <label class="checkbox-row mt-8">
+                <input type="checkbox" id="chkStkEnabled" checked />
+                <span>启用该表情包（取消勾选则暂停主动发送，保留原图）</span>
+              </label>
+              <label class="checkbox-row mt-8">
                 <input type="checkbox" id="chkStkNsfw" />
                 <span>标记为限制级 (`is_nsfw=1`，在禁 NSFW 群自动过滤)</span>
               </label>

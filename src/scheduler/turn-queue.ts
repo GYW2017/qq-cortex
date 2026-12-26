@@ -2096,6 +2096,10 @@ export class TurnQueue {
           const repeatPrefix = repeatRule ? `[周期闹钟 · ${formatAlarmRepeatLabel(repeatRule)}] ` : "";
           const creatorSuffix =
             isGroup && alarm.creator_id ? `（设定人 QQ: ${alarm.creator_id}）` : "";
+          const frozenPromptBlock =
+            alarm.task_prompt && alarm.task_prompt.trim()
+              ? `\n【创建时冻结的独立执行指令（即使原群聊已翻篇也请严格按此背景与要求独立完成履约）】\n${alarm.task_prompt.trim()}`
+              : "";
           const prompt = this.buildWakePrompt({
             scopeKey: alarm.scope_key,
             isGroup,
@@ -2106,7 +2110,7 @@ export class TurnQueue {
             targetIsPeerBot: false,
             newMsgIds: new Set(),
             lastSenderId: alarm.creator_id || "",
-            alarmNote: `${repeatPrefix}${alarm.note}${creatorSuffix}`,
+            alarmNote: `${repeatPrefix}${alarm.note}${creatorSuffix}${frozenPromptBlock}`,
           });
           const turnId = `almturn_${alarm.alarm_id}_${Date.now()}_${crypto.randomBytes(2).toString("hex")}`;
           turnAuth = {

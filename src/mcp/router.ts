@@ -298,13 +298,14 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "qq_collect_sticker",
-    description: "将当前会话中你刚刚用 read_file 看过且觉得特别好玩有梗的图片收入自己的表情包库。",
+    description:
+      "【仅限群聊可用】将当前群聊中你刚刚亲自查看过画面、且确实适合独立接梗的表情包图片收入本群专属表情包库（自动收集的表情包默认仅在当前群可用，绝不跨群串台，原消息若被撤回会自动同步销毁；严禁收藏聊天截图、二维码、自拍、证件或含隐私信息的图片）。",
     inputSchema: {
       type: "object",
       properties: {
-        media_id: { type: "string", description: "已物化并查看过的媒体 id" },
-        emotion_tags: { type: "string", description: "情绪标签（逗号分隔，如 '得意,调侃'）" },
-        content_tags: { type: "string", description: "画面内容描述（如 '白毛龙叉腰坏笑'）" },
+        media_id: { type: "string", description: "已物化并亲自看过画面的群聊图片媒体 id" },
+        emotion_tags: { type: "string", description: "具体情绪与适用场景标签（逗号分隔，如 '得意,调侃'、'无语,扶额'）" },
+        content_tags: { type: "string", description: "画面主体内容描述（如 '白毛龙叉腰坏笑'）" },
         is_nsfw: { type: "boolean", description: "是否包含擦边或限制级画面（默认 false）" },
       },
       required: ["media_id", "emotion_tags", "content_tags"],
@@ -313,7 +314,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_fetch_history",
     description:
-      "通过 SnowLuma API 与本地库按需拉取更早的未撤回双向漫游聊天记录（支持多页向前深翻 before_msg_id、按时间窗 hours、关键词 keyword 或发言人 sender_qq 检索，自动补齐机器人离线期间的历史消息）。默认严格锁定在当前群或当前私聊；仅在配置的主人 (owner_qq) 私聊中额外支持传 list_sessions=true 列举全部群/好友会话，或传 target_group / target_user 跨会话调阅指定群聊或好友的漫游记录。",
+      "通过 SnowLuma API 与本地库按需拉取更早的未撤回双向漫游聊天记录（支持多页向前深翻 before_msg_id、北京时间区间 from_time / to_time、相对时间窗 hours、关键词 keyword［支持中文模糊分词召回与长消息命中居中截取］或发言人 sender_qq［支持数字 QQ 号、'me' 提问者本人、'bot' 机器人自身、'quoted' 真实被引用发言人］检索，自动补齐离线期间历史消息）。默认严格锁定在当前群或当前私聊；仅在配置的主人 (owner_qq) 私聊中额外支持传 list_sessions=true 列举全部群/好友会话，或传 target_group / target_user 跨会话调阅。",
     inputSchema: {
       type: "object",
       properties: {
@@ -337,13 +338,21 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
           type: "number",
           description: "可选：仅查看最近多少小时内的记录（0.5~720）",
         },
+        from_time: {
+          type: "string",
+          description: "可选：按北京时间起始时刻精确筛选（支持当天时刻如 '08:00' 或跨日完整日期如 '2026-12-26 08:00'，包含起点）",
+        },
+        to_time: {
+          type: "string",
+          description: "可选：按北京时间截止时刻精确筛选（支持当天时刻如 '09:30' 或完整日期如 '2026-12-26 09:30'，不包含终点）",
+        },
         keyword: {
           type: "string",
-          description: "可选：按关键词过滤聊天内容（多个词用空格分隔）",
+          description: "可选：按主题或关键词过滤聊天内容（支持多词空格分隔与中文双字模糊召回，长消息自动截取命中上下文）",
         },
         sender_qq: {
           type: "string",
-          description: "可选：仅筛选指定发言人 QQ 号的消息",
+          description: "可选：筛选指定发言人，支持填纯数字 QQ 号、'me'（提问者本人）、'bot'（机器人自己）或 'quoted'（提问消息真实引用的那位发言人）",
         },
         list_sessions: {
           type: "boolean",
@@ -602,14 +611,20 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
           type: "integer",
           description: "可选：repeat='interval' 时必填，每隔多少分钟触发一次（15~10080）",
         },
-        note: { type: "string", description: "到期时的提醒事项或待执行任务说明" },
+        note: { type: "string", description: "用户可见的简短提醒事项标题（最多 300 字）" },
+        task_prompt: {
+          type: "string",
+          description:
+            "可选：当到点需要你独立执行具体任务（如到点联网查询实时比分/资讯/汇率并按约定格式汇报）时，在此冻结写入完整背景、目标与输出要求（最多 1200 字，后续仅修改时间时系统自动保留此指令不丢失；普通纯文字提醒无需填写）",
+        },
       },
       required: ["note"],
     },
   },
   {
     name: "life_update_alarm",
-    description: "修改当前会话下已存在的待触发闹钟（可单独修改触发时间、重复周期或提醒内容 note，无需先取消再重建；群聊中仅创建者本人或主人可修改）。",
+    description:
+      "修改当前会话下已存在的待触发闹钟（可单独修改触发时间、重复周期、简短标题 note 或独立任务指令 task_prompt，仅改时间时自动保留原冻结的 task_prompt；群聊中仅创建者本人或主人可修改）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -631,7 +646,11 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
           type: "integer",
           description: "可选：repeat='interval' 时的间隔分钟数 (15~10080)",
         },
-        note: { type: "string", description: "可选：修改后的提醒事项说明" },
+        note: { type: "string", description: "可选：修改后的简短提醒事项标题" },
+        task_prompt: {
+          type: "string",
+          description: "可选：更新到点独立执行的详细指令（仅改时间时不传此项即可保留原指令）",
+        },
       },
       required: ["alarm_id"],
     },
