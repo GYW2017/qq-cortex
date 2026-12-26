@@ -2,6 +2,19 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.13.0] - 2026-12-26
+
+### Added & Hardened
+- **Public Reference Image Safe Re-Encoding Wash & Subagent `ImagePaths` Truth Audit (`src/drawing/public-reference-image.ts` / `PreToolGuard` / `HeavyTaskManager`)**:
+  - Added worker-only `qq_fetch_reference_image` (`procGen` prefix `hvpg_`, `0` token overhead in main chat and untouched `Codex` schema): validates public HTTP(S) image links on standard ports `80/443`, blocks loopback/RFC1918/CGNAT/link-local hosts, DNS rebinding, signed query tokens (`token`/`rkey`/`sig`/`x-amz-*`), and leaked host credentials, then re-encodes frame 1 via `ffmpeg` / Pillow into a metadata-stripped `<= 2048px` RGBA PNG inside `agent-home/media_cache/<safeScope>/webref_*.png`.
+  - Upgraded `PreToolGuard` to parse both array and JSON-stringified `ImagePaths`, actively block blind `generate_image` rework attempts (`isDrawReworkTurn`) that omit already-prepared reference images, and added `auditReferenceImageInputs` to verify from `heavy-worker` and nested `image-generator` subagent `transcript.jsonl` logs whether expected reference files were actually submitted (`passed | partial | missing | unknown`), appending a transparent notice if a drawing omitted prepared references.
+- **Image Tail-Magic Stream Completeness Guard & Multi-Round Rework Superseded-Draft Pruning (`verifyImageStreamCompleteness` / `HeavyTaskManager`)**:
+  - Added `verifyImageStreamCompleteness` enforcing PNG chunk-chain `IEND` termination, JPEG `0xFFD9` EOI tail magic, WebP `RIFF` declared-size completeness, and GIF `0x3B` trailer integrity across `qq_send_image`, `qq_inspect_draft_image`, draft staging, and `HeavyTaskManager.stageTaskImages` (automatically skipping newer truncated half-written files in favor of complete artifacts).
+  - Added `resolveAndPruneReworkMediaIds` on `HeavyTaskManager`: preserves all original user reference sheets (`img_*` / `avt_*`) across `resume_task_id` rework chains while automatically pruning superseded older bot-generated drafts (`gen_*`) down to the single newest revision so multi-round reworks do not overflow `generate_image`'s 3-image cap.
+- **QQ Voice SILK Packet-Boundary Pre-Validation, Clean WAV Rebuild & Near-Silence Anti-Hallucination Hint (`src/qq/voice-transcriber.ts` / `scripts/voice-worker.mjs` / `MediaResolver`)**:
+  - Added `normalizeAndValidateSilkPackets` and `validateAndExtractPcm16Wav` to pre-scan 16-bit SILK packet boundaries, reject truncated packets or `> 8 MiB` decompression bombs before WASM memory allocation, cap builtin worker V8 heap (`--max-old-space-size=128`), and rebuild clean 44-byte RIFF/WAVE headers stripping extraneous metadata chunks.
+  - Added `analyzePcm16AudioSignal` (`NEAR_SILENCE_MAX_PCM16_PEAK = 3` out of `32768` for QQ SILK codec silence floor): short-circuits unnecessary neural ASR inference on empty/muted voice bars and injects `[音频波形实测提示：...PCM16 最大振幅峰值仅 X/32768...请勿猜测或脑补人声台词]` in `qq_prepare_media`.
+
 ## [2.12.1] - 2026-12-26
 
 ### Fixed & Hardened

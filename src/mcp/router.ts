@@ -1093,6 +1093,24 @@ const BROWSER_WORKER_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
 ];
 
+const HEAVY_WORKER_EXTRA_TOOL_DEFINITIONS: McpToolDefinition[] = [
+  {
+    name: "qq_fetch_reference_image",
+    description:
+      "【仅限后台重活/精修画师分身专用】当用户要求绘制特定角色、游戏立绘或新番形象且未附带参考图时，传入从公网检索到的公开 HTTP(S) 图片直链，由宿主进行防 SSRF 校验并强制单帧重编码清洗为无元数据的安全本地 PNG（<=2048px）存入当前会话缓存，供后续查看与传入生图器。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "公开可访问的公网 HTTP(S) 图片直链（禁止内网地址与带个人鉴权 token/rkey/sig 的链接）",
+        },
+      },
+      required: ["url"],
+    },
+  },
+];
+
 export class DaemonMcpRouter {
   private readonly qqMcp: QqMcpService;
   private readonly memoryMcp: MemoryMcpService;
@@ -1123,7 +1141,11 @@ export class DaemonMcpRouter {
   hasRegisteredTool(toolName: string): boolean {
     const clean = String(toolName ?? "").trim();
     if (!clean) return false;
-    const all = [...this.getAllRegisteredTools(), ...BROWSER_WORKER_TOOL_DEFINITIONS];
+    const all = [
+      ...this.getAllRegisteredTools(),
+      ...BROWSER_WORKER_TOOL_DEFINITIONS,
+      ...HEAVY_WORKER_EXTRA_TOOL_DEFINITIONS,
+    ];
     return all.some(
       (t) => clean === t.name || clean.endsWith(`_${t.name}`) || clean.endsWith(`:${t.name}`),
     );
@@ -1132,6 +1154,16 @@ export class DaemonMcpRouter {
   /** 仅向后台独立 `browser-player` 分身 (`procGen` 前缀 `bgpg_`) 暴露的最小权限无头浏览器工具集（主对话 0 Token 膨胀） */
   getBrowserWorkerTools(): McpToolDefinition[] {
     return BROWSER_WORKER_TOOL_DEFINITIONS;
+  }
+
+  /** 仅向后台重活/精修画师分身 (`procGen` 前缀 `hvpg_`) 暴露的工具集（叠加公网参考图安全洗图工具，主对话 0 Token 膨胀） */
+  getHeavyWorkerTools(scopeKey?: string): McpToolDefinition[] {
+    const base = this.getTools(scopeKey);
+    const cfg = this.qqMcp?.currentConfig;
+    const extra = cfg
+      ? HEAVY_WORKER_EXTRA_TOOL_DEFINITIONS.filter((t) => evaluateToolPolicy(cfg, scopeKey, t.name).allowed)
+      : HEAVY_WORKER_EXTRA_TOOL_DEFINITIONS;
+    return [...base, ...extra];
   }
 
   getTools(scopeKey?: string): McpToolDefinition[] {
@@ -1179,6 +1211,12 @@ export class DaemonMcpRouter {
       return {
         isError: true,
         text: "安全隔离拦截：browser_open / browser_act / browser_snapshot 仅对后台网页分身进程开放，主会话请调用 qq_browser_game",
+      };
+    }
+    if (bareToolName === "qq_fetch_reference_image" && !turn.isHeavyBackgroundWorker) {
+      return {
+        isError: true,
+        text: "安全隔离拦截：qq_fetch_reference_image 仅对后台重活/精修画师分身进程开放，主会话请通过 qq_dispatch_task 派后台分身处理",
       };
     }
     const policyEval = evaluateToolPolicy(this.qqMcp?.currentConfig, turn.scopeKey, toolName);
@@ -1259,6 +1297,13 @@ export class DaemonMcpRouter {
         const r = await this.qqMcp.inspectDraftImage(
           turn,
           rawArgs as Parameters<QqMcpService["inspectDraftImage"]>[1],
+        );
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_fetch_reference_image": {
+        const r = await this.qqMcp.fetchReferenceImage(
+          turn,
+          rawArgs as Parameters<QqMcpService["fetchReferenceImage"]>[1],
         );
         return { isError: !r.ok, text: r.text };
       }

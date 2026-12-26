@@ -6,7 +6,14 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { HeavyTaskLedgerStatus, RuntimeDB } from "../db.ts";
-import { detectValidImageBufferExt } from "../drawing/image-provider.ts";
+import {
+  detectValidImageBufferExt,
+  verifyImageStreamCompleteness,
+} from "../drawing/image-provider.ts";
+import {
+  auditReferenceImageInputs,
+  type ReferenceInputAuditResult,
+} from "../drawing/public-reference-image.ts";
 import { redactInternalCredentials } from "../guard/outbound-guard.ts";
 import {
   evaluateSmartDrawPolicy,
@@ -29,6 +36,7 @@ export interface HeavyTaskCallbackPayload {
   status: "completed" | "failed" | "timed_out";
   reportText: string;
   stagedImagePaths: string[];
+  referenceCheck?: ReferenceInputAuditResult["status"];
   failedTools?: string[];
   durationMs: number;
   toolStepCount: number;
@@ -45,6 +53,7 @@ export interface CompletedHeavyTaskRecord {
   status: "completed" | "timed_out";
   reportSnippet: string;
   stagedImagePaths: string[];
+  referenceCheck?: ReferenceInputAuditResult["status"];
   explicitBuiltinDraw?: boolean;
   unlockedBuiltinFallback?: boolean;
   finishedAtMs: number;
@@ -96,6 +105,7 @@ interface ManagedHeavyTask {
   triggeredByHumanAt: boolean;
   taskBrief: string;
   mediaIds: string[];
+  prunedSupersededGenIds?: string[];
   createdAtMs: number;
   startedAtMs: number;
   status: "queued" | "running";
@@ -156,8 +166,9 @@ tools:
    - **深度查资料 / 实时搜 X**：灵活组合 \`qq_search_x\`（查 X 最新推文/额度重置/官号动态）与 \`search_web\`（查网页百科/攻略数据），附带核实过的关键时间与来源链接。
    - **私聊复杂文件改写**：调 \`qq_prepare_file\` + \`sandbox_run_script\` 生成修改后的新文件，校验无误后在最终报告里明确写出**生成文件的完整本地路径**与修改摘要，供主会话调 \`qq_send_private_file\` 发还。
    - **生图 / 改图 / GIF 动图制作（智能画师五步闭环，严禁闭眼盲发）**：
-     1. **按难度选通道 & 先出草稿**：
-        - 当任务单标注“本任务已直接解锁内置 generate_image（大香蕉接口）”（多图异构融合、左右不对称特征、含指定文字数字、返工纠偏）时，**直接调用 \`generate_image\`**（硬上限 \`ImagePaths\` 最多只允许传 **3 张**参考图，若提供 ≥4 张请先精选最核心的 3 张；若被前置钩子拦截则原样汇报拦截原因，严禁写超长复杂像素手绘五官脚本卡单步超时）。
+     1. **按难度选通道、公网考据洗图 & 先出草稿**：
+        - 若对方点名绘制特定新番角色/冷门立绘/装备但未附带参考图，严禁纯凭印象瞎猜外形：先用 \`search_web\` 找公开图片直链，再调 \`qq_fetch_reference_image(url="https://...")\` 由宿主安全重编码清洗为本地无元数据 PNG，用 \`read_file\` 看清细节并作为参考图传入生图器！
+        - 当任务单标注“本任务已直接解锁内置 generate_image（大香蕉接口）”（多图异构融合、左右不对称特征、含指定文字数字、返工纠偏）时，**直接调用 \`generate_image\`**（硬上限 \`ImagePaths\` 最多只允许传 **3 张**参考图，务必把已准备好的核心参考图路径传入 \`ImagePaths\`；若提供 ≥4 张请精选最核心的 3 张；若被前置钩子拦截则原样汇报拦截原因，严禁写超长复杂像素手绘五官脚本卡单步超时）。
         - 常规单图简单改图/文生图调 \`qq_draw_fallback\` 时，凡带参考图或细节约束一律传 \`save_only=true\` 先出 \`img_draft_xxx\` 草稿验货，绝不把未经核验的半成品盲发出去！
      2. **3D 视角预判与反“粉红大象”提示词纪律**：
         - **先判朝向再定左右**：读角色设定参考图时，先分辨是正脸还是 **3/4 侧脸（注意远侧角/耳是否被头颅遮挡）**；生图提示词严禁裸写含糊的 left/right，必须统一换算为 **\`viewer's left\`（画面左侧） / \`viewer's right\`（画面右侧）**！头顶龙角/兽角必须锚定 **\`rooted on the top-back skull crown deep inside the hair/mane\`**，严禁出现 \`forehead\`（脑门/额头），否则必把角吸到眉心变独角兽！
@@ -730,6 +741,74 @@ export class HeavyTaskManager {
     return cancelled;
   }
 
+  /**
+   * 连续改绘参考图链自动去重与废稿剔除（吸收自 `qq-companion` `supersededImage`）：
+   * 1. 若通过 `resume_task_id` 续接改图且调用方仅传入了待修的新成图 (`gen_*`)，自动继承前序记录中的群友原始参考图（非 `gen_*`）；
+   * 2. 当列表中同时携带 >=2 张本会话历史自绘成图 (`gen_*`)，且任务并非要求“对比/合并多版”，自动仅保留最新的一版 `gen_*` 供精修，
+   *    剔除已被取代的早期失败旧草稿，防止原图 + 多版废稿超过内置大香蕉 `ImagePaths <= 3` 的硬上限。
+   */
+  private resolveAndPruneReworkMediaIds(
+    scopeKey: string,
+    combinedBrief: string,
+    explicitMediaIds: readonly string[],
+    resumedMediaIds?: readonly string[],
+  ): { mediaIds: string[]; prunedSupersededGenIds: string[] } {
+    const baseList: string[] = [];
+    const addUnique = (id: string) => {
+      const clean = id.trim();
+      if (clean && !baseList.includes(clean)) baseList.push(clean);
+    };
+
+    if (explicitMediaIds.length > 0) {
+      const onlyGenPassed = explicitMediaIds.every((m) => m.startsWith("gen_"));
+      if (onlyGenPassed && Array.isArray(resumedMediaIds) && resumedMediaIds.length > 0) {
+        for (const oldMid of resumedMediaIds) {
+          if (!oldMid.startsWith("gen_")) addUnique(oldMid);
+        }
+      }
+      for (const m of explicitMediaIds) addUnique(m);
+    } else if (Array.isArray(resumedMediaIds)) {
+      for (const m of resumedMediaIds) addUnique(m);
+    }
+
+    const wantsMultiVersionCompare =
+      /(?:对比|比较|两版|两个版本|哪一?版|第[一1]版.{0,12}第[二2]版|合在一起|拼在一起|融合两张生成)/i.test(
+        combinedBrief,
+      );
+    const genEntries: Array<{ id: string; order: number; createdMs: number }> = [];
+    for (let i = 0; i < baseList.length; i++) {
+      const mid = baseList[i]!;
+      if (!mid.startsWith("gen_")) continue;
+      const row =
+        typeof this.db?.getGeneratedImageById === "function"
+          ? this.db.getGeneratedImageById(mid)
+          : undefined;
+      if (row && row.scope_key !== scopeKey) continue;
+      genEntries.push({
+        id: mid,
+        order: i,
+        createdMs: row?.created_ms ?? 0,
+      });
+    }
+
+    if (genEntries.length < 2 || wantsMultiVersionCompare) {
+      return { mediaIds: baseList.slice(0, 8), prunedSupersededGenIds: [] };
+    }
+
+    const sortedGens = [...genEntries].sort((a, b) =>
+      a.createdMs !== b.createdMs ? a.createdMs - b.createdMs : a.order - b.order,
+    );
+    const latestGenId = sortedGens[sortedGens.length - 1]!.id;
+    const prunedSet = new Set(
+      sortedGens.slice(0, -1).map((g) => g.id),
+    );
+    const filtered = baseList.filter((id) => !prunedSet.has(id) || id === latestGenId);
+    return {
+      mediaIds: filtered.slice(0, 8),
+      prunedSupersededGenIds: [...prunedSet],
+    };
+  }
+
   validateDispatchFromMainTurn(
     turn: ActiveTurnAuth,
     args: HeavyTaskDispatchArgs,
@@ -856,9 +935,13 @@ export class HeavyTaskManager {
     const explicitMediaIds = Array.isArray(args.media_ids)
       ? args.media_ids.map((m) => String(m ?? "").trim()).filter(Boolean).slice(0, 8)
       : [];
-    const rawMediaIds =
-      explicitMediaIds.length > 0 ? explicitMediaIds : resumedRecord ? [...resumedRecord.mediaIds] : [];
     const contextHint = String(args.context_hint ?? "").trim().slice(0, 1200);
+    const { mediaIds: rawMediaIds, prunedSupersededGenIds } = this.resolveAndPruneReworkMediaIds(
+      turn.scopeKey,
+      `${brief}\n${contextHint}`,
+      explicitMediaIds,
+      resumedRecord?.mediaIds,
+    );
 
     const taskId = `task_${crypto.randomBytes(3).toString("hex")}`;
     const procGen = `hvpg_${crypto.randomBytes(8).toString("hex")}`;
@@ -940,6 +1023,7 @@ export class HeavyTaskManager {
       triggeredByHumanAt: turn.triggeredByHumanAt,
       taskBrief: brief,
       mediaIds: rawMediaIds,
+      ...(prunedSupersededGenIds.length > 0 ? { prunedSupersededGenIds } : {}),
       createdAtMs: Date.now(),
       startedAtMs: 0,
       status: "queued",
@@ -1153,6 +1237,9 @@ export class HeavyTaskManager {
       task.mediaIds.length > 0
         ? `- 关联会话媒体/文件 ID: ${task.mediaIds.join(", ")}（看图/听音请先调 qq_prepare_media，私聊文件请调 qq_prepare_file）`
         : "",
+      task.prunedSupersededGenIds && task.prunedSupersededGenIds.length > 0
+        ? `- 连续改绘参考链自动精简: 已保留原始参考图与最新一版待修成图，自动剔除已被取代的旧版草稿 (${task.prunedSupersededGenIds.join(", ")})，避免挤占 generate_image 的 3 图上限`
+        : "",
       task.turnAuth.unlockedBuiltinFallback
         ? `- 生图通道授权: 本任务已直接解锁内置 generate_image（大香蕉接口），可直接调用 generate_image（注意 ImagePaths 硬上限最多 3 张参考图，若超过 3 张请精选最关键的 3 张），无需先调 qq_draw_fallback！出图后必须先调 qq_inspect_draft_image + read_file 做 2.5x 局部放大质检（核查解剖位置与画面左右、无特征串色、文字如 502 无拼错）；若首版位置漂移或字形有误，请立即用 sandbox_run_script (Pillow) 做空间定位底图 (Visual Guide) 再喂给 generate_image 润色，100% 合格后再调 qq_send_image 提交`
         : "",
@@ -1220,6 +1307,30 @@ export class HeavyTaskManager {
 
     const effectiveConvId = res.conversationId || task.workerConvId;
     const stagedImages = this.stageTaskImages(task, effectiveConvId);
+    const brainRoots = [
+      path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
+      path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+      ...(this.extraBrainRoot ? [this.extraBrainRoot] : []),
+    ];
+    const expectedRefPaths = task.turnAuth.preparedReferencePaths ?? [];
+    const refAudit =
+      expectedRefPaths.length > 0 && (stagedImages.length > 0 || task.turnAuth.sawDrawGeneratorCall)
+        ? auditReferenceImageInputs({
+            expectedReferencePaths: expectedRefPaths,
+            runtimeSubmittedPaths: task.turnAuth.lastReferenceImagePaths,
+            sawRuntimeDrawAttempt: task.turnAuth.sawDrawGeneratorCall,
+            brainRoots,
+            conversationIds: effectiveConvId ? [effectiveConvId] : [],
+            cwd: this.agentHomeDir,
+            sinceMs: task.startedAtMs,
+          })
+        : undefined;
+    const referenceCheck = refAudit?.status;
+    const missingRefNote =
+      stagedImages.length > 0 && referenceCheck === "missing"
+        ? "\n\n[系统参考图核对注记：后台生图日志核实本次调用生图器时未将已准备的参考图传入 ImagePaths，成品仅凭文字描述绘制；向用户交付时请如实说明，勿声称已直接垫入原参考图]"
+        : "";
+
     const status: "completed" | "failed" | "timed_out" = res.timedOut
       ? "timed_out"
       : res.error && !res.responseText && stagedImages.length === 0
@@ -1248,7 +1359,7 @@ export class HeavyTaskManager {
           : stagedImages.length > 0
             ? "后台分身已完成图片生成与处理。"
             : "后台分身已完成处理，但未输出文字摘要。");
-    const reportText = redactInternalCredentials(rawReportText);
+    const reportText = redactInternalCredentials(rawReportText) + missingRefNote;
 
     if (status === "completed" || status === "timed_out") {
       this.pruneExpiredCompletedTasks();
@@ -1263,6 +1374,7 @@ export class HeavyTaskManager {
         status,
         reportSnippet: reportText.slice(0, 1500),
         stagedImagePaths: [...stagedImages],
+        ...(referenceCheck ? { referenceCheck } : {}),
         explicitBuiltinDraw: Boolean(task.turnAuth.explicitBuiltinDraw),
         unlockedBuiltinFallback: Boolean(task.turnAuth.unlockedBuiltinFallback),
         finishedAtMs: Date.now(),
@@ -1288,7 +1400,7 @@ export class HeavyTaskManager {
     this.activityBus?.push({
       kind: "system",
       scopeKey: task.scopeKey,
-      summary: `后台重活分身 #${task.taskId} 结束 (${status}, ${(res.durationMs / 1000).toFixed(1)}s, ${task.toolStepCount}步${stagedImages.length > 0 ? `, 产图${stagedImages.length}张` : ""}${failedTools.length > 0 ? `, 未恢复工具:${failedTools.join(",")}` : ""})`,
+      summary: `后台重活分身 #${task.taskId} 结束 (${status}, ${(res.durationMs / 1000).toFixed(1)}s, ${task.toolStepCount}步${stagedImages.length > 0 ? `, 产图${stagedImages.length}张` : ""}${referenceCheck ? `, 参考图核对:${referenceCheck}` : ""}${failedTools.length > 0 ? `, 未恢复工具:${failedTools.join(",")}` : ""})`,
     });
 
     this.onTaskCompleted?.({
@@ -1302,6 +1414,7 @@ export class HeavyTaskManager {
       status,
       reportText: reportText.slice(0, 4000),
       stagedImagePaths: stagedImages,
+      ...(referenceCheck ? { referenceCheck } : {}),
       ...(failedTools.length > 0 ? { failedTools } : {}),
       durationMs: res.durationMs,
       toolStepCount: task.toolStepCount,
@@ -1344,7 +1457,20 @@ export class HeavyTaskManager {
       }
       if (fallbackHits.length > 0) {
         fallbackHits.sort((a, b) => b.mtimeMs - a.mtimeMs);
-        rawFiles.push(fallbackHits[0]!.full);
+        for (const hit of fallbackHits) {
+          try {
+            const st = fs.lstatSync(hit.full);
+            if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > 20 * 1024 * 1024) {
+              continue;
+            }
+            if (verifyImageStreamCompleteness(fs.readFileSync(hit.full)).ok) {
+              rawFiles.push(hit.full);
+              break;
+            }
+          } catch {
+            /* ignore */
+          }
+        }
       }
     }
 
@@ -1358,8 +1484,9 @@ export class HeavyTaskManager {
         const st = fs.lstatSync(f);
         if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_STAGED_IMAGE_BYTES) continue;
         const buf = fs.readFileSync(f);
-        const ext = detectValidImageBufferExt(buf);
-        if (!ext) continue;
+        const completeness = verifyImageStreamCompleteness(buf);
+        if (!completeness.ok) continue;
+        const ext = completeness.ext;
         candidates.push({ file: f, buf, ext, order: i });
       } catch {
         /* ignore */

@@ -18,7 +18,7 @@
 3. **`PreInvocation` 主聊实时插话引导与撤回急停**
    - 无需 PTY 伪终端，借助工作区 `PreInvocation` 钩子在主聊轮次每次模型推理步前拉取同会话新消息并以 `injectSteps` 动态注入当前轮（分身回调与闹钟轮次严格隔离不吞消息，未消费注入自动退回调度队列防丢），遇触发消息被撤回立即优雅停轮。
 4. **主聊零阻塞的后台重活分身与网页游戏子代理**
-   - **重活分身 (`HeavyTaskManager`)**：遇到 GIF 逐帧拆解重绘合成、高清长图细读、多轮搜 X + 搜网页深查、长时段漫游历史汇总或私聊文件修改时，`qq_dispatch_task(ack_text=...)` 一步报信派单，SQLite 账本持久化排队执行，主对话继续畅聊不卡顿。
+   - **重活分身 (`HeavyTaskManager`)**：遇到 GIF 逐帧拆解重绘合成、考据生图/连续精修改图（内置公网参考图防 SSRF 重编码洗图、子代理参考图传参铁证审计、图像尾魔数截断防残图护栏及连续改绘链旧废稿自动剔除）、高清长图细读、多轮搜 X + 搜网页深查、长时段漫游历史汇总或私聊文件修改时，`qq_dispatch_task(ack_text=...)` 一步报信派单，SQLite 账本持久化排队执行，主对话继续畅聊不卡顿。
    - **网页交互与小游戏试玩分身 (`BrowserTaskManager` + `HeadlessBrowserSession`)**：内置零个人 Cookie 隔离无头 Chrome/Edge 沙箱（全请求级防内网 SSRF 与 DNS 重绑定拦截），支持群友发来的公网网页 Demo 上手点击/拖拽实机评测与合作指挥网页小游戏，后台标签页跨步保活并自动截取 `1280x800` 高清实况图引用回传。
 5. **热聊零停顿双缓冲睡眠记忆蒸馏与两段式证据防幻觉 (`SleepRunner`)**
    - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing,diary/<gid>}` 与 `memory/private/<qq>/notes.md`），群聊间按群分桶隔离、群聊与非主人私聊在代码层 100% 物理隔离；人物印象卡支持**本人逐字原话证据核验**、**两段式回复偏好晋升（明确要求即刻生效，隐式习惯需跨 2 条独立消息佐证才转正）**、**长期特征与 7 天自动衰减近期话题分层**以及**消息撤回联动记忆回滚/降级**。
@@ -52,7 +52,7 @@ flowchart LR
    - **可选组件**：
      - 本地注意力门控：`llama-server` + `Qwen3.5-4B-Q4_K_M.gguf`（监听 `127.0.0.1:18791`）
      - Python 3（带 `Pillow`、可选 `av` [`PyAV`] 等库，供 `sandbox_run_script` 图像处理、视频精准抠帧截图画圈标注与 GIF 合成使用）
-     - 本机离线中文语音识别（可选执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-voice.ps1` 安装至 `data/voice/`，基于 `silk-wasm` + `sherpa-onnx-node` `Paraformer-zh-small`，为 `agy` 提供离线转写参考并为 `codex` 后端解锁 QQ 语音条理解）与可选本机/OpenAI 兼容 TTS 语音回复（在 `[tts]` 中开启后自动挂载 `qq_send_voice`）
+     - 本机离线中文语音识别（可选执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-voice.ps1` 安装至 `data/voice/`，基于 `silk-wasm` + `sherpa-onnx-node` `Paraformer-zh-small`，内置 SILK 帧边界防炸预检与 `PCM16 <= 3/32768` 近静音防幻听标注，为 `agy` 提供离线转写参考并为 `codex` 后端解锁 QQ 语音条理解）与可选本机/OpenAI 兼容 TTS 语音回复（在 `[tts]` 中开启后自动挂载 `qq_send_voice`）
      - 外链视频二级兜底组件 `yt-dlp`（可选执行 `powershell -ExecutionPolicy Bypass -File .\scripts\setup-ytdlp.ps1` 或在 Python 环境中 `pip install yt-dlp`；X/Twitter 视频与多图默认无需此组件即可免登录直连解析，安装后可额外作为 X 二级保底并解锁 YouTube / Shorts / TikTok 短视频观看）
 
 ### 2. 安装依赖与初始化本地配置

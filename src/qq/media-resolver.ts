@@ -5,9 +5,11 @@ import path from "node:path";
 import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { MediaItemRow, RuntimeDB } from "../db.ts";
 import {
+  analyzePcm16AudioSignal,
   isValidVoiceAudioMagic,
   resolveVoiceWorkerCommand,
   transcribeLocalVoiceBytes,
+  validateAndExtractPcm16Wav,
 } from "./voice-transcriber.ts";
 import { SingleFlight } from "./single-flight.ts";
 
@@ -37,6 +39,9 @@ export interface MaterializedMediaResult {
   sizeBytes?: number;
   originalSizeBytes?: number;
   transcript?: string;
+  isNearSilence?: boolean;
+  peakAmplitude?: number;
+  audioDurationSec?: number;
   degradedMode?: "compressed_mp4" | "audio_and_keyframes" | "expired_thumb_only" | "transcript_only";
   note?: string;
   error?: string;
@@ -602,15 +607,44 @@ export class MediaResolver {
           }
           if (item.kind === "voice") {
             const trFile = path.join(cacheDir, `${item.media_id}.transcript.txt`);
+            const sigFile = path.join(cacheDir, `${item.media_id}.voice_sig.json`);
             let cachedTranscript = fs.existsSync(trFile)
               ? fs.readFileSync(trFile, "utf8").trim()
               : "";
-            if (!cachedTranscript && resolveVoiceWorkerCommand(this.configMgr.rootDir)) {
+            let sigMeta: { isNearSilence?: boolean; peakAmplitude?: number; audioDurationSec?: number } = {};
+            if (fs.existsSync(sigFile)) {
+              try {
+                sigMeta = JSON.parse(fs.readFileSync(sigFile, "utf8")) as typeof sigMeta;
+              } catch {
+                sigMeta = {};
+              }
+            } else if (baseName.endsWith(".wav")) {
+              try {
+                const wavInfo = validateAndExtractPcm16Wav(fs.readFileSync(item.local_path));
+                const sig = analyzePcm16AudioSignal(wavInfo.pcmBytes, wavInfo.sampleRate);
+                sigMeta = {
+                  isNearSilence: sig.isNearDigitalSilence,
+                  peakAmplitude: sig.maxAbsPeak,
+                  audioDurationSec: sig.durationSec,
+                };
+              } catch {
+                /* ignore */
+              }
+            }
+            if (!cachedTranscript && !sigMeta.isNearSilence && resolveVoiceWorkerCommand(this.configMgr.rootDir)) {
               const rawVoice =
                 this.probeNtqqLocalVoice(item, maxBytes) ??
                 (baseName.endsWith(".wav") ? fs.readFileSync(item.local_path) : null);
               if (rawVoice) {
                 const trRes = await transcribeLocalVoiceBytes(this.configMgr.rootDir, rawVoice);
+                if (trRes.peakAmplitude !== undefined) {
+                  sigMeta = {
+                    isNearSilence: trRes.isNearSilence,
+                    peakAmplitude: trRes.peakAmplitude,
+                    audioDurationSec: trRes.durationSec,
+                  };
+                  fs.writeFileSync(sigFile, JSON.stringify(sigMeta), "utf8");
+                }
                 if (trRes.ok && trRes.transcript) {
                   cachedTranscript = trRes.transcript;
                   fs.writeFileSync(trFile, `${cachedTranscript}\n`, "utf8");
@@ -624,6 +658,7 @@ export class MediaResolver {
               sizeBytes: st.size,
               ...(baseName.endsWith(".transcript.txt") ? { degradedMode: "transcript_only" as const } : {}),
               ...(cachedTranscript ? { transcript: cachedTranscript } : {}),
+              ...sigMeta,
             };
           }
           return {
@@ -716,6 +751,8 @@ export class MediaResolver {
       }
 
       let transcript = "";
+      let sigMeta: { isNearSilence?: boolean; peakAmplitude?: number; audioDurationSec?: number } = {};
+      const sigFile = path.join(cacheDir, `${item.media_id}.voice_sig.json`);
       const voiceWorker = resolveVoiceWorkerCommand(this.configMgr.rootDir);
       if (voiceWorker || !audioOutPath) {
         const rawSilkBuf = this.probeNtqqLocalVoice(item, maxBytes);
@@ -733,6 +770,14 @@ export class MediaResolver {
             audioMime = "audio/wav";
             audioSize = fs.statSync(trRes.wavPath).size;
           }
+          if (trRes.peakAmplitude !== undefined) {
+            sigMeta = {
+              isNearSilence: trRes.isNearSilence,
+              peakAmplitude: trRes.peakAmplitude,
+              audioDurationSec: trRes.durationSec,
+            };
+            fs.writeFileSync(sigFile, JSON.stringify(sigMeta), "utf8");
+          }
           if (trRes.ok && trRes.transcript) {
             transcript = trRes.transcript;
             fs.writeFileSync(
@@ -744,6 +789,21 @@ export class MediaResolver {
         }
       }
 
+      if (audioOutPath && sigMeta.peakAmplitude === undefined && audioOutPath.endsWith(".wav")) {
+        try {
+          const wavInfo = validateAndExtractPcm16Wav(fs.readFileSync(audioOutPath));
+          const sig = analyzePcm16AudioSignal(wavInfo.pcmBytes, wavInfo.sampleRate);
+          sigMeta = {
+            isNearSilence: sig.isNearDigitalSilence,
+            peakAmplitude: sig.maxAbsPeak,
+            audioDurationSec: sig.durationSec,
+          };
+          fs.writeFileSync(sigFile, JSON.stringify(sigMeta), "utf8");
+        } catch {
+          /* ignore */
+        }
+      }
+
       if (audioOutPath) {
         this.db.updateMediaLocalPath(item.media_id, scopeKey, audioOutPath);
         return {
@@ -752,6 +812,7 @@ export class MediaResolver {
           mimeHint: audioMime,
           sizeBytes: audioSize,
           ...(transcript ? { transcript } : {}),
+          ...sigMeta,
         };
       }
 

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { scopeToSafeDir, type AppConfig } from "../config.ts";
 import type { DrawingManager } from "../drawing/image-provider.ts";
+import { parseImagePathsToolArgument } from "../drawing/public-reference-image.ts";
 import type { FollowupImages, ViewedImage } from "../drivers/followup-images.ts";
 import { evaluateToolPolicy } from "./tool-policy.ts";
 import type { TurnTrace } from "../scheduler/turn-trace.ts";
@@ -30,6 +31,10 @@ export interface ActiveTurnAuth {
   quotaMode?: "normal" | "stepdown" | "emergency";
   lastGeneratedPrompt?: string;
   lastReferenceImagePaths?: string[];
+  /** 本轮已通过 qq_prepare_media / qq_prepare_avatar / qq_fetch_reference_image 物化就绪的参考图绝对路径 */
+  preparedReferencePaths?: string[];
+  /** 本轮是否已实际调用过生图引擎 (generate_image / qq_draw_fallback) */
+  sawDrawGeneratorCall?: boolean;
   unlockedBuiltinFallback?: boolean;
   /** 用户原话或分身任务单明确点名直接使用内置大香蕉 (generate_image) / 跳过 Grok */
   explicitBuiltinDraw?: boolean;
@@ -584,14 +589,14 @@ export class PreToolGuard {
           reason: "MCP 调用缺少目标子工具名 ToolName",
         };
       }
-      if (BROWSER_WORKER_MCP_TOOLS.has(extractBareMcpToolName(subToolName))) {
+      const bareSub = extractBareMcpToolName(subToolName);
+      if (BROWSER_WORKER_MCP_TOOLS.has(bareSub)) {
         return {
           decision: "deny",
           reason: "安全隔离拦截：browser_open / browser_act / browser_snapshot 仅限后台网页分身进程调用，主会话请调用 qq_browser_game",
         };
       }
       if (turn.isHeavyBackgroundWorker) {
-        const bareSub = extractBareMcpToolName(subToolName);
         if (HEAVY_WORKER_BLOCKED_MCP_TOOLS.has(subToolName) || HEAVY_WORKER_BLOCKED_MCP_TOOLS.has(bareSub)) {
           return {
             decision: "deny",
@@ -602,6 +607,12 @@ export class PreToolGuard {
         if (budget?.block) {
           return { decision: "deny", reason: budget.reason! };
         }
+      } else if (bareSub === "qq_fetch_reference_image" || subToolName === "qq_fetch_reference_image") {
+        return {
+          decision: "deny",
+          reason:
+            "安全隔离拦截：qq_fetch_reference_image 仅对后台重活/画师分身开放，需联网找参考图作画时请调用 qq_dispatch_task 派后台分身处理",
+        };
       }
       const matchedOwnerKey = Object.keys(OWNER_PRIVATE_ONLY_MCP_TOOLS).find(
         (k) => subToolName === k || subToolName.endsWith(`_${k}`) || subToolName.endsWith(`:${k}`),
@@ -824,10 +835,18 @@ export class PreToolGuard {
         };
       }
 
-      // 校验看图改图传入的参考图路径 (ImagePaths / FilePaths) 必须位于当前会话允许目录内，严防跨作用域偷读
-      const refPaths = (args.ImagePaths ?? args.imagePaths ?? args.FilePaths ?? []) as unknown;
+      // 校验看图改图传入的参考图路径 (ImagePaths / FilePaths，兼容数组与 JSON 字符串序列化形态) 必须位于当前会话允许目录内，严防跨作用域偷读
+      const rawRefArg = args.ImagePaths ?? args.imagePaths ?? args.FilePaths;
+      const parsedRefs = parseImagePathsToolArgument(rawRefArg);
+      if (rawRefArg != null && parsedRefs === null) {
+        return {
+          decision: "deny",
+          reason: "参数格式错误：ImagePaths 必须为本地参考图绝对路径组成的字符串数组",
+        };
+      }
+      const refPaths = parsedRefs ?? [];
       const validRefPaths: string[] = [];
-      if (Array.isArray(refPaths)) {
+      if (refPaths.length > 0) {
         if (refPaths.length > 3) {
           return {
             decision: "deny",
@@ -840,11 +859,28 @@ export class PreToolGuard {
           if (!this.isPathInsideAllowedRoots(rpStr, readRoots)) {
             return {
               decision: "deny",
-              reason: "安全边界拦截：改图参考路径必须来自当前会话 qq_prepare_media 或 qq_prepare_avatar 返回的合法路径",
+              reason: "安全边界拦截：改图参考路径必须来自当前会话 qq_prepare_media、qq_prepare_avatar 或 qq_fetch_reference_image 返回的合法路径",
             };
           }
           validRefPaths.push(fs.existsSync(rpStr) ? fs.realpathSync(rpStr) : path.resolve(rpStr));
         }
+      }
+
+      if (
+        toolName === "generate_image" &&
+        turn.isDrawReworkTurn &&
+        validRefPaths.length === 0 &&
+        Array.isArray(turn.preparedReferencePaths) &&
+        turn.preparedReferencePaths.length > 0
+      ) {
+        const preparedLabels = turn.preparedReferencePaths
+          .slice(0, 3)
+          .map((p) => path.basename(p))
+          .join(", ");
+        return {
+          decision: "deny",
+          reason: `【返工参考图漏传拦截】当前为针对原图或前序成图的改图/返工精修任务，本轮已准备好参考图 (${preparedLabels})，但本次调用 generate_image 未在 ImagePaths 中传入任何参考图（纯靠文字盲画会导致形象与构图严重跑偏）！请在 ImagePaths 中传入核心参考图路径（上限 3 张）后重新调用。`,
+        };
       }
 
       const promptStr = String(args.Prompt ?? args.prompt ?? "");
@@ -898,6 +934,7 @@ export class PreToolGuard {
 
       turn.lastGeneratedPrompt = promptStr.slice(0, 1000);
       turn.lastReferenceImagePaths = validRefPaths;
+      turn.sawDrawGeneratorCall = true;
       return { decision: "allow" };
     }
 

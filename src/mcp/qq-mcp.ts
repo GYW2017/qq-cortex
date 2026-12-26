@@ -15,7 +15,15 @@ import type {
 } from "../scheduler/heavy-task-manager.ts";
 import type { RuntimeDB, StoredMessage } from "../db.ts";
 import { buildDraftInspectionBoard } from "../drawing/draft-qa-board.ts";
-import { detectValidImageBufferExt, type DrawingManager } from "../drawing/image-provider.ts";
+import {
+  detectValidImageBufferExt,
+  verifyImageStreamCompleteness,
+  type DrawingManager,
+} from "../drawing/image-provider.ts";
+import {
+  fetchAndSanitizePublicReferenceImage,
+  type FetchPublicReferenceImageOptions,
+} from "../drawing/public-reference-image.ts";
 import { PendingDrawDeliveryStore } from "../drawing/pending-draw-delivery.ts";
 import {
   grokSearchX,
@@ -64,7 +72,10 @@ import {
   buildGifMotionContactSheet,
   fitImageBufferForQqUpload,
 } from "../qq/gif-motion-sheet.ts";
-import { resolveVoiceWorkerCommand } from "../qq/voice-transcriber.ts";
+import {
+  formatNearSilenceVoiceHint,
+  resolveVoiceWorkerCommand,
+} from "../qq/voice-transcriber.ts";
 import {
   sanitizeSocialComment,
   type OneBotClient,
@@ -317,6 +328,23 @@ function sleep(ms: number): Promise<void> {
 
 const MAX_SILENT_DROP_RETRIES_PER_TURN = 2;
 
+function recordPreparedReferencePath(turn: ActiveTurnAuth, localPath: string): void {
+  const clean = String(localPath ?? "").trim();
+  if (!clean || !/\.(?:png|jpe?g|webp|gif)$/i.test(clean)) return;
+  let resolved = clean;
+  try {
+    if (fs.existsSync(clean)) {
+      resolved = fs.realpathSync(clean);
+    }
+  } catch {
+    resolved = path.resolve(clean);
+  }
+  const existing = (turn.preparedReferencePaths ??= []);
+  if (!existing.includes(resolved)) {
+    existing.push(resolved);
+  }
+}
+
 function normalizeComparableOutboundText(text: string): string {
   return String(text ?? "").replace(/\s+/g, " ").trim();
 }
@@ -430,6 +458,7 @@ export class QqMcpService {
   private readonly scriptRunner: ScriptSandboxRunner;
   private readonly voiceSynthesizer: VoiceSynthesizer;
   private readonly xSearchRunner: (req: GrokXSearchRequest) => Promise<GrokXSearchOutput>;
+  private readonly publicRefImageFetcher: typeof fetchAndSanitizePublicReferenceImage;
   private readonly silentDropVerifyDelayMs: number;
   private readonly musicGroupLastSentMs = new Map<string, number>();
   private readonly voiceGroupLastSentMs = new Map<string, number>();
@@ -457,6 +486,7 @@ export class QqMcpService {
     scriptRunner?: ScriptSandboxRunner;
     voiceSynthesizer?: VoiceSynthesizer;
     xSearchRunner?: (req: GrokXSearchRequest) => Promise<GrokXSearchOutput>;
+    publicRefImageFetcher?: typeof fetchAndSanitizePublicReferenceImage;
     silentDropVerifyDelayMs?: number;
   }) {
     this.configMgr = opts.configMgr;
@@ -484,6 +514,7 @@ export class QqMcpService {
       opts.voiceSynthesizer ??
       new VoiceSynthesizer(path.join(opts.configMgr.rootDir, "data", "tts_cache"));
     this.xSearchRunner = opts.xSearchRunner ?? grokSearchX;
+    this.publicRefImageFetcher = opts.publicRefImageFetcher ?? fetchAndSanitizePublicReferenceImage;
     this.silentDropVerifyDelayMs =
       typeof opts.silentDropVerifyDelayMs === "number" && Number.isFinite(opts.silentDropVerifyDelayMs)
         ? Math.max(0, Math.trunc(opts.silentDropVerifyDelayMs))
@@ -1139,6 +1170,7 @@ export class QqMcpService {
 
     const imgMeta = probeLocalImageMetadata(res.localPath);
     if (imgMeta) {
+      recordPreparedReferencePath(turn, res.localPath);
       const frames = imgMeta.frameCount ?? 1;
       const isAnimatedGif =
         imgMeta.format === "GIF" && (frames >= 6 || imgMeta.sizeBytes >= 800 * 1024);
@@ -1203,6 +1235,11 @@ export class QqMcpService {
         ].join("\n"),
       };
     }
+    const silenceHint =
+      res.isNearSilence && typeof res.peakAmplitude === "number"
+        ? formatNearSilenceVoiceHint(res.peakAmplitude, res.audioDurationSec)
+        : "";
+
     if (res.degradedMode === "transcript_only" && res.transcript) {
       return {
         ok: true,
@@ -1217,6 +1254,17 @@ export class QqMcpService {
           `语音媒体已就绪，请立即使用 read_file 读取以下绝对路径听取真实原声语气：`,
           res.localPath,
           `[本机离线语音转写辅助参考]：${res.transcript}`,
+          ...(silenceHint ? [silenceHint] : []),
+        ].join("\n"),
+      };
+    }
+
+    if (silenceHint) {
+      return {
+        ok: true,
+        text: [
+          `语音媒体已就绪（本地路径：${res.localPath}）`,
+          silenceHint,
         ].join("\n"),
       };
     }
@@ -1299,6 +1347,7 @@ export class QqMcpService {
       if (turn.backend === "codex") {
         return { ok: true, text: `群 ${targetGid} 的头像，媒体 ID 为 ${mat.mediaId}`, imagePath: mat.localPath };
       }
+      recordPreparedReferencePath(turn, mat.localPath);
       return {
         ok: true,
         text: [
@@ -1435,6 +1484,7 @@ export class QqMcpService {
     if (turn.backend === "codex") {
       return { ok: true, text: `${who} 的头像，媒体 ID 为 ${mat.mediaId}`, imagePath: mat.localPath };
     }
+    recordPreparedReferencePath(turn, mat.localPath);
     return {
       ok: true,
       text: [
@@ -1444,6 +1494,70 @@ export class QqMcpService {
         "请立即调用 read_file 读取上述本地路径看清真实头像画面后再评价或二创，切勿盲猜。",
       ].join("\n"),
     };
+  }
+
+  /**
+   * 【仅后台重活/画师分身可用】安全拉取公网参考图片直链，经防 SSRF 逐跳校验并强制单帧重编码清洗为无元数据 PNG (`<= 2048px`)
+   * 存入当前会话专属 `media_cache/<safeScope>/webref_*.png`，供 `read_file` 考据外观并传入生图器参考路径。
+   */
+  async fetchReferenceImage(
+    turn: ActiveTurnAuth,
+    args: { url?: string },
+  ): Promise<{ ok: boolean; text: string }> {
+    if (turn.cancelled) {
+      return { ok: false, text: "当前轮次已结束或被取消" };
+    }
+    if (!turn.isHeavyBackgroundWorker) {
+      return {
+        ok: false,
+        text: "安全隔离拦截：qq_fetch_reference_image 仅对后台重活/画师分身进程开放，主会话请调用 qq_dispatch_task 派分身处理",
+      };
+    }
+    const cfg = this.configMgr.snapshot.config;
+    const policy = evaluateToolPolicy(cfg, turn.scopeKey, "qq_fetch_reference_image");
+    if (!policy.allowed) {
+      return { ok: false, text: policy.reason ?? "当前会话已禁用绘画与参考图获取能力" };
+    }
+    const rawUrl = String(args.url ?? "").trim();
+    if (!rawUrl) {
+      return { ok: false, text: "参数缺失：请传入公开的公网 HTTP(S) 图片直链 url" };
+    }
+
+    const knownSecrets: string[] = [];
+    const snowToken = this.configMgr.resolveSnowLumaToken?.() ?? "";
+    if (snowToken) knownSecrets.push(snowToken);
+    if (process.env.BOT_AGY_IPC_SECRET) knownSecrets.push(process.env.BOT_AGY_IPC_SECRET);
+
+    const cacheDir = this.resolveScopeMediaCacheDir(turn.scopeKey);
+    try {
+      const fetched = await this.publicRefImageFetcher({
+        url: rawUrl,
+        outputDir: cacheDir,
+        knownSecrets,
+        proxyUrl: cfg.network.proxy_url,
+        pythonBin: cfg.script_sandbox.python_bin,
+        ffmpegBin: this.mediaResolver.resolveFfmpegExecutable?.(),
+        signal: turn.background?.signal,
+        timeoutMs: 25_000,
+      } satisfies FetchPublicReferenceImageOptions);
+
+      recordPreparedReferencePath(turn, fetched.localPath);
+      return {
+        ok: true,
+        text: [
+          `公网参考图已完成安全拉取与单帧去元数据重编码清洗：`,
+          `- 本地沙箱路径: ${fetched.localPath}`,
+          `- 清洗后规格: ${fetched.width}×${fetched.height}, ${formatHumanBytes(fetched.sizeBytes)}, PNG (原格式: ${fetched.sourceFormat})`,
+          `下一步：请先调用 read_file 读取上述本地路径核对是否是目标角色/立绘，确认无误后将该路径填入生图器的参考图路径中绘制（切勿只看文字不传参考图）。`,
+        ].join("\n"),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        text: `公网参考图获取或清洗失败：${msg.slice(0, 200)}（请换一条公开可直连的 HTTP/HTTPS 图片直链，或向用户索取参考图）`,
+      };
+    }
   }
 
   collectSticker(
@@ -3070,6 +3184,14 @@ export class QqMcpService {
     if (!ext) {
       return { ok: false, notSent: true, text: "文件魔数校验失败（非合法的 PNG/JPG/GIF/WEBP 图像）" };
     }
+    const streamCheck = verifyImageStreamCompleteness(imgBuf);
+    if (!streamCheck.ok) {
+      return {
+        ok: false,
+        notSent: true,
+        text: `生成图片完整性校验失败（${streamCheck.reason}），已拦截半截废图发送`,
+      };
+    }
 
     let effectiveProviderTag = providerTag;
     const recordedDraftProvider = turn.draftProviderByPath?.[realTarget];
@@ -3388,6 +3510,10 @@ export class QqMcpService {
     if (!ext) {
       return { ok: false, text: "草稿生图文件魔数校验失败（非合法的 PNG/JPG/GIF/WEBP 图像）" };
     }
+    const draftStreamCheck = verifyImageStreamCompleteness(buf);
+    if (!draftStreamCheck.ok) {
+      return { ok: false, text: `草稿生图文件不完整（${draftStreamCheck.reason}）` };
+    }
 
     const cacheDir = this.resolveScopeMediaCacheDir(turn.scopeKey);
     fs.mkdirSync(cacheDir, { recursive: true });
@@ -3559,6 +3685,18 @@ export class QqMcpService {
         text: "参数错误：请传入待检草稿原图路径或 img_draft_xxx，不要把已生成的 qa_board_* 质检板再次套娃传入",
       };
     }
+    try {
+      const draftBytes = fs.readFileSync(realDraftPath);
+      const draftIntegrity = verifyImageStreamCompleteness(draftBytes);
+      if (!draftIntegrity.ok) {
+        return {
+          ok: false,
+          text: `待检草稿图像不完整（${draftIntegrity.reason}）：该图片可能因写入中断已损坏，请重新生成草稿。`,
+        };
+      }
+    } catch {
+      return { ok: false, text: "无法读取待检草稿文件" };
+    }
 
     let realRefPath: string | undefined;
     const rawRefId = String(args.reference_media_id ?? "").trim();
@@ -3724,8 +3862,11 @@ export class QqMcpService {
       }
     }
 
+    turn.sawDrawGeneratorCall = true;
     if (refPaths.length > 0) {
       turn.lastReferenceImagePaths = [...refPaths];
+    } else {
+      turn.lastReferenceImagePaths = [];
     }
     const autoDraftPolicy = evaluateSmartDrawPolicy({
       text: prompt,

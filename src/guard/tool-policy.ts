@@ -6,6 +6,7 @@ export const TOOL_CAPABILITY_GROUPS: Record<string, readonly string[]> = {
     "qq_draw_fallback",
     "qq_draw_local",
     "qq_inspect_draft_image",
+    "qq_fetch_reference_image",
     "qq_resend_pending_image",
     "generate_image",
   ],

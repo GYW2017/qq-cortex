@@ -593,9 +593,12 @@ async function main(): Promise<void> {
 
           if (rpc.method === "tools/list") {
             const isBrowserWorker = procGenHdr.startsWith("bgpg_");
+            const isHeavyWorker = procGenHdr.startsWith("hvpg_");
             const tools = isBrowserWorker
               ? mcpRouter.getBrowserWorkerTools()
-              : mcpRouter.getTools(scopeHdr || undefined);
+              : isHeavyWorker
+                ? mcpRouter.getHeavyWorkerTools(scopeHdr || undefined)
+                : mcpRouter.getTools(scopeHdr || undefined);
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
             res.end(
               JSON.stringify({

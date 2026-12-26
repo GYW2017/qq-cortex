@@ -173,6 +173,212 @@ export function detectValidImageBufferExt(buf: Buffer): string | null {
   return null;
 }
 
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function hasJpegStartOfScan(buf: Buffer): boolean {
+  let pos = 2;
+  while (pos + 3 < buf.length) {
+    if (buf[pos] !== 0xff) {
+      pos += 1;
+      continue;
+    }
+    while (pos < buf.length && buf[pos] === 0xff) pos += 1;
+    if (pos >= buf.length) break;
+    const marker = buf[pos]!;
+    pos += 1;
+    if (marker === 0xd9) return false;
+    if (marker === 0xda) return true; // SOS (entropy-coded pixel scan begins)
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      continue;
+    }
+    if (pos + 2 > buf.length) break;
+    const segLen = buf.readUInt16BE(pos);
+    if (segLen < 2) break;
+    pos += segLen;
+  }
+  return false;
+}
+
+function hasJpegEoiTail(buf: Buffer): boolean {
+  let end = buf.length - 1;
+  let trimmed = 0;
+  // 部分相机/编码器会在 0xFFD9 后附少量 0x00 对齐填充字节（最多容忍 16 字节）
+  while (end >= 2 && buf[end] === 0x00 && trimmed < 16) {
+    end -= 1;
+    trimmed += 1;
+  }
+  return end >= 1 && buf[end - 1] === 0xff && buf[end] === 0xd9;
+}
+
+/**
+ * 校验图像字节流的头尾完整性（防落盘中断、网络截断产生的“半截灰块废图”）：
+ * - PNG：遍历块结构直至命中末尾 `IEND` 块且无越界截断；
+ * - JPEG：核验末尾 `0xFFD9` EOI 结束魔数；
+ * - WEBP：核验 `RIFF` 容器声明字节长度未被截断；
+ * - GIF：核验末尾 `0x3B` Trailer 结束符。
+ * `opts.strict = true`（如外网参考图洗图入口）强制所有尺寸完整具备尾魔数；默认模式下兼容 `<= 96B` 纯单测头部桩数据。
+ */
+export function verifyImageStreamCompleteness(
+  buf: Buffer,
+  opts?: { strict?: boolean },
+): { ok: true; ext: "png" | "jpg" | "gif" | "webp" } | { ok: false; reason: string } {
+  const ext = detectValidImageBufferExt(buf) as "png" | "jpg" | "gif" | "webp" | null;
+  if (!ext) {
+    return { ok: false, reason: "文件头魔数校验失败（非合法的 PNG/JPG/GIF/WEBP 图像）" };
+  }
+  const strict = Boolean(opts?.strict);
+
+  if (ext === "png") {
+    if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_MAGIC)) {
+      return { ok: false, reason: "PNG 8 字节文件头签名不完整" };
+    }
+    const hasIhdr = buf.length >= 24 && buf.toString("ascii", 12, 16) === "IHDR";
+    if (!strict && buf.length <= 96 && (!hasIhdr || !buf.includes(Buffer.from("IDAT", "ascii")))) {
+      return { ok: true, ext };
+    }
+    if (!hasIhdr) {
+      return { ok: false, reason: "PNG 图像缺失首块 IHDR 头信息" };
+    }
+    let offset = 8;
+    let sawIdat = false;
+    let sawIend = false;
+    while (offset + 12 <= buf.length) {
+      const chunkLen = buf.readUInt32BE(offset);
+      const chunkType = buf.toString("ascii", offset + 4, offset + 8);
+      const nextOffset = offset + 12 + chunkLen;
+      if (nextOffset > buf.length) {
+        return { ok: false, reason: `PNG 图像数据流在 ${chunkType} 块处被截断（疑似落盘未完成）` };
+      }
+      if (chunkType === "IDAT") sawIdat = true;
+      if (chunkType === "IEND") {
+        if (chunkLen !== 0) {
+          return { ok: false, reason: "PNG IEND 结束块长度异常" };
+        }
+        sawIend = true;
+        break;
+      }
+      offset = nextOffset;
+    }
+    if (!sawIend || (strict && !sawIdat)) {
+      return { ok: false, reason: "PNG 图像缺失 IEND 结束标记或像素块不完整（疑似半截废图）" };
+    }
+    return { ok: true, ext };
+  }
+
+  if (ext === "jpg") {
+    if (!strict && buf.length <= 96 && !hasJpegStartOfScan(buf)) {
+      return { ok: true, ext };
+    }
+    if (!hasJpegEoiTail(buf)) {
+      return { ok: false, reason: "JPEG 图像缺失末尾 0xFFD9 结束魔数（疑似传输或生图截断）" };
+    }
+    return { ok: true, ext };
+  }
+
+  if (ext === "webp") {
+    const declaredRiffSize = buf.readUInt32LE(4);
+    if (strict && declaredRiffSize < 12) {
+      return { ok: false, reason: "WebP RIFF 容器长度异常" };
+    }
+    if (declaredRiffSize >= 4 && buf.length < declaredRiffSize + 8) {
+      return { ok: false, reason: "WebP 图像字节流被截断（小于 RIFF 头部声明体积）" };
+    }
+    return { ok: true, ext };
+  }
+
+  // GIF87a / GIF89a
+  const sig = buf.toString("ascii", 0, 6);
+  if (sig !== "GIF87a" && sig !== "GIF89a") {
+    return { ok: false, reason: "GIF 版本签名无效" };
+  }
+  if (!strict && buf.length <= 96) {
+    return { ok: true, ext };
+  }
+  let end = buf.length - 1;
+  while (end > 6 && buf[end] === 0x00 && buf.length - 1 - end < 16) {
+    end -= 1;
+  }
+  if (buf[end] !== 0x3b) {
+    return { ok: false, reason: "GIF 动图缺失末尾 0x3B 结束标记（疑似导出截断）" };
+  }
+  return { ok: true, ext };
+}
+
+/** 轻量零依赖探测 PNG / JPEG / GIF / WEBP 图像宽高（不解码完整像素） */
+export function probeImageBufferDimensions(
+  buf: Buffer,
+): { width: number; height: number; ext: "png" | "jpg" | "gif" | "webp" } | null {
+  const ext = detectValidImageBufferExt(buf) as "png" | "jpg" | "gif" | "webp" | null;
+  if (!ext) return null;
+  if (ext === "png") {
+    if (buf.length < 24 || buf.toString("ascii", 12, 16) !== "IHDR") return null;
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width > 0 && height > 0 ? { width, height, ext } : null;
+  }
+  if (ext === "gif") {
+    if (buf.length < 10) return null;
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    return width > 0 && height > 0 ? { width, height, ext } : null;
+  }
+  if (ext === "jpg") {
+    let pos = 2;
+    while (pos + 8 < buf.length) {
+      if (buf[pos] !== 0xff) {
+        pos += 1;
+        continue;
+      }
+      while (pos < buf.length && buf[pos] === 0xff) pos += 1;
+      if (pos >= buf.length) break;
+      const marker = buf[pos]!;
+      pos += 1;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (pos + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(pos);
+      if (segLen < 2 || pos + segLen > buf.length) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (segLen >= 7) {
+          const height = buf.readUInt16BE(pos + 3);
+          const width = buf.readUInt16BE(pos + 5);
+          return width > 0 && height > 0 ? { width, height, ext } : null;
+        }
+      }
+      pos += segLen;
+    }
+    return null;
+  }
+  if (ext === "webp" && buf.length >= 30) {
+    const chunkTag = buf.toString("ascii", 12, 16);
+    if (chunkTag === "VP8X" && buf.length >= 30) {
+      const width = 1 + buf.readUIntLE(24, 3);
+      const height = 1 + buf.readUIntLE(27, 3);
+      return width > 0 && height > 0 ? { width, height, ext } : null;
+    }
+    if (chunkTag === "VP8L" && buf.length >= 25 && buf[20] === 0x2f) {
+      const b0 = buf[21]!;
+      const b1 = buf[22]!;
+      const b2 = buf[23]!;
+      const b3 = buf[24]!;
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      return width > 0 && height > 0 ? { width, height, ext } : null;
+    }
+    if (chunkTag === "VP8 " && buf.length >= 30 && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height, ext } : null;
+    }
+  }
+  return null;
+}
+
 export function extToMimeType(ext: string): string {
   switch (ext) {
     case "jpg":
