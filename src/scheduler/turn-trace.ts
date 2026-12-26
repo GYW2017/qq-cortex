@@ -3,6 +3,18 @@ import type { RuntimeDB } from "../db.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
 import { TOOL_FAILURE_STAGE, type ReviewEvent } from "../turn-review.ts";
 
+const OUTBOUND_SEND_TOOLS = new Set([
+  "qq_send_message",
+  "qq_send_voice",
+  "qq_send_sticker",
+  "qq_send_morning_news",
+  "qq_send_music_card",
+  "qq_draw_fallback",
+  "qq_draw_local",
+  "qq_resend_pending_image",
+  "qq_send_private_file",
+]);
+
 function sanitizeToolLabel(raw: string): string {
   const clean = String(raw ?? "").trim();
   return /^[a-zA-Z0-9_.:-]{1,80}$/.test(clean) ? clean : "tool";
@@ -70,6 +82,13 @@ export class TurnTrace {
     this.#db.reviews.record({ turnId: this.turnId, scopeKey: this.scopeKey, stage, note, ...fields });
   }
 
+  #hasUnresolvedOutboundTool(): boolean {
+    for (const tool of this.#unresolvedTools) {
+      if (OUTBOUND_SEND_TOOLS.has(tool)) return true;
+    }
+    return false;
+  }
+
   /** Check the receipt ledger even on a transport exception. An in-flight attempt
    * might already be visible in QQ. Never infer non-delivery from a missing ACK. */
   delivery(auth: ActiveTurnAuth, taskId?: string): "sent" | "unknown" | "send_failed" | undefined {
@@ -83,10 +102,16 @@ export class TurnTrace {
     const sent = Math.max(counts.confirmed, auth.outboundBubbles);
     const uncertain = counts.unknown + counts.inFlight;
     if (!sent && !uncertain && !counts.failed) return;
-    const detail = [sent && `已确认 ${sent} 条（${auth.outboundChars} 字）`,
-      uncertain && `${uncertain} 条未确认，禁止重发`, counts.failed && `${counts.failed} 条失败`];
+    const recoveredAfterFailure =
+      sent > 0 && counts.failed > 0 && !uncertain && !this.#hasUnresolvedOutboundTool();
+    const detail = [
+      sent && `已确认 ${sent} 条（${auth.outboundChars} 字）`,
+      uncertain && `${uncertain} 条未确认，禁止重发`,
+      counts.failed &&
+        (recoveredAfterFailure ? `${counts.failed} 次拦截后已改写补发` : `${counts.failed} 条失败`),
+    ];
     this.event(taskId ? "分身回传" : "QQ 发送", detail.filter(Boolean).join("，"), { sent, taskId });
-    return uncertain ? "unknown" : counts.failed ? "send_failed" : "sent";
+    return uncertain ? "unknown" : counts.failed && !recoveredAfterFailure ? "send_failed" : "sent";
   }
 }
 

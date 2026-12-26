@@ -2,6 +2,17 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.12.1] - 2026-12-26
+
+### Fixed & Hardened
+- **Roaming-Verified In-Turn Self-Healing for QQ Group Content-Filter Silent Drops (`OneBotClient.verifyGroupRecentSelfDelivery` / `QqMcpService.sendMessage` / `TurnTrace`)**:
+  - Previously, when Tencent QQ's group server silently dropped a message due to content filtering (`SendMessageResponse: result=0, sequence=null`, surfaced as `QQ returned no message receipt`), `OneBotClient` classified it identically to local transport timeouts (`definitiveReject = false` -> `turn_sent_log.status = "unknown"`), locking `nextOutboundSegmentIdx` for the rest of the turn and blocking the model's rewritten retry with `"宁漏勿重拦截"`.
+  - On `isQqGroupSilentDropError` in group chats (strictly excluding genuine HTTP/socket transport timeouts, which remain locked as `"unknown"`), the daemon now automatically waits `1.2s` and queries `/get_group_msg_history` (`count = 12`) against pre-send message IDs:
+    - **False-Negative Receipt Rescue (`delivered`)**: If QQ actually accepted and stored the message despite dropping the receipt, `qq_send_message` promotes the attempt to `"confirmed"` with its real `message_id`, eliminating any duplicate resend risk.
+    - **Confirmed Silent Drop Unlock (`not_found`)**: Marks the dropped attempt `"failed"`, advances `outboundFailedAttempts` to unlock in-turn retry (capped at `2` desensitized rewrite retries per turn), preserves pending task-result `reply` quote reattachment (`reattachQuoteOnResult`), blocks zero-edit verbatim resends locally before hitting OneBot, and returns targeted single-paragraph desensitization guidance so the model self-heals within the same turn without wasting an extra `qq_fetch_history` tool round-trip.
+    - **Unverified Fallback (`unverified`)**: If `/get_group_msg_history` itself fails or times out, conservatively preserves `status = "unknown"` anti-duplicate locking.
+  - Updated `TurnTrace.delivery()` so turns that self-heal after an initial rejected/dropped send settle cleanly as `"sent"` (`X 次拦截后已改写补发`) while unrecovered send failures remain `"send_failed"`.
+
 ## [2.12.0] - 2026-12-26
 
 ### Added & Hardened

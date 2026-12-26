@@ -315,6 +315,12 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const MAX_SILENT_DROP_RETRIES_PER_TURN = 2;
+
+function normalizeComparableOutboundText(text: string): string {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+
 function nextOutboundSegmentIdx(turn: ActiveTurnAuth): number {
   return turn.outboundBubbles + (turn.outboundFailedAttempts ?? 0) + 1;
 }
@@ -424,6 +430,7 @@ export class QqMcpService {
   private readonly scriptRunner: ScriptSandboxRunner;
   private readonly voiceSynthesizer: VoiceSynthesizer;
   private readonly xSearchRunner: (req: GrokXSearchRequest) => Promise<GrokXSearchOutput>;
+  private readonly silentDropVerifyDelayMs: number;
   private readonly musicGroupLastSentMs = new Map<string, number>();
   private readonly voiceGroupLastSentMs = new Map<string, number>();
   private readonly morningNewsGroupLastSentMs = new Map<string, number>();
@@ -450,6 +457,7 @@ export class QqMcpService {
     scriptRunner?: ScriptSandboxRunner;
     voiceSynthesizer?: VoiceSynthesizer;
     xSearchRunner?: (req: GrokXSearchRequest) => Promise<GrokXSearchOutput>;
+    silentDropVerifyDelayMs?: number;
   }) {
     this.configMgr = opts.configMgr;
     this.db = opts.db;
@@ -476,6 +484,10 @@ export class QqMcpService {
       opts.voiceSynthesizer ??
       new VoiceSynthesizer(path.join(opts.configMgr.rootDir, "data", "tts_cache"));
     this.xSearchRunner = opts.xSearchRunner ?? grokSearchX;
+    this.silentDropVerifyDelayMs =
+      typeof opts.silentDropVerifyDelayMs === "number" && Number.isFinite(opts.silentDropVerifyDelayMs)
+        ? Math.max(0, Math.trunc(opts.silentDropVerifyDelayMs))
+        : 1200;
     fs.mkdirSync(this.stickersDir, { recursive: true });
   }
 
@@ -573,6 +585,34 @@ export class QqMcpService {
       };
     }
 
+    if (turn.isGroup && turn.outboundSilentDropQuotaExhausted) {
+      return {
+        ok: false,
+        text:
+          "本轮已连续多次触发腾讯 QQ 群聊内容风控静默吞包，已达单轮改写补发上限，请停止在本轮继续尝试发送，留待后续轮次简短回应。",
+      };
+    }
+
+    if (
+      turn.isGroup &&
+      Array.isArray(turn.silentDroppedNormalizedTexts) &&
+      turn.silentDroppedNormalizedTexts.length > 0
+    ) {
+      const droppedSet = new Set(turn.silentDroppedNormalizedTexts);
+      const hitSame = validated.segments.some((seg) => {
+        const candidate = turn.targetIsPeerBot ? stripPeerBotMentionsOnly(seg) : seg;
+        return Boolean(candidate) && droppedSet.has(normalizeComparableOutboundText(candidate));
+      });
+      if (hitSame) {
+        return {
+          ok: false,
+          text:
+            "发送前防重吞拦截：当前文本与本轮刚被腾讯 QQ 群聊风控静默吞包的原文完全一致，原样重发必被再次吞包！" +
+            "请实质性精简为单段短文（建议 220 字以内），并将易触发风控的暴力毁伤、生死灾祸、军事政治冲突或敏感专名替换为温和中性词、圈内昵称或英文缩写后再补发。",
+        };
+      }
+    }
+
     const sentMsgIds: string[] = [];
     for (let i = 0; i < validated.segments.length; i++) {
       const segPolicyBefore = evaluateLiveOutboundPolicy(this.configMgr, turn);
@@ -624,6 +664,7 @@ export class QqMcpService {
         (turn.triggeredByHumanAt || shouldReattachTaskQuote) ? turn.triggerMsgId : "";
       const quoteId = !turn.targetIsPeerBot ? (explicitQuote || autoQuoteId) : "";
       let attachedQuoteId = "";
+      let usedReattachTaskQuote = false;
       if (
         turn.isGroup &&
         quoteId &&
@@ -633,7 +674,7 @@ export class QqMcpService {
         obSegments.push({ type: "reply", data: { id: quoteId } });
         attachedQuoteId = quoteId;
         if (shouldReattachTaskQuote) {
-          turn.reattachQuoteOnResult = false;
+          usedReattachTaskQuote = true;
         }
       }
 
@@ -676,6 +717,13 @@ export class QqMcpService {
       let sendRes: { ok: boolean; messageId: string; error?: string; definitiveReject?: boolean };
       if (turn.isGroup) {
         const gid = turn.scopeKey.slice("group:".length);
+        const preExistingMsgIds = new Set<string>(sentMsgIds);
+        if (typeof this.db.getRecentMessages === "function") {
+          for (const m of this.db.getRecentMessages(turn.scopeKey, 20)) {
+            if (m.platform_msg_id) preExistingMsgIds.add(m.platform_msg_id);
+          }
+        }
+        const attemptStartMs = Date.now();
         sendRes = await this.onebot.sendGroupSegments(gid, obSegments);
         // 若因挂载的引用段或 @ 段失效被协议端明确拒绝（definitiveReject=true，确知未发出），自动剥离引用/@降级纯文本重试一次
         if (!sendRes.ok && sendRes.definitiveReject && !turn.cancelled && obSegments.length > 1) {
@@ -683,6 +731,79 @@ export class QqMcpService {
           sendRes = await this.onebot.sendGroupSegments(gid, [
             { type: "text", data: { text: bubbleText } },
           ]);
+        }
+
+        // 群聊遇到 `QQ returned no message receipt` 静默无回执（非本地网络超时）时，由守护进程自动拉取漫游记录核验真伪：
+        // - 若漫游中已存在该消息（假阴性丢回执）：直接订正为已发送，100% 杜绝重复刷屏；
+        // - 若漫游确认未进群（腾讯群聊内容风控静默吞包）：安全释放同轮改写补发序号（单轮最多补发 2 次），并给出脱敏改写指引。
+        if (
+          !sendRes.ok &&
+          !sendRes.definitiveReject &&
+          !turn.cancelled &&
+          isQqGroupSilentDropError(sendRes.error) &&
+          typeof this.onebot.verifyGroupRecentSelfDelivery === "function"
+        ) {
+          if (this.silentDropVerifyDelayMs > 0) {
+            await sleep(this.silentDropVerifyDelayMs);
+          }
+          if (!turn.cancelled) {
+            const verify = await this.onebot.verifyGroupRecentSelfDelivery({
+              groupId: gid,
+              selfQq: cfg.bot.self_qq,
+              expectedText: bubbleText,
+              notBeforeMs: attemptStartMs,
+              excludeMessageIds: preExistingMsgIds,
+              count: 12,
+              timeoutMs: 6_000,
+            });
+            if (verify.status === "delivered") {
+              sendRes = { ok: true, messageId: verify.messageId };
+              this.activityBus?.push({
+                kind: "system",
+                scopeKey: turn.scopeKey,
+                summary: `[漫游回执自愈] 群 ${gid} 发送回执丢失，经漫游核验确认已送达 (msg_id=${verify.messageId})，自动订正防重发`,
+              });
+            } else if (verify.status === "not_found") {
+              const normText = normalizeComparableOutboundText(bubbleText);
+              if (normText) {
+                const prevDropped = turn.silentDroppedNormalizedTexts ?? [];
+                if (!prevDropped.includes(normText)) {
+                  turn.silentDroppedNormalizedTexts = [...prevDropped, normText];
+                }
+              }
+              const dropCount = (turn.outboundSilentDropRetries ?? 0) + 1;
+              turn.outboundSilentDropRetries = dropCount;
+              this.activityBus?.push({
+                kind: "system",
+                scopeKey: turn.scopeKey,
+                summary: `[风控吞包核实] 群 ${gid} 消息无回执，经漫游核实确未进群 (本轮第 ${dropCount} 次)`,
+              });
+              const partialPrefix =
+                sentMsgIds.length > 0
+                  ? `前 ${sentMsgIds.length} 条气泡已成功发出 (msg_id=${sentMsgIds.join(",")})，请勿重复发送已成功的前序内容；第 ${sentMsgIds.length + 1} 条`
+                  : "";
+              if (dropCount <= MAX_SILENT_DROP_RETRIES_PER_TURN) {
+                recordOutboundFailure(this.db, turn, segmentIdx, true);
+                const remainRetries = MAX_SILENT_DROP_RETRIES_PER_TURN - dropCount + 1;
+                return {
+                  ok: false,
+                  text:
+                    `${partialPrefix}经守护进程自动核对 QQ 漫游记录确认：本条消息未进群，已被腾讯 QQ 群聊内容风控静默吞包` +
+                    `（无需再调 qq_fetch_history 核实；已解锁本轮改写补发序号，剩余可改写补发 ${remainRetries} 次）。` +
+                    `请立即在当前轮次改写后重新调用 qq_send_message 补发：① 大幅精简为单段短文（建议 220 字以内）；` +
+                    `② 将易触发 QQ 群聊风控的暴力毁伤、生死灾祸、军事政治冲突或敏感专名（如“炸毁/毁灭/毁容/丧妻丧子/杀气/讨债/内战”等）替换为温和中性词、圈内昵称或英文缩写；` +
+                    `③ 严禁一字不改原样重发。`,
+                };
+              }
+              this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "failed");
+              turn.outboundSilentDropQuotaExhausted = true;
+              return {
+                ok: false,
+                text:
+                  `${partialPrefix}经守护进程自动核对 QQ 漫游记录确认本条消息仍未进群：本轮已连续 ${dropCount} 次触发腾讯 QQ 群聊内容风控静默吞包，已达单轮补发上限，请停止本轮发送。`,
+              };
+            }
+          }
         }
       } else {
         const uid = turn.scopeKey.slice("private:".length);
@@ -703,6 +824,9 @@ export class QqMcpService {
         };
       }
 
+      if (usedReattachTaskQuote) {
+        turn.reattachQuoteOnResult = false;
+      }
       this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "confirmed", sendRes.messageId);
       turn.outboundBubbles += 1;
       turn.outboundChars += [...bubbleText].length;

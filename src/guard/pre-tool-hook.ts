@@ -77,8 +77,14 @@ export interface ActiveTurnAuth {
   pendingTaskResultAfterAck?: boolean;
   /** 仅主聊天轮次 (TurnQueue.runChat) 为 true；重活回调/网页回调/闹钟轮次不设为 true，不接收 PreInvocation 插话注入 */
   isMainChatTurn?: boolean;
-  /** 本轮被协议端明确拒绝 (definitiveReject) 的出站尝试次数，用于推进下一条幂等序号且不占用成功气泡配额 */
+  /** 本轮被协议端明确拒绝 (definitiveReject) 或经漫游核实确未进群的出站尝试次数，用于推进下一条幂等序号且不占用成功气泡配额 */
   outboundFailedAttempts?: number;
+  /** 本轮经漫游核实属于 QQ 群聊静默风控吞包的累计次数（用于限制单轮最多改写补发 2 次，防死循环） */
+  outboundSilentDropRetries?: number;
+  /** 本轮连续触发静默吞包已耗尽单轮补发配额 */
+  outboundSilentDropQuotaExhausted?: boolean;
+  /** 本轮已确证被群聊风控静默吞包的归一化原文列表（拦截模型一字不改原样重发） */
+  silentDroppedNormalizedTexts?: string[];
   pokeAttempts?: number;
   outboundChars: number;
   outboundBubbles: number;

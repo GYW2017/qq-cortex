@@ -150,6 +150,34 @@ function isAmbiguousTransportOrSilentDrop(errMsg: string | undefined): boolean {
   );
 }
 
+function unescapeCqEntities(raw: string): string {
+  return raw
+    .replace(/&#91;/g, "[")
+    .replace(/&#93;/g, "]")
+    .replace(/&#44;/g, ",")
+    .replace(/&amp;/g, "&");
+}
+
+function extractRoamingPlainText(ev: Record<string, unknown>): string {
+  if (Array.isArray(ev.message)) {
+    return (ev.message as Array<{ type?: unknown; data?: Record<string, unknown> }>)
+      .map((seg) => (seg?.type === "text" ? String(seg.data?.text ?? "") : ""))
+      .join("")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  const raw =
+    typeof ev.message === "string"
+      ? ev.message
+      : typeof ev.raw_message === "string"
+        ? ev.raw_message
+        : "";
+  if (!raw) return "";
+  return unescapeCqEntities(raw.replace(/\[CQ:[^\]]+\]/g, ""))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export class OneBotClient extends EventEmitter {
   private readonly configMgr: ConfigManager;
   private readonly db: RuntimeDB;
@@ -634,6 +662,79 @@ export class OneBotClient extends EventEmitter {
       payload,
     );
     return Array.isArray(res.data?.messages) ? res.data!.messages! : [];
+  }
+
+  /**
+   * 群聊发生“无回执静默吞包” (`QQ returned no message receipt`) 时，向服务端拉取最新漫游记录做一次真伪核验：
+   * - `status: "delivered"`：漫游记录中已存在机器人刚刚发出的同文消息（假阴性丢回执），返回真实 `messageId`，严禁重发；
+   * - `status: "not_found"`：`/get_group_msg_history` 正常返回且确认无此消息（确证被腾讯群聊内容风控静默吞包），可安全释放同轮改写补发序号；
+   * - `status: "unverified"`：漫游查询本身失败/超时/不可用，退回保守 `unknown` 宁漏勿重锁死。
+   */
+  async verifyGroupRecentSelfDelivery(opts: {
+    groupId: string;
+    selfQq: string;
+    expectedText: string;
+    notBeforeMs: number;
+    excludeMessageIds?: ReadonlySet<string>;
+    count?: number;
+    timeoutMs?: number;
+  }): Promise<
+    | { status: "delivered"; messageId: string }
+    | { status: "not_found" }
+    | { status: "unverified"; error?: string }
+  > {
+    const gidNum = Number(opts.groupId);
+    const selfQq = String(opts.selfQq ?? "").trim();
+    const expectedNorm = String(opts.expectedText ?? "").replace(/\s+/g, " ").trim();
+    if (!Number.isFinite(gidNum) || gidNum <= 0 || !selfQq || !expectedNorm) {
+      return { status: "unverified", error: "invalid verification arguments" };
+    }
+    const safeCount = Math.min(30, Math.max(5, Math.trunc(opts.count ?? 12)));
+    const res = await this.callApi<{ messages?: Array<Record<string, unknown>> }>(
+      "/get_group_msg_history",
+      {
+        group_id: gidNum,
+        count: safeCount,
+      },
+      false,
+      opts.timeoutMs ?? 6_000,
+    );
+    if (!res.ok || !Array.isArray(res.data?.messages)) {
+      return { status: "unverified", error: res.error ?? "roaming history unavailable" };
+    }
+
+    const list = [...res.data.messages].sort(
+      (a, b) => Number(b?.time ?? 0) - Number(a?.time ?? 0),
+    );
+    const minTsMs = Math.max(0, opts.notBeforeMs - 15_000);
+    for (const ev of list) {
+      if (!ev || typeof ev !== "object") continue;
+      const senderObj = ev.sender as Record<string, unknown> | undefined;
+      const senderId = String(ev.user_id ?? senderObj?.user_id ?? "").trim();
+      if (senderId !== selfQq) continue;
+
+      const midStr = String(ev.message_id ?? ev.real_id ?? "").trim();
+      if (!midStr) continue;
+      if (opts.excludeMessageIds?.has(midStr)) continue;
+
+      const evTimeSec = typeof ev.time === "number" ? ev.time : Number(ev.time ?? 0);
+      if (Number.isFinite(evTimeSec) && evTimeSec > 0 && evTimeSec * 1000 < minTsMs) {
+        continue;
+      }
+
+      const candNorm = extractRoamingPlainText(ev);
+      if (!candNorm) continue;
+      const textMatched =
+        candNorm === expectedNorm ||
+        (candNorm.length > expectedNorm.length &&
+          candNorm.length - expectedNorm.length <= 48 &&
+          candNorm.endsWith(expectedNorm));
+      if (textMatched) {
+        return { status: "delivered", messageId: midStr };
+      }
+    }
+
+    return { status: "not_found" };
   }
 
   async fetchFriendHistory(
