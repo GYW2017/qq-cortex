@@ -328,12 +328,161 @@ export class LifeMcpService {
       : { ok: false, text: `未找到当前会话下处于待触发状态的闹钟 ${id}` };
   }
 
-  updateInterests(_turn: ActiveTurnAuth, args: { keywords: string[] }): { ok: boolean; text: string } {
-    const list = Array.isArray(args.keywords) ? args.keywords.map(String) : [];
-    const saved = this.gate4b.setDynamicInterests(list);
+  updateInterests(
+    turn: ActiveTurnAuth,
+    args: {
+      action?: "set" | "get" | "clear";
+      group_id?: string;
+      codewords?: string[];
+      group_rules?: string;
+      keywords?: string[];
+    },
+  ): { ok: boolean; text: string } {
+    const ownerQq = String(this.getOwnerQq?.() || this.gate4b.ownerQq || "").trim();
+    const isOwnerPrivate =
+      Boolean(ownerQq) &&
+      !turn.isGroup &&
+      turn.scopeKey === `private:${ownerQq}` &&
+      (!turn.triggerSenderId || turn.triggerSenderId === ownerQq);
+
+    const verifyOwnerInGroupTurn = (): boolean => {
+      if (!ownerQq || !turn.isGroup) return false;
+      if (turn.triggerSenderId === ownerQq) {
+        if (!turn.triggerMsgId) return true;
+        const row = this.db.getMessageByPlatformId?.(turn.scopeKey, turn.triggerMsgId);
+        if (!row) return true;
+        return !row.is_recalled && row.sender_id === ownerQq;
+      }
+      if (Array.isArray(turn.taskSources) && turn.taskSources.some((s) => s.senderId === ownerQq)) {
+        return true;
+      }
+      return false;
+    };
+
+    const requestedGid = String(args.group_id ?? "").trim();
+    const hasPerGroupFields =
+      args.action === "get" ||
+      args.action === "clear" ||
+      Boolean(requestedGid) ||
+      args.codewords !== undefined ||
+      args.group_rules !== undefined;
+
+    // 兼容纯全局动态兴趣词更新（仅在未传群专属参数、或主人在私聊不指定群号更新全局关注词时走旧分支）
+    if (!hasPerGroupFields && Array.isArray(args.keywords)) {
+      if (turn.isGroup && ownerQq && !verifyOwnerInGroupTurn()) {
+        return {
+          ok: false,
+          text: "权限拦截：注意力门控关注话题与规则仅限机器人主人修改",
+        };
+      }
+      const saved = this.gate4b.setDynamicInterests(args.keywords.map(String));
+      return {
+        ok: true,
+        text: `已更新全局注意力门控近期关注话题词：${saved.join("、") || "（已清空）"}`,
+      };
+    }
+
+    // 解析目标群号（群内默认锁定当前群、禁止跨群；主人私聊需显式传 group_id）
+    let targetGroupId = "";
+    if (turn.isGroup && turn.scopeKey.startsWith("group:")) {
+      const currentGid = turn.scopeKey.slice("group:".length);
+      if (requestedGid && requestedGid !== currentGid) {
+        return {
+          ok: false,
+          text: `会话隔离拦截：当前在群 ${currentGid} 内仅允许查看或修改本群注意力规则，不可跨群操作 "${requestedGid}"`,
+        };
+      }
+      targetGroupId = currentGid;
+    } else if (isOwnerPrivate) {
+      if (!/^[1-9]\d{4,19}$/.test(requestedGid)) {
+        return {
+          ok: false,
+          text: "私聊操作群专属注意力规则时，请传入目标群的纯数字 group_id（或仅传 keywords 更新全局关注词）",
+        };
+      }
+      targetGroupId = requestedGid;
+    } else {
+      return {
+        ok: false,
+        text: "权限拦截：普通好友私聊不支持配置群聊注意力门控规则",
+      };
+    }
+
+    const effectiveAction: "set" | "get" | "clear" =
+      args.action === "get" || args.action === "clear"
+        ? args.action
+        : args.codewords === undefined && args.group_rules === undefined && args.keywords === undefined
+          ? "get"
+          : "set";
+
+    if (effectiveAction === "get") {
+      const cur = this.gate4b.getGroupAttentionRule(targetGroupId);
+      if (cur.codewords.length === 0 && !cur.rules) {
+        return {
+          ok: true,
+          text: `群 ${targetGroupId} 当前未设置专属注意力补充规则与唤醒暗号（沿用全局默认门控规则）`,
+        };
+      }
+      return {
+        ok: true,
+        text: [
+          `群 ${targetGroupId} 当前生效的专属注意力配置（热更新免重启）：`,
+          `- 唤醒暗号: ${cur.codewords.length > 0 ? cur.codewords.join("、") : "（未设置）"}`,
+          `- 专属规则: ${cur.rules || "（未设置）"}`,
+        ].join("\n"),
+      };
+    }
+
+    // 写入或清空按群专属注意力规则：严格校验主人身份
+    if (!isOwnerPrivate && !verifyOwnerInGroupTurn()) {
+      return {
+        ok: false,
+        text: "权限拦截：群专属注意力门控规则与唤醒暗号仅限机器人主人设置或修改",
+      };
+    }
+
+    if (effectiveAction === "clear") {
+      this.gate4b.clearGroupAttentionRule(targetGroupId);
+      return {
+        ok: true,
+        text: `已清空群 ${targetGroupId} 的专属注意力规则与唤醒暗号，已即时回退至全局默认门控规则`,
+      };
+    }
+
+    // Partial update support: omitting codewords or group_rules preserves existing value on that group unless explicitly passed
+    const prev = this.gate4b.getGroupAttentionRule(targetGroupId);
+    const nextCodewords =
+      args.codewords !== undefined ? args.codewords : prev.codewords;
+    let nextRules =
+      args.group_rules !== undefined ? String(args.group_rules) : prev.rules;
+    if (args.group_rules === undefined && Array.isArray(args.keywords) && args.keywords.length > 0) {
+      const kwClean = args.keywords.map((s) => String(s).trim()).filter(Boolean).slice(0, 15);
+      if (kwClean.length > 0) {
+        const kwLine = `重点关注话题：${kwClean.join("、")}`;
+        nextRules = prev.rules ? `${prev.rules}\n${kwLine}` : kwLine;
+      }
+    }
+
+    const res = this.gate4b.setGroupAttentionRule(targetGroupId, {
+      codewords: nextCodewords,
+      rules: nextRules,
+    });
+    if (!res.ok) {
+      return { ok: false, text: res.error };
+    }
+    if (res.entry.codewords.length === 0 && !res.entry.rules) {
+      return {
+        ok: true,
+        text: `群 ${targetGroupId} 的专属注意力规则已置空，回退至全局默认门控规则`,
+      };
+    }
     return {
       ok: true,
-      text: `已更新本地注意力门控近期兴趣话题词：${saved.join("、") || "（已清空）"}`,
+      text: [
+        `已热更新群 ${targetGroupId} 的专属注意力规则（立即生效，无需重启）：`,
+        `- 唤醒暗号: ${res.entry.codewords.length > 0 ? res.entry.codewords.join("、") : "（无）"}`,
+        `- 专属规则: ${res.entry.rules || "（无）"}`,
+      ].join("\n"),
     };
   }
 }

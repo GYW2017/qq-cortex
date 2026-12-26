@@ -7,6 +7,7 @@ import type { HeavyTaskCallbackPayload } from "./heavy-task-manager.ts";
 import type { AlarmRow, RuntimeDB, StoredMessage } from "../db.ts";
 import { schedulingMode, type AgentDriver, type TurnExecutionResult } from "../drivers/types.ts";
 import { TurnTrace, describeTurnError, wakeReasons } from "./turn-trace.ts";
+import { findMatchedGroupCodeword } from "../gate/group-attention-rules.ts";
 import { HardGuard } from "../gate/hard-guard.ts";
 import type { GateMode, GateStatsSnapshot, Local4BGate } from "../gate/local-4b-gate.ts";
 import {
@@ -249,6 +250,37 @@ export class TurnQueue {
     this.gate4b = opts.gate4b;
     this.memoryRoot = path.resolve(opts.memoryRoot);
     this.activityBus = opts.activityBus;
+  }
+
+  private readonly lastBuiltPromptMaxRowId = new Map<string, number>();
+
+  private msgHasStandaloneGroupCodeword(msg: ParsedInboundMessage, isPeerBot: boolean): boolean {
+    if (!msg.isGroup || isPeerBot || typeof this.gate4b.getGroupAttentionRule !== "function") {
+      return false;
+    }
+    const codewords = this.gate4b.getGroupAttentionRule(msg.groupId).codewords;
+    if (!codewords.length) return false;
+    return Boolean(
+      findMatchedGroupCodeword(msg.rawText || msg.renderedText, codewords)?.exactStandalone,
+    );
+  }
+
+  private batchHasStandaloneGroupCodeword(batch: PendingScopeBatch): boolean {
+    if (!batch.isGroup || typeof this.gate4b.getGroupAttentionRule !== "function") {
+      return false;
+    }
+    const codewords = this.gate4b.getGroupAttentionRule(batch.groupId).codewords;
+    if (!codewords.length) return false;
+    return batch.items.some(
+      (it) =>
+        !it.targetIsPeerBot &&
+        Boolean(
+          findMatchedGroupCodeword(
+            it.msg.rawText || it.msg.renderedText,
+            codewords,
+          )?.exactStandalone,
+        ),
+    );
   }
 
   setBrowserCallbackPostTurnHandler(
@@ -785,7 +817,11 @@ export class TurnQueue {
       }
 
       const existingPending = this.pendingBatches.get(msg.scopeKey);
-      if (!existingPending && hotStatus.coldCooldownRemainingSec > 0) {
+      if (
+        !existingPending &&
+        hotStatus.coldCooldownRemainingSec > 0 &&
+        !this.msgHasStandaloneGroupCodeword(msg, Boolean(isPeerBot))
+      ) {
         archive("冷群冷却中", 3);
         this.activityBus?.push({
           kind: "inbound",
@@ -976,6 +1012,9 @@ export class TurnQueue {
         const remainingCap = Math.max(80, batch.firstEnqueuedMs + gate.hot_max_wait_ms - now);
         delayMs = Math.min(gate.hot_extend_ms, remainingCap);
       }
+    } else if (this.batchHasStandaloneGroupCodeword(batch)) {
+      // 冷群命中本群专属独立唤醒暗号（如“滴滴”）时改走短防抖快检，无需苦等 15 秒冷群聚合窗
+      delayMs = gate.hot_debounce_ms;
     } else {
       delayMs = gate.cold_aggregate_ms;
     }
@@ -1104,7 +1143,11 @@ export class TurnQueue {
           });
           return;
         }
-        if (effectiveTier === 3 && hotStatus.coldCooldownRemainingSec > 0) {
+        if (
+          effectiveTier === 3 &&
+          hotStatus.coldCooldownRemainingSec > 0 &&
+          !this.batchHasStandaloneGroupCodeword(batch)
+        ) {
           trace.event("旁听归档", "冷群冷却中", { status: "skipped" });
           return;
         }
@@ -1409,6 +1452,7 @@ export class TurnQueue {
         conversationId: "", monologueText: "", lastStepContextTokens: 0, cumulativeInputTokens: 0 };
     }
     const finishedMs = Date.now();
+    let maxSeenRowId = this.lastBuiltPromptMaxRowId.get(scopeKey) ?? 0;
     const steeredCheckpoints = this.steeredByTurnId.get(turnId);
     if (steeredCheckpoints && steeredCheckpoints.length > 0) {
       this.steeredByTurnId.delete(turnId);
@@ -1424,6 +1468,13 @@ export class TurnQueue {
           for (const it of cp.items) {
             if (!this.db.isMessageRecalled(scopeKey, it.msg.platformMsgId)) {
               unconsumed.push(it);
+            }
+          }
+        } else {
+          for (const it of cp.items) {
+            const dbRow = this.db.getMessageByPlatformId?.(scopeKey, it.msg.platformMsgId);
+            if (dbRow && dbRow.id > maxSeenRowId) {
+              maxSeenRowId = dbRow.id;
             }
           }
         }
@@ -1457,6 +1508,14 @@ export class TurnQueue {
     }
     const outcome = delivery ?? (trace.blocked ? "blocked" : recalled && failed ? "canceled" :
       res.timedOut ? "timeout" : failed || trace.toolFailed ? "error" : "silent");
+    if (
+      !failed &&
+      !recalled &&
+      maxSeenRowId > 0 &&
+      typeof this.db.advanceScopeLastSeenMsgRowId === "function"
+    ) {
+      this.db.advanceScopeLastSeenMsgRowId(scopeKey, maxSeenRowId);
+    }
     trace.flushUnresolvedTools();
     const note = outcome === "blocked" ? "发送前拦截，未提交 QQ" : outcome === "canceled" ? "撤回中断，未重复回复" :
       failed ? failure : trace.hasTask ? "主对话结束，分身独立处理" :
@@ -1630,16 +1689,37 @@ export class TurnQueue {
       }
     }
 
-    // 2. 同域最近聊天流（清晰分隔历史背景与本轮新增未读）
+    // 2. 同域最近聊天流（三段式蓄水池衔接：已读历史背景 -> 门控静默期间暂存未读前情 -> 本轮触发唤醒最新消息）
     // Reserve room for *every* direct request first. Fill the rest with the
     // newest same-scope lines, without duplicating a pinned line or reviving a recall.
-    const windowSize = 18;
+    const lastSeenRowId =
+      opts.isGroup && typeof this.db.getScopeLastSeenMsgRowId === "function"
+        ? this.db.getScopeLastSeenMsgRowId(opts.scopeKey)
+        : 0;
+    const baseWindowSize = 18;
+    const maxReservoirWindowSize = 24;
     const pinned = new Set(opts.pinnedIds);
     // A later request may already be waiting while 4B or the first attempt ran.
     // Leave it for its own batch instead of answering it twice.
     const nextIds = new Set(this.pendingBatches.get(opts.scopeKey)?.items.map(it => it.msg.platformMsgId));
-    const history = this.db.getRecentMessages(opts.scopeKey, windowSize + Math.min(nextIds.size, windowSize))
-      .filter(m => !nextIds.has(m.platform_msg_id)).slice(-windowSize);
+    const candidateHistory = this.db
+      .getRecentMessages(opts.scopeKey, maxReservoirWindowSize + Math.min(nextIds.size, maxReservoirWindowSize))
+      .filter((m) => !nextIds.has(m.platform_msg_id));
+    const bufferedUnreadCount =
+      lastSeenRowId > 0
+        ? candidateHistory.filter(
+            (m) =>
+              m.id > lastSeenRowId &&
+              !opts.newMsgIds.has(m.platform_msg_id) &&
+              !m.is_self &&
+              m.distilled === 0,
+          ).length
+        : 0;
+    const windowSize =
+      bufferedUnreadCount > 6
+        ? Math.min(maxReservoirWindowSize, baseWindowSize + Math.min(6, bufferedUnreadCount - 4))
+        : baseWindowSize;
+    const history = candidateHistory.slice(-windowSize);
     const recent = history.filter(m => pinned.has(m.platform_msg_id));
     const found = new Set(recent.map(m => m.platform_msg_id));
     for (const id of pinned) {
@@ -1650,6 +1730,33 @@ export class TurnQueue {
     const remaining = windowSize - recent.length;
     if (remaining > 0) recent.push(...history.filter(m => !pinned.has(m.platform_msg_id)).slice(-remaining));
     recent.sort((a, b) => a.ts_ms - b.ts_ms || a.id - b.id);
+
+    const maxRecentRowId = recent.reduce((mx, m) => (m.id > mx ? m.id : mx), 0);
+    if (maxRecentRowId > 0) {
+      this.lastBuiltPromptMaxRowId.set(opts.scopeKey, maxRecentRowId);
+    }
+
+    // 蓄水池超窗未读前情摘录：若门控长时间未唤醒期间群里聊了超过 24 条消息才被 @ 或唤醒，
+    // 自动把早于当前 24 条窗口、但上次主脑醒来后尚未读过的蓄水池溢出消息浓缩进速览便签，彻底消除上下文断层
+    const earliestRecentRowId = recent.length > 0 ? recent[0]!.id : 0;
+    if (
+      lastSeenRowId > 0 &&
+      earliestRecentRowId > lastSeenRowId + 1 &&
+      typeof this.db.getUnreadReservoirOverflow === "function"
+    ) {
+      const overflowUnread = this.db
+        .getUnreadReservoirOverflow(opts.scopeKey, lastSeenRowId, earliestRecentRowId, 32)
+        .filter((m) => !nextIds.has(m.platform_msg_id));
+      if (overflowUnread.length > 0) {
+        const overflowDigest = overflowUnread
+          .slice(-10)
+          .map((m) => `${m.sender_name}: ${m.rendered_text.replace(/\r?\n+/g, " ").slice(0, 48)}`)
+          .join(" | ");
+        snapshotParts.push(
+          `[门控静默期更早未读前情摘录（共 ${overflowUnread.length} 条）] ${overflowDigest}`,
+        );
+      }
+    }
 
     // 双缓冲轮转过渡期防断层：仅在刚完成小睡轮转、即将开启新会话的首轮（conversation_id==='' 且 last_sleep_ms>0），
     // 若后台蒸馏期间涌入的未归档新消息超过 18 条常规窗口，将窗口前的过渡期消息摘要衔接进速览便签
@@ -1682,6 +1789,7 @@ export class TurnQueue {
     );
 
     const earlierLines: string[] = [];
+    const reservoirLines: string[] = [];
     const freshLines: string[] = [];
 
     for (const m of recent) {
@@ -1691,6 +1799,12 @@ export class TurnQueue {
       const botTag = !m.is_self && m.is_bot ? "[同群其他Bot]" : "";
       const directTag = pinned.has(m.platform_msg_id) && opts.isGroup ? "[本轮直接呼叫]" : "";
       const isFresh = opts.newMsgIds.has(m.platform_msg_id);
+      const isReservoirUnread =
+        !isFresh &&
+        lastSeenRowId > 0 &&
+        m.id > lastSeenRowId &&
+        !m.is_self &&
+        m.distilled === 0;
       const isQuotedOld = !isFresh && quotedOldIds.has(m.platform_msg_id);
       const quotedTag = isQuotedOld ? "[被本轮引用]" : "";
       const safeSender = String(m.sender_name ?? m.sender_id)
@@ -1703,11 +1817,16 @@ export class TurnQueue {
       const budgetedBody =
         isFresh || pinned.has(m.platform_msg_id)
           ? rawBody
-          : compactHistoricalTurnMessageBody(rawBody, { isQuoted: isQuotedOld });
+          : compactHistoricalTurnMessageBody(rawBody, {
+              isQuoted: isQuotedOld,
+              ...(isReservoirUnread ? { unquotedBudget: 960 } : {}),
+            });
       const safeBody = budgetedBody.replace(/\r?\n/g, "\n  │ ");
       const line = `[${t} msg_id=${m.platform_msg_id}] ${safeSender}(${m.sender_id})${ownerTag}${selfTag}${botTag}${directTag}${quotedTag}: ${safeBody}`;
       if (isFresh) {
         freshLines.push(line);
+      } else if (isReservoirUnread) {
+        reservoirLines.push(line);
       } else {
         earlierLines.push(line);
       }
@@ -1753,14 +1872,24 @@ export class TurnQueue {
     }
 
     const chatBlock =
-      earlierLines.length > 0 || freshLines.length > 0
-        ? [
-            "【本会话最近聊天记录】",
-            ...(earlierLines.length > 0 ? earlierLines : ["（无更早上下文）"]),
-            ...(freshLines.length > 0
-              ? ["--- 以上为历史背景 / 以下为本轮新增未读 ---", ...freshLines]
-              : []),
-          ].join("\n")
+      earlierLines.length > 0 || reservoirLines.length > 0 || freshLines.length > 0
+        ? reservoirLines.length > 0
+          ? [
+              "【本会话最近聊天记录】",
+              ...(earlierLines.length > 0 ? earlierLines : ["（无更早已读历史）"]),
+              "--- 以上为已读历史背景 / 以下为门控静默期间暂存的群内未读前情（供衔接刚才聊了什么，无需逐条补答） ---",
+              ...reservoirLines,
+              ...(freshLines.length > 0
+                ? ["--- 以上为未读前情铺垫 / 以下为本轮触发唤醒的最新消息 ---", ...freshLines]
+                : []),
+            ].join("\n")
+          : [
+              "【本会话最近聊天记录】",
+              ...(earlierLines.length > 0 ? earlierLines : ["（无更早上下文）"]),
+              ...(freshLines.length > 0
+                ? ["--- 以上为历史背景 / 以下为本轮新增未读 ---", ...freshLines]
+                : []),
+            ].join("\n")
         : "";
 
     return [

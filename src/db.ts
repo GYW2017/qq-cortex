@@ -33,6 +33,7 @@ export interface ScopeSessionRow {
   cumulative_input_tokens: number;
   last_active_ms: number;
   last_sleep_ms: number;
+  last_seen_msg_id?: number;
 }
 
 export interface StickerRow {
@@ -196,7 +197,8 @@ export class RuntimeDB {
         last_context_tokens INTEGER NOT NULL DEFAULT 0,
         cumulative_input_tokens INTEGER NOT NULL DEFAULT 0,
         last_active_ms INTEGER NOT NULL,
-        last_sleep_ms INTEGER NOT NULL DEFAULT 0
+        last_sleep_ms INTEGER NOT NULL DEFAULT 0,
+        last_seen_msg_id INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS turn_sent_log (
@@ -383,6 +385,17 @@ export class RuntimeDB {
     }
     if (!alarmCols.has("source_msg_id")) {
       this.db.exec(`ALTER TABLE alarms ADD COLUMN source_msg_id TEXT NOT NULL DEFAULT ''`);
+    }
+
+    const sessCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(${this.sessionTable})`).all() as Array<{ name?: string }>
+      ).map((c) => String(c.name ?? "")),
+    );
+    if (!sessCols.has("last_seen_msg_id")) {
+      this.db.exec(
+        `ALTER TABLE ${this.sessionTable} ADD COLUMN last_seen_msg_id INTEGER NOT NULL DEFAULT 0`,
+      );
     }
 
     const stickerCols = new Set(
@@ -780,6 +793,58 @@ export class RuntimeDB {
 
   listAllScopeSessions(): ScopeSessionRow[] {
     return this.db.prepare(`SELECT * FROM ${this.sessionTable}`).all() as unknown as ScopeSessionRow[];
+  }
+
+  /** 读取主会话上次已实际送入主脑阅读的最大消息行号 `messages.id`（0 表示尚未建立游标） */
+  getScopeLastSeenMsgRowId(scopeKey: string): number {
+    const row = this.db
+      .prepare(`SELECT last_seen_msg_id FROM ${this.sessionTable} WHERE scope_key = ?`)
+      .get(scopeKey) as { last_seen_msg_id?: number } | undefined;
+    return Number(row?.last_seen_msg_id ?? 0);
+  }
+
+  /** 单调推进主会话已送达主脑的最大消息行号 `messages.id`（小睡轮转与常规更新不会回退该游标） */
+  advanceScopeLastSeenMsgRowId(scopeKey: string, maxRowId: number): void {
+    const safeId = Math.max(0, Math.trunc(maxRowId));
+    if (safeId <= 0) return;
+    this.db
+      .prepare(`
+        INSERT INTO ${this.sessionTable}
+          (scope_key, conversation_id, model_id, persona_hash, last_context_tokens, cumulative_input_tokens, last_active_ms, last_sleep_ms, last_seen_msg_id)
+        VALUES (?, '', '', '', 0, 0, ?, 0, ?)
+        ON CONFLICT(scope_key) DO UPDATE SET
+          last_seen_msg_id = CASE
+            WHEN excluded.last_seen_msg_id > ${this.sessionTable}.last_seen_msg_id
+            THEN excluded.last_seen_msg_id
+            ELSE ${this.sessionTable}.last_seen_msg_id
+          END
+      `)
+      .run(scopeKey, Date.now(), safeId);
+  }
+
+  /** 查询蓄水池中超出主对话即时滑窗的更早未读群消息（`afterRowId < id < beforeRowId`，排除撤回、机器人自身与漫游回填旧历史） */
+  getUnreadReservoirOverflow(
+    scopeKey: string,
+    afterRowId: number,
+    beforeRowId: number,
+    limit = 32,
+  ): StoredMessage[] {
+    if (afterRowId <= 0 || beforeRowId <= afterRowId + 1) return [];
+    const safeLimit = Math.min(80, Math.max(1, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM messages
+        WHERE scope_key = ?
+          AND id > ?
+          AND id < ?
+          AND is_recalled = 0
+          AND is_self = 0
+          AND distilled = 0
+        ORDER BY id DESC
+        LIMIT ?
+      `)
+      .all(scopeKey, afterRowId, beforeRowId, safeLimit) as unknown as StoredMessage[];
+    return rows.reverse();
   }
 
   /** 宁漏勿重：发送前先登记 in_flight，同一 (turn_id, segment_idx) 若已存在则拒绝重复发送 */

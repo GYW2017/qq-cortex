@@ -676,17 +676,35 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "life_update_interests",
-    description: "更新近期你额外感兴趣的群聊话题关键词（帮助本地注意力过滤器在群友聊到这些词时优先拍醒你）。",
+    description:
+      "查看或热更新按群隔离的专属注意力门控规则、唤醒暗号与关注话题（无需重启立即生效）。优先按会话隔离配置当前群的唤醒暗号（codewords）与自然语言注意力规则（group_rules，如重点关注话题或免打扰避讳场景），未配置时自动回退全局默认规则；修改与清空群专属规则仅限机器人主人触发。",
     inputSchema: {
       type: "object",
       properties: {
+        action: {
+          type: "string",
+          enum: ["set", "get", "clear"],
+          description: "可选：'set' 更新配置（默认）、'get' 查看当前群生效的专属规则与暗号、'clear' 清空当前群专属配置回退全局默认",
+        },
+        group_id: {
+          type: "string",
+          description: "可选：仅主人在私聊跨群管理时填入目标纯数字群号；在群聊内默认锁定当前群无需填写",
+        },
+        codewords: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：当前群专属的唤醒暗号列表（最多 12 个，每个 2~24 字，如 ['滴滴', '呼叫小龙']；传空数组可清空暗号）",
+        },
+        group_rules: {
+          type: "string",
+          description: "可选：当前群专属的自然语言注意力补充规则（最多 600 字，描述本群何时多接话、何时安静避让；禁止写所有消息一律唤醒）",
+        },
         keywords: {
           type: "array",
           items: { type: "string" },
-          description: "最多 20 个简短话题关键词",
+          description: "可选：最多 20 个简短近期关注话题关键词",
         },
       },
-      required: ["keywords"],
     },
   },
   {

@@ -2,6 +2,19 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.14.0] - 2026-12-26
+
+### Added & Improved
+- **Per-Group Hot-Reloaded Attention Rules & Wake Codewords (`src/gate/group-attention-rules.ts` / `Local4BGate` / `LifeMcpService` / WebUI)**:
+  - Adopted a two-layer attention-rule architecture combining the read-only global baseline (`config/persona/attention_rules.md`) with per-group natural-language attention preferences and soft-wake codewords stored in `memory/public/groups/<gid>.attention.md` (`mtime`-cached for `0ms` zero-restart hot reload).
+  - Upgraded `life_update_interests` in-place (`0` main-chat tool schema bloat, preserving full `Codex` schema parity) with `action: "set" | "get" | "clear"`, `group_id`, `codewords`, `group_rules`, and global `keywords`: strictly requires `owner_qq` authorization for all mutations, locks group-chat invocations to the current `group:<gid>`, and enforces anti-prompt-injection & anti-DoS validation (blocking wildcard punctuation/1-char triggers, prompt-override directives, URLs, and oversized payloads).
+  - Matching a group codeword bypasses `Local4BGate`'s blind 1-token cold `logprobs` fast-suppress into full contextual 4B evaluation (preventing homonym false-wakes while catching genuine summons), and standalone codeword pings in cold groups bypass `cold_cooldown_sec` and flush on the fast `hot_debounce_ms` timer instead of waiting `15s`.
+  - Added `GET/PUT /api/webui/groups/attention` (CSRF-protected) and an inline per-group codeword & rule editor in the WebUI group policy matrix (`tblGroupPolicies`).
+- **Three-Tier Reservoir Unread Continuity & Zero-LLM Overflow Digest (`RuntimeDB.last_seen_msg_id` / `TurnQueue`)**:
+  - Added an online-migrated monotonic SQLite cursor `last_seen_msg_id` on `${sessionTable}` (`scope_sessions` / `codex_scope_sessions`), preserved automatically across `SleepRunner` session rotations.
+  - Upgraded `TurnQueue` wake prompt assembly into a three-tier layout separating `[已读历史背景]` (`id <= last_seen_msg_id`) -> `[门控静默期间暂存的群内未读前情]` (gate-ignored/deferred messages in `last_seen_msg_id < id < minBatchRowId`, given an elastic window up to `24` messages and an expanded `960`-char per-message budget) -> `[本轮触发唤醒的最新消息]`.
+  - When quiet-period backlog exceeds the `24`-message window, `RuntimeDB.getUnreadReservoirOverflow` synthesizes a zero-LLM `[门控静默期更早未读前情摘录]` header so earlier unread discussions are never silently lost; `last_seen_msg_id` advances only after non-failed, non-recalled turns (including consumed `PreInvocation` steered messages), keeping unread context intact across transient timeouts.
+
 ## [2.13.0] - 2026-12-26
 
 ### Added & Hardened

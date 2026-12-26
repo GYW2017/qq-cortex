@@ -1626,7 +1626,41 @@ function populateVisualConfigForm() {
   }
 
   renderGlobalToolPolicyChecks();
+  await refreshGroupAttentionCache();
   renderGroupPolicyTable();
+}
+
+async function refreshGroupAttentionCache() {
+  state.groupAttentionByGid = state.groupAttentionByGid || {};
+  try {
+    const res = await api("/api/webui/groups/attention");
+    const nextMap = {};
+    if (res && Array.isArray(res.items)) {
+      for (const item of res.items) {
+        if (item && item.groupId) {
+          nextMap[item.groupId] = item;
+        }
+      }
+    }
+    state.groupAttentionByGid = nextMap;
+  } catch {
+    /* ignore */
+  }
+}
+
+function openGroupAttentionEditor(gid) {
+  state.editingGroupAttentionGid = gid;
+  const box = document.getElementById("groupAttnEditorBox");
+  const titleEl = document.getElementById("groupAttnEditorTitle");
+  const cwEl = document.getElementById("inpGroupAttnCodewords");
+  const rulesEl = document.getElementById("txtGroupAttnRules");
+  if (!box || !titleEl || !cwEl || !rulesEl) return;
+  const gName = state.groupNames && state.groupNames[gid] ? ` (${state.groupNames[gid]})` : "";
+  const cur = (state.groupAttentionByGid && state.groupAttentionByGid[gid]) || { codewords: [], rules: "" };
+  titleEl.textContent = `定制群 ${gid}${gName} 的专属唤醒暗号与注意力规则`;
+  cwEl.value = Array.isArray(cur.codewords) ? cur.codewords.join(", ") : "";
+  rulesEl.value = cur.rules || "";
+  box.classList.remove("hidden");
 }
 
 const VISUAL_TOOL_CAPABILITIES = [
@@ -1684,6 +1718,7 @@ function getAllConfiguredGroupIds() {
     ...(g.blocked_groups || []),
     ...(g.nsfw_sticker_blocked_groups || []),
     ...Object.keys((state.configDraft.tools_policy && state.configDraft.tools_policy.by_group) || {}),
+    ...Object.keys(state.groupAttentionByGid || {}),
     ...Object.keys(state.groupNames || {}),
   ]);
   return [...set].filter(Boolean).sort();
@@ -1810,6 +1845,41 @@ function renderGroupPolicyTable() {
     tdCaps.appendChild(capsWrap);
     tr.appendChild(tdCaps);
 
+    const tdAttn = document.createElement("td");
+    const attnWrap = document.createElement("div");
+    attnWrap.className = "row-gap-8 wrap";
+    const attnItem = state.groupAttentionByGid && state.groupAttentionByGid[gid];
+    const hasCustomAttn =
+      attnItem && ((Array.isArray(attnItem.codewords) && attnItem.codewords.length > 0) || Boolean(attnItem.rules));
+    const badge = document.createElement("span");
+    badge.className = hasCustomAttn ? "tag tag-ok" : "text-xs text-muted";
+    if (hasCustomAttn) {
+      const parts = [];
+      if (attnItem.codewords && attnItem.codewords.length > 0) {
+        parts.push(`暗号×${attnItem.codewords.length}`);
+      }
+      if (attnItem.rules) {
+        parts.push("专属规则");
+      }
+      badge.textContent = parts.join(" · ");
+      badge.title = [
+        attnItem.codewords && attnItem.codewords.length ? `暗号: ${attnItem.codewords.join(", ")}` : "",
+        attnItem.rules || "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    } else {
+      badge.textContent = "全局默认";
+    }
+    const btnEditAttn = document.createElement("button");
+    btnEditAttn.type = "button";
+    btnEditAttn.className = "btn btn-ghost btn-sm";
+    btnEditAttn.textContent = hasCustomAttn ? "修改规则" : "定制规则";
+    btnEditAttn.addEventListener("click", () => openGroupAttentionEditor(gid));
+    attnWrap.append(badge, btnEditAttn);
+    tdAttn.appendChild(attnWrap);
+    tr.appendChild(tdAttn);
+
     tbody.appendChild(tr);
   }
 }
@@ -1826,6 +1896,52 @@ document.getElementById("btnAddGroupRow").addEventListener("click", () => {
   renderGroupPolicyTable();
   markConfigDirty(true);
 });
+
+if (document.getElementById("btnCloseGroupAttnEditor")) {
+  document.getElementById("btnCloseGroupAttnEditor").addEventListener("click", () => {
+    document.getElementById("groupAttnEditorBox").classList.add("hidden");
+  });
+  document.getElementById("btnSaveGroupAttn").addEventListener("click", async () => {
+    const gid = state.editingGroupAttentionGid;
+    if (!gid) return;
+    const codewordsRaw = document.getElementById("inpGroupAttnCodewords").value;
+    const rules = document.getElementById("txtGroupAttnRules").value;
+    try {
+      const r = await api("/api/webui/groups/attention", {
+        method: "PUT",
+        body: JSON.stringify({ groupId: gid, codewords: codewordsRaw, rules }),
+      });
+      state.groupAttentionByGid = state.groupAttentionByGid || {};
+      if (r.entry && ((r.entry.codewords && r.entry.codewords.length) || r.entry.rules)) {
+        state.groupAttentionByGid[gid] = r.entry;
+      } else {
+        delete state.groupAttentionByGid[gid];
+      }
+      renderGroupPolicyTable();
+      toast(`群 ${gid} 专属注意力规则已热生效`);
+    } catch (e) {
+      toast(`保存失败: ${e.message || e}`, true);
+    }
+  });
+  document.getElementById("btnClearGroupAttn").addEventListener("click", async () => {
+    const gid = state.editingGroupAttentionGid;
+    if (!gid) return;
+    try {
+      await api("/api/webui/groups/attention", {
+        method: "PUT",
+        body: JSON.stringify({ groupId: gid, codewords: [], rules: "" }),
+      });
+      if (state.groupAttentionByGid) delete state.groupAttentionByGid[gid];
+      document.getElementById("inpGroupAttnCodewords").value = "";
+      document.getElementById("txtGroupAttnRules").value = "";
+      document.getElementById("groupAttnEditorBox").classList.add("hidden");
+      renderGroupPolicyTable();
+      toast(`群 ${gid} 已清空专属规则并回退全局默认`);
+    } catch (e) {
+      toast(`清空失败: ${e.message || e}`, true);
+    }
+  });
+}
 
 document.querySelectorAll("#cfgVisualPane input, #cfgVisualPane select").forEach((el) => {
   el.addEventListener("input", () => markConfigDirty(true));

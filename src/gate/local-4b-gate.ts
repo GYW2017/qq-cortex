@@ -2,6 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ConfigManager } from "../config.ts";
 import type { StoredMessage } from "../db.ts";
+import {
+  findMatchedGroupCodeword,
+  formatGroupAttentionPromptSection,
+  GroupAttentionRuleStore,
+  type GroupAttentionRuleEntry,
+} from "./group-attention-rules.ts";
 
 export type GateMode = "hot" | "cold";
 export type GateAction = "wake" | "defer" | "ignore" | "fast_ignore" | "fail_silent";
@@ -288,6 +294,7 @@ function isEligibleForColdLogprobsPrefilter(opts: {
   hasPriorTopic: boolean;
   icebreakerApplied: boolean;
   newBatch: readonly StoredMessage[];
+  groupCodewords?: readonly string[];
 }): boolean {
   if (opts.mode !== "cold" || !opts.enabled || opts.hasPriorTopic || opts.icebreakerApplied) {
     return false;
@@ -298,6 +305,9 @@ function isEligibleForColdLogprobsPrefilter(opts: {
   let totalChars = 0;
   for (const m of opts.newBatch) {
     const text = String(m.rendered_text ?? "").trim();
+    if (opts.groupCodewords?.length && findMatchedGroupCodeword(text, opts.groupCodewords)) {
+      return false;
+    }
     totalChars += [...text].length;
     if (totalChars > 42) return false;
     if (/[?？]|https?:\/\/|\[(?:图片|短视频|语音|分享卡片|合并转发)/i.test(text)) {
@@ -313,6 +323,7 @@ function isEligibleForColdLogprobsPrefilter(opts: {
 export class Local4BGate {
   private readonly configMgr: ConfigManager;
   private readonly interestsPath: string;
+  private readonly groupAttentionStore: GroupAttentionRuleStore;
   /** groupId -> consecutive skipped ambient batches */
   private readonly skippedBatchesByGroup = new Map<string, number>();
   private readonly groupTopics = new Map<string, GroupTopic>();
@@ -328,9 +339,39 @@ export class Local4BGate {
     errors: 0,
   };
 
-  constructor(configMgr: ConfigManager, stateDir: string) {
+  constructor(configMgr: ConfigManager, stateDir: string, memoryRoot?: string) {
     this.configMgr = configMgr;
-    this.interestsPath = path.join(path.resolve(stateDir), "dynamic_interests.json");
+    const resolvedState = path.resolve(stateDir);
+    this.interestsPath = path.join(resolvedState, "dynamic_interests.json");
+    const effectiveMemoryRoot = memoryRoot
+      ? path.resolve(memoryRoot)
+      : configMgr.rootDir
+        ? path.join(configMgr.rootDir, "memory")
+        : path.join(path.dirname(resolvedState), "memory");
+    this.groupAttentionStore = new GroupAttentionRuleStore(effectiveMemoryRoot);
+  }
+
+  get ownerQq(): string {
+    return String(this.configMgr.snapshot?.config?.bot?.owner_qq ?? "").trim();
+  }
+
+  getGroupAttentionRule(groupId: string): GroupAttentionRuleEntry {
+    return this.groupAttentionStore.get(groupId);
+  }
+
+  setGroupAttentionRule(
+    groupId: string,
+    input: { codewords?: readonly unknown[]; rules?: unknown },
+  ): { ok: true; entry: GroupAttentionRuleEntry } | { ok: false; error: string } {
+    return this.groupAttentionStore.set(groupId, input);
+  }
+
+  clearGroupAttentionRule(groupId: string): boolean {
+    return this.groupAttentionStore.clear(groupId);
+  }
+
+  listAllGroupAttentionRules(): GroupAttentionRuleEntry[] {
+    return this.groupAttentionStore.listAll();
   }
 
   getStats(): GateStatsSnapshot {
@@ -569,10 +610,13 @@ export class Local4BGate {
       ? extractBasePersonaSummary(snap.personaText)
       : "";
     const dynamicKeywords = this.getDynamicInterests();
+    const groupAttention = this.getGroupAttentionRule(opts.groupId);
+    const groupAttentionSection = formatGroupAttentionPromptSection(groupAttention);
     const systemParts = [
       snap.attentionRulesText.replace(LEGACY_GATE_EXAMPLE, ""),
       personaSummary ? `【当前角色基础定位】\n${personaSummary}` : "",
       dynamicKeywords.length > 0 ? `【近期额外关注话题词】${dynamicKeywords.join("、")}` : "",
+      groupAttentionSection,
       TOPIC_RULES,
     ].filter(Boolean);
     const systemPrompt = systemParts.join("\n\n");
@@ -607,12 +651,14 @@ export class Local4BGate {
           hasPriorTopic: Boolean(priorTopic),
           icebreakerApplied,
           newBatch,
+          groupCodewords: groupAttention.codewords,
         })
       ) {
         const fastSystemPrompt = [
           snap.attentionRulesText.replace(LEGACY_GATE_EXAMPLE, ""),
           personaSummary ? `【当前角色基础定位】\n${personaSummary}` : "",
           dynamicKeywords.length > 0 ? `【近期额外关注话题词】${dynamicKeywords.join("、")}` : "",
+          groupAttentionSection,
           "【极速初筛输出格式】只输出一个英文单词 ignore 或 wake（普通闲聊水群输出 ignore，确有高价值接话或答疑契机输出 wake），严禁输出标点、解释或 JSON。",
         ]
           .filter(Boolean)

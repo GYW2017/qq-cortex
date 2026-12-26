@@ -9,6 +9,7 @@ import type { RuntimeDB, ScopeSessionRow, StickerRow } from "../db.ts";
 import type { DrawingManager } from "../drawing/image-provider.ts";
 import type { AgentDriver } from "../drivers/types.ts";
 import type { ExtensionRegistry } from "../extensions/registry.ts";
+import { GroupAttentionRuleStore } from "../gate/group-attention-rules.ts";
 import type { Local4BGate } from "../gate/local-4b-gate.ts";
 import type { QqMcpService } from "../mcp/qq-mcp.ts";
 import {
@@ -1436,6 +1437,67 @@ export class WebUiController {
         dynamicInterests: savedInterests,
       });
       return;
+    }
+
+    if (pathname === "/api/webui/groups/attention") {
+      const fallbackStore = new GroupAttentionRuleStore(this.memoryRoot);
+      if (method === "GET") {
+        const gid = String(urlObj.searchParams.get("groupId") ?? "").trim();
+        if (gid) {
+          if (!/^[1-9]\d{4,19}$/.test(gid)) {
+            sendJson(res, 400, { ok: false, error: "无效的群号参数 groupId" });
+            return;
+          }
+          const entry =
+            typeof this.gate4b.getGroupAttentionRule === "function"
+              ? this.gate4b.getGroupAttentionRule(gid)
+              : fallbackStore.get(gid);
+          sendJson(res, 200, { ok: true, entry });
+          return;
+        }
+        const items =
+          typeof this.gate4b.listAllGroupAttentionRules === "function"
+            ? this.gate4b.listAllGroupAttentionRules()
+            : fallbackStore.listAll();
+        sendJson(res, 200, { ok: true, items });
+        return;
+      }
+
+      if (method === "PUT") {
+        const body = await readBodyJson(req);
+        const gid = String(body.groupId ?? "").trim();
+        if (!/^[1-9]\d{4,19}$/.test(gid)) {
+          sendJson(res, 400, { ok: false, error: "请提供有效的纯数字 QQ 群号 groupId" });
+          return;
+        }
+        const rawCodewords = Array.isArray(body.codewords)
+          ? body.codewords
+          : typeof body.codewords === "string"
+            ? body.codewords
+                .split(/[,，、;；\r\n]+/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [];
+        const rawRules = String(body.rules ?? "");
+        const result =
+          typeof this.gate4b.setGroupAttentionRule === "function"
+            ? this.gate4b.setGroupAttentionRule(gid, { codewords: rawCodewords, rules: rawRules })
+            : fallbackStore.set(gid, { codewords: rawCodewords, rules: rawRules });
+        if (!result.ok) {
+          sendJson(res, 400, { ok: false, error: result.error });
+          return;
+        }
+        this.activityBus.push({
+          kind: "config",
+          scopeKey: `group:${gid}`,
+          summary:
+            result.entry.codewords.length === 0 && !result.entry.rules
+              ? `WebUI 清空群 ${gid} 专属注意力规则（回退全局默认）`
+              : `WebUI 热更新群 ${gid} 专属注意力规则 (暗号=${result.entry.codewords.length}个, 规则=${[...result.entry.rules].length}字)`,
+        });
+        sendJson(res, 200, { ok: true, entry: result.entry });
+        return;
+      }
     }
 
     // -----------------------------------------------------------------------

@@ -386,10 +386,32 @@
                   <th>禁发限制级表情</th>
                   <th>允许 AI 绘画</th>
                   <th>本群工具能力开关（取消勾选即禁用）</th>
+                  <th>专属暗号 / 注意力规则</th>
                 </tr>
               </thead>
               <tbody id="tbodyGroupPolicies"></tbody>
             </table>
+            <div id="groupAttnEditorBox" class="card mt-12 hidden" style="border-style:dashed">
+              <div class="card-head">
+                <span class="card-title" id="groupAttnEditorTitle">定制本群专属唤醒暗号与注意力补充规则</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnCloseGroupAttnEditor">收起</button>
+              </div>
+              <div class="text-muted text-xs mb-8">
+                独立保存在本地 memory/public/groups/&lt;群号&gt;.attention.md，仅对所选群生效，保存后 0 秒热生效无需重启；留空则自动回退至全局默认注意力规则。
+              </div>
+              <div class="form-grid-4">
+                <label style="grid-column: span 4">本群唤醒暗号（多个用逗号分隔，最多 12 个，每个 2~24 字，如：滴滴, 呼叫小龙）
+                  <input type="text" id="inpGroupAttnCodewords" class="input" placeholder="例如：滴滴, 呼叫小龙" />
+                </label>
+                <label style="grid-column: span 4">本群自然语言注意力补充规则（最多 600 字，描述本群聊哪些话题多冒泡、聊哪些话题安静旁听）
+                  <textarea id="txtGroupAttnRules" class="input" rows="3" placeholder="例如：大家聊守望先锋6v6、独立游戏、AI 工具排错时积极接话；聊跑团剧情演绎时安静旁听不插嘴。"></textarea>
+                </label>
+              </div>
+              <div class="row-gap-8 mt-12">
+                <button type="button" class="btn btn-primary btn-sm" id="btnSaveGroupAttn">立即热保存本群规则</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnClearGroupAttn">清空回退全局默认</button>
+              </div>
+            </div>
           </div>
 
           <div class="card mt-16">
