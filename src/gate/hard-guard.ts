@@ -1,10 +1,13 @@
 import type { AppConfig } from "../config.ts";
+import { extractCleanAuthorText } from "../qq/onebot-client.ts";
 
 export interface InboundGateContext {
   scopeKey: string;
   isGroup: boolean;
   groupId: string;
   senderId: string;
+  /** 仅发言人本人外层纯文本（剥离引用、合并转发与卡片标题，防他人嵌套文本误触发直呼唤醒） */
+  authorText?: string;
   rawText: string;
   mentionsSelf: boolean;
   mentionedUserIds: string[];
@@ -96,8 +99,12 @@ export class HardGuard {
     const isOwner = ctx.senderId === cfg.bot.owner_qq;
     const isPeerBot = cfg.gate.peer_bots.includes(ctx.senderId);
 
-    // 3. 判定是否直达呼叫本机（私聊 / @本机 / 回复本机 / 提及机器人名字与别称）
-    const lowerText = ctx.rawText.toLowerCase();
+    // 3. 判定是否直达呼叫本机（私聊 / @本机 / 回复本机 / 发言人本人在 authorText 中提及机器人名字与别称）
+    const speakerText =
+      ctx.authorText !== undefined
+        ? extractCleanAuthorText(ctx.authorText)
+        : extractCleanAuthorText(ctx.rawText);
+    const lowerText = speakerText.toLowerCase();
     const mentionsAlias = cfg.bot.aliases.some((alias) => lowerText.includes(alias.toLowerCase()));
     const replyToSelf = ctx.replyToSenderId !== "" && ctx.replyToSenderId === cfg.bot.self_qq;
     const isDirect = !ctx.isGroup || ctx.mentionsSelf || replyToSelf || mentionsAlias;

@@ -4,7 +4,7 @@ import path from "node:path";
 import type { ConfigManager } from "../config.ts";
 import type { BrowserGameCallbackPayload } from "../browser/browser-task-manager.ts";
 import type { HeavyTaskCallbackPayload } from "./heavy-task-manager.ts";
-import type { AlarmRow, RuntimeDB, StoredMessage } from "../db.ts";
+import { extractInlineQuotedMsgIds, type AlarmRow, type RuntimeDB, type StoredMessage } from "../db.ts";
 import { schedulingMode, type AgentDriver, type TurnExecutionResult } from "../drivers/types.ts";
 import { TurnTrace, describeTurnError, wakeReasons } from "./turn-trace.ts";
 import { findMatchedGroupCodeword } from "../gate/group-attention-rules.ts";
@@ -16,6 +16,7 @@ import {
   prefersDirectBuiltinDraw,
   type ActiveTurnAuth,
 } from "../guard/pre-tool-hook.ts";
+import { evaluateToolPolicy } from "../guard/tool-policy.ts";
 import {
   buildCompactPersonWakeSummary,
   rollbackRecalledMessageFromMemory,
@@ -23,7 +24,11 @@ import {
 import { extractActiveReplyGuidanceFromPersonRaw } from "../memory/reply-preferences.ts";
 import { TopicThreadTracker } from "../gate/topic-thread-tracker.ts";
 import { formatAlarmRepeatLabel, parseAlarmRepeatRule } from "./alarm-timing.ts";
-import type { ParsedInboundMessage, RecallNoticeEvent } from "../qq/onebot-client.ts";
+import {
+  extractCleanAuthorText,
+  type ParsedInboundMessage,
+  type RecallNoticeEvent,
+} from "../qq/onebot-client.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
 
 export type WakeTier = 1 | 2 | 3;
@@ -253,6 +258,43 @@ export class TurnQueue {
   }
 
   private readonly lastBuiltPromptMaxRowId = new Map<string, number>();
+  /** 活跃主聊轮次正在消费的本轮消息与被引用父消息 ID 集合，供级联撤回实时比对刹停 */
+  private readonly activeTurnSourceIds = new Map<string, Set<string>>();
+  /** 因被引用父消息撤回而被级联撤销的子消息 ID 墓碑（防瞬态超时重试复活已撤销的引用提问） */
+  private readonly cascadeWithdrawnByScope = new Map<string, Set<string>>();
+
+  private resolveInboundAuthorText(msg: ParsedInboundMessage): string {
+    if (msg.authorText !== undefined) {
+      return extractCleanAuthorText(msg.authorText);
+    }
+    if (msg.rawText) {
+      return extractCleanAuthorText(msg.rawText);
+    }
+    return extractCleanAuthorText(msg.renderedText);
+  }
+
+  private noteCascadeWithdrawn(scopeKey: string, msgIds: Iterable<string>): void {
+    let set = this.cascadeWithdrawnByScope.get(scopeKey);
+    if (!set) {
+      set = new Set<string>();
+      this.cascadeWithdrawnByScope.set(scopeKey, set);
+    }
+    for (const id of msgIds) {
+      if (!id) continue;
+      set.add(id);
+      if (set.size > 256) {
+        const oldest = set.keys().next().value;
+        if (oldest) set.delete(oldest);
+      }
+    }
+  }
+
+  private isItemWithdrawnOrQuoteRecalled(scopeKey: string, msg: ParsedInboundMessage): boolean {
+    if (this.db.isMessageRecalled(scopeKey, msg.platformMsgId)) return true;
+    if (this.cascadeWithdrawnByScope.get(scopeKey)?.has(msg.platformMsgId)) return true;
+    if (msg.replyToMsgId && this.db.isMessageRecalled(scopeKey, msg.replyToMsgId)) return true;
+    return false;
+  }
 
   private msgHasStandaloneGroupCodeword(msg: ParsedInboundMessage, isPeerBot: boolean): boolean {
     if (!msg.isGroup || isPeerBot || typeof this.gate4b.getGroupAttentionRule !== "function") {
@@ -260,9 +302,9 @@ export class TurnQueue {
     }
     const codewords = this.gate4b.getGroupAttentionRule(msg.groupId).codewords;
     if (!codewords.length) return false;
-    return Boolean(
-      findMatchedGroupCodeword(msg.rawText || msg.renderedText, codewords)?.exactStandalone,
-    );
+    const authorOnly = this.resolveInboundAuthorText(msg);
+    if (!authorOnly) return false;
+    return Boolean(findMatchedGroupCodeword(authorOnly, codewords)?.exactStandalone);
   }
 
   private batchHasStandaloneGroupCodeword(batch: PendingScopeBatch): boolean {
@@ -271,16 +313,11 @@ export class TurnQueue {
     }
     const codewords = this.gate4b.getGroupAttentionRule(batch.groupId).codewords;
     if (!codewords.length) return false;
-    return batch.items.some(
-      (it) =>
-        !it.targetIsPeerBot &&
-        Boolean(
-          findMatchedGroupCodeword(
-            it.msg.rawText || it.msg.renderedText,
-            codewords,
-          )?.exactStandalone,
-        ),
-    );
+    return batch.items.some((it) => {
+      if (it.targetIsPeerBot) return false;
+      const authorOnly = this.resolveInboundAuthorText(it.msg);
+      return Boolean(authorOnly && findMatchedGroupCodeword(authorOnly, codewords)?.exactStandalone);
+    });
   }
 
   setBrowserCallbackPostTurnHandler(
@@ -366,7 +403,7 @@ export class TurnQueue {
     const steerable: QueuedBatchItem[] = [];
     const remaining: QueuedBatchItem[] = [];
     for (const it of pending.items) {
-      if (this.db.isMessageRecalled(scopeKey, it.msg.platformMsgId)) {
+      if (this.isItemWithdrawnOrQuoteRecalled(scopeKey, it.msg)) {
         continue;
       }
       const eligible =
@@ -423,11 +460,21 @@ export class TurnQueue {
     }
     if (
       steerable.some(
-        (x) => !x.targetIsPeerBot && prefersDirectBuiltinDraw(x.msg.rawText || x.msg.renderedText),
+        (x) => !x.targetIsPeerBot && prefersDirectBuiltinDraw(this.resolveInboundAuthorText(x.msg)),
       )
     ) {
       turn.explicitBuiltinDraw = true;
       turn.unlockedBuiltinFallback = true;
+    }
+    const activeSources = this.activeTurnSourceIds.get(scopeKey);
+    if (activeSources) {
+      for (const it of steerable) {
+        activeSources.add(it.msg.platformMsgId);
+        if (it.msg.replyToMsgId) activeSources.add(it.msg.replyToMsgId);
+        for (const qid of extractInlineQuotedMsgIds(it.msg.renderedText)) {
+          activeSources.add(qid);
+        }
+      }
     }
     if (turn.outboundBubbles > 0) {
       turn.reattachQuoteOnResult = true;
@@ -717,17 +764,20 @@ export class TurnQueue {
       is_self: 0,
       raw_text: msg.rawText,
       rendered_text: msg.renderedText,
+      reply_to_msg_id: msg.replyToMsgId,
       media_json: JSON.stringify(msg.mediaIds),
       ts_ms: msg.tsMs,
     });
     if (!inserted) return; // A reconnected OneBot may replay the same event.
 
+    const authorText = this.resolveInboundAuthorText(msg);
     const decision = this.hardGuard.evaluate(
       {
         scopeKey: msg.scopeKey,
         isGroup: msg.isGroup,
         groupId: msg.groupId,
         senderId: msg.senderId,
+        authorText,
         rawText: msg.rawText,
         mentionsSelf: msg.mentionsSelf,
         mentionedUserIds: msg.mentionedUserIds,
@@ -860,12 +910,25 @@ export class TurnQueue {
     );
   }
 
-  /** ISS-11: 单条精确撤回清理 + 联动回滚已落盘印象卡/会话记忆中的关联引用 + 已入会话时自动轮换失效 conversation_id */
+  /** ISS-11 + v2.15.0: 单条精确撤回 + 引用链级联追踪清理 + 子孙消息内联引用擦除 + 在途轮次/分身联动中止 */
   async handleRecall(evt: RecallNoticeEvent): Promise<void> {
     if (evt.scopeKey.startsWith("group:")) this.gate4b.clearGroupTopic?.(evt.scopeKey.slice(6));
-    this.driver.tasks?.pool.cancel(evt.scopeKey, evt.platformMsgId, "recalled");
     const recalledRow = this.db.getMessageByPlatformId(evt.scopeKey, evt.platformMsgId);
-    this.db.markMessageRecalled(evt.scopeKey, evt.platformMsgId);
+    const cascade =
+      typeof this.db.markMessageRecalledWithCascade === "function"
+        ? this.db.markMessageRecalledWithCascade(evt.scopeKey, evt.platformMsgId)
+        : {
+            recalled: this.db.markMessageRecalled(evt.scopeKey, evt.platformMsgId),
+            cascadeDependentIds: [] as string[],
+            scrubbedCount: 0,
+          };
+    const allWithdrawnIds = new Set<string>([evt.platformMsgId, ...cascade.cascadeDependentIds]);
+    if (cascade.cascadeDependentIds.length > 0) {
+      this.noteCascadeWithdrawn(evt.scopeKey, cascade.cascadeDependentIds);
+    }
+    for (const wid of allWithdrawnIds) {
+      this.driver.tasks?.pool.cancel(evt.scopeKey, wid, "recalled");
+    }
     this.db.clearInactiveConversation(evt.scopeKey);
     await rollbackRecalledMessageFromMemory({
       memoryRoot: this.memoryRoot,
@@ -879,11 +942,23 @@ export class TurnQueue {
     const pending = this.pendingBatches.get(evt.scopeKey);
     if (pending) {
       const before = pending.items.length;
-      pending.items = pending.items.filter((it) => it.msg.platformMsgId !== evt.platformMsgId);
+      pending.items = pending.items.filter(
+        (it) =>
+          !allWithdrawnIds.has(it.msg.platformMsgId) &&
+          !(it.msg.replyToMsgId && allWithdrawnIds.has(it.msg.replyToMsgId)),
+      );
       if (pending.items.length < before) {
         removedFromPending = true;
-        pending.trace.event("消息撤回", pending.items.length ? "已移除撤回消息，保留同批其他消息" : "本批消息均已撤回",
-          pending.items.length ? {} : { status: "canceled" });
+        const cascadedOnly = !pending.items.length && cascade.cascadeDependentIds.length > 0;
+        pending.trace.event(
+          "消息撤回",
+          pending.items.length
+            ? "已移除撤回消息及级联引用提问，保留同批其他无关消息"
+            : cascadedOnly
+              ? "被引用原消息已撤回，级联取消关联提问"
+              : "本批消息均已撤回",
+          pending.items.length ? {} : { status: "canceled" },
+        );
       }
       if (pending.items.length === 0) {
         if (pending.timer) clearTimeout(pending.timer);
@@ -891,14 +966,16 @@ export class TurnQueue {
       }
     }
 
-    // 同步清理排队中归属该已撤回消息的重活分身回传、网页游戏引用、话题链锚点与待补发生图
-    this.topicTracker.forgetMessage(evt.scopeKey, evt.platformMsgId);
-    this.recallSideEffectHandler?.(evt.scopeKey, evt.platformMsgId);
+    // 同步清理排队中归属该已撤回消息（及级联引用子消息）的重活分身回传、网页游戏引用、话题链锚点与待补发生图
+    for (const wid of allWithdrawnIds) {
+      this.topicTracker.forgetMessage(evt.scopeKey, wid);
+      this.recallSideEffectHandler?.(evt.scopeKey, wid);
+    }
     const heavyQueue = this.pendingHeavyCallbacks.get(evt.scopeKey);
     if (heavyQueue && heavyQueue.length > 0) {
       const keptHeavy = heavyQueue.filter((cb) => {
-        if (cb.triggerMsgId && cb.triggerMsgId === evt.platformMsgId) {
-          this.db.updateHeavyTaskLedgerStatus?.(cb.taskId, "cancelled", "原提问消息已撤回");
+        if (cb.triggerMsgId && allWithdrawnIds.has(cb.triggerMsgId)) {
+          this.db.updateHeavyTaskLedgerStatus?.(cb.taskId, "cancelled", "原提问或被引用消息已撤回");
           return false;
         }
         return true;
@@ -912,14 +989,18 @@ export class TurnQueue {
     const browserQueue = this.pendingBrowserCallbacks.get(evt.scopeKey);
     if (browserQueue && browserQueue.length > 0) {
       for (const bcb of browserQueue) {
-        if (bcb.triggerMsgId && bcb.triggerMsgId === evt.platformMsgId) {
+        if (bcb.triggerMsgId && allWithdrawnIds.has(bcb.triggerMsgId)) {
           bcb.triggerMsgId = "";
         }
       }
     }
 
-    // 若该消息并非尚在防抖队列里（说明可能已经发进该会话的 agy 上下文），立即轮换该 scope 会话防止复述撤回内容
-    if (!removedFromPending) {
+    // 若该消息或其级联引用子消息已进入当前活跃轮次（或并非仅在防抖队列里），立即刹停并轮换会话防止复述已撤回原文
+    const activeSources = this.activeTurnSourceIds.get(evt.scopeKey);
+    const hitsActiveTurn = Boolean(
+      activeSources && [...allWithdrawnIds].some((id) => activeSources.has(id)),
+    );
+    if (!removedFromPending || hitsActiveTurn) {
       const sess = this.db.getScopeSession(evt.scopeKey);
       if (sess?.conversation_id || this.runningScopes.has(evt.scopeKey)) {
         if (this.runningScopes.has(evt.scopeKey)) this.interruptedByRecall.add(evt.scopeKey);
@@ -1301,7 +1382,7 @@ export class TurnQueue {
 
     const humanItems = batch.items.filter((it) => !it.targetIsPeerBot);
     const combinedUserText = humanItems
-      .map((it) => it.msg.rawText || it.msg.renderedText)
+      .map((it) => this.resolveInboundAuthorText(it.msg))
       .filter(Boolean)
       .join("\n");
     const recentSelfMsgs = this.db
@@ -1357,7 +1438,7 @@ export class TurnQueue {
     const turnId = trace.turnId;
     const cfg = this.configMgr.snapshot.config;
     const explicitBuiltinDraw = humanItems.some((it) =>
-      prefersDirectBuiltinDraw(it.msg.rawText || it.msg.renderedText),
+      prefersDirectBuiltinDraw(this.resolveInboundAuthorText(it.msg)),
     );
 
     const batchImageMediaSet = new Set<string>();
@@ -1443,6 +1524,15 @@ export class TurnQueue {
     trace.event("主模型", previousMs === undefined ? "开始处理" : "重新处理仍有效的直接呼叫", {
       status: "running", model, backend: this.driver.backend ?? "agy",
     });
+    const trackedSources = new Set<string>();
+    for (const it of batch.items) {
+      trackedSources.add(it.msg.platformMsgId);
+      if (it.msg.replyToMsgId) trackedSources.add(it.msg.replyToMsgId);
+      for (const qid of extractInlineQuotedMsgIds(it.msg.renderedText)) {
+        trackedSources.add(qid);
+      }
+    }
+    this.activeTurnSourceIds.set(scopeKey, trackedSources);
     let res: TurnExecutionResult;
     try {
       res = await this.driver.executeTurn(scopeKey, prompt, turnAuth);
@@ -1450,6 +1540,10 @@ export class TurnQueue {
       const error = e instanceof Error ? e.message : "模型调用异常";
       res = { error, timedOut: /超时|timed? ?out/i.test(error), durationMs: Date.now() - started,
         conversationId: "", monologueText: "", lastStepContextTokens: 0, cumulativeInputTokens: 0 };
+    } finally {
+      if (this.activeTurnSourceIds.get(scopeKey) === trackedSources) {
+        this.activeTurnSourceIds.delete(scopeKey);
+      }
     }
     const finishedMs = Date.now();
     let maxSeenRowId = this.lastBuiltPromptMaxRowId.get(scopeKey) ?? 0;
@@ -1466,7 +1560,7 @@ export class TurnQueue {
         const consumed = !turnAborted && (sentAfterInject || dispatchedAfterInject);
         if (!consumed) {
           for (const it of cp.items) {
-            if (!this.db.isMessageRecalled(scopeKey, it.msg.platformMsgId)) {
+            if (!this.isItemWithdrawnOrQuoteRecalled(scopeKey, it.msg)) {
               unconsumed.push(it);
             }
           }
@@ -1497,7 +1591,11 @@ export class TurnQueue {
     if (canRetry) {
       const { gate } = this.configMgr.snapshot.config;
       const allowed = !batch.isGroup || !(gate.blocked_groups.includes(batch.groupId) || gate.silent_groups.includes(batch.groupId));
-      const unread = batch.items.filter(it => this.db.getMessageByPlatformId(scopeKey, it.msg.platformMsgId));
+      const unread = batch.items.filter(
+        (it) =>
+          Boolean(this.db.getMessageByPlatformId(scopeKey, it.msg.platformMsgId)) &&
+          !this.isItemWithdrawnOrQuoteRecalled(scopeKey, it.msg),
+      );
       if (allowed && unread.some(it => it.isDirect && !it.targetIsPeerBot)) {
         trace.event("重新确认", (recalled ? "撤回中断" : failure) + "，无工具动作和发送登记，重试一次", {
           status: res.timedOut ? "timeout" : recalled ? "canceled" : "error",
@@ -1686,6 +1784,18 @@ export class TurnQueue {
       );
       if (privNote) {
         snapshotParts.push(`[私聊专属便签] ${privNote.replace(/\r?\n+/g, " ")}`);
+      }
+    }
+
+    if (
+      !opts.targetIsPeerBot &&
+      typeof this.db.getAvailableStickerMoods === "function" &&
+      evaluateToolPolicy(cfg, opts.scopeKey, "qq_send_sticker").allowed
+    ) {
+      const allowNsfw = !(opts.isGroup && (cfg.gate?.nsfw_sticker_blocked_groups ?? []).includes(opts.groupId));
+      const stickerMoods = this.db.getAvailableStickerMoods(opts.scopeKey, allowNsfw, 12);
+      if (stickerMoods.length > 0) {
+        snapshotParts.push(`[本会话可用表情包情绪] ${stickerMoods.join("、")}`);
       }
     }
 

@@ -1828,7 +1828,7 @@ export class WebUiController {
       }
 
       if (method === "DELETE") {
-        this.db.db.prepare(`DELETE FROM stickers WHERE md5 = ?`).run(md5);
+        this.db.deleteSticker(md5);
         const fp = path.resolve(existing.file_path);
         const rel = path.relative(this.stickersDir, fp);
         if (!rel.startsWith("..") && !path.isAbsolute(rel) && fs.existsSync(fp)) {

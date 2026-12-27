@@ -371,6 +371,7 @@ async function main(): Promise<void> {
     });
   });
   turnQueue.setRecallSideEffectHandler((scopeKey, platformMsgId) => {
+    heavyTasks?.cancelByRecalledMsg(scopeKey, platformMsgId);
     qqMcp.forgetPendingDrawByRecalledMsg(scopeKey, platformMsgId);
   });
   onebot.on("socialRequest", (evt) => {

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { createInterface, type Interface as ReadlineInterface } from "node:readline";
+import { attachBoundedJsonlReader, type BoundedJsonlHandle } from "../utils/bounded-jsonl.ts";
 import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import { detectValidImageBufferExt } from "../drawing/image-provider.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
@@ -1097,7 +1097,7 @@ export class BrowserTaskManager {
       stdio: ["pipe", "pipe", "pipe"],
       env,
     });
-    const rl: ReadlineInterface = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    let rl!: BoundedJsonlHandle;
 
     let conversationId = "";
     let stderrTail = "";
@@ -1138,9 +1138,13 @@ export class BrowserTaskManager {
       stderrTail = (stderrTail + String(c)).slice(-800);
     });
 
-    rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("{")) return;
+    rl = attachBoundedJsonlReader(child.stdout, {
+      onOversized: () => {
+        console.warn(`[BrowserTaskManager] Skipped oversized stdout JSONL frame (>4MiB) on ${opts.scopeKey}`);
+      },
+      onLine: (line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) return;
       let evt: Record<string, unknown>;
       try {
         evt = JSON.parse(trimmed) as Record<string, unknown>;
@@ -1182,6 +1186,7 @@ export class BrowserTaskManager {
           error: errMsg,
         });
       }
+      },
     });
 
     child.once("close", (code) => {

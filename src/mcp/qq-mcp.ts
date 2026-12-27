@@ -947,11 +947,19 @@ export class QqMcpService {
         scopeKey: turn.scopeKey,
         recentMd5s,
         limit: 8,
-      });
+      }).filter((c) => fs.existsSync(c.sticker.file_path));
       if (ranked.length === 0) {
+        const availableMoods =
+          typeof this.db.getAvailableStickerMoods === "function"
+            ? this.db.getAvailableStickerMoods(turn.scopeKey, allowNsfw, 12)
+            : [];
+        const moodHint =
+          availableMoods.length > 0
+            ? `（当前会话可用表情情绪词：${availableMoods.join("、")}）`
+            : "";
         return {
           ok: false,
-          text: `未找到符合 "${args.query ?? ""}" 的当前会话可用表情包（或已过滤限制级/他群专属表情）`,
+          text: `未找到符合 "${args.query ?? ""}" 的当前会话可用表情包${moodHint}`,
         };
       }
       chosen = pickWeightedStickerCandidate(ranked)!;

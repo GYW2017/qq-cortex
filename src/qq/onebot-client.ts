@@ -20,6 +20,8 @@ export interface ParsedInboundMessage {
   platformMsgId: string;
   senderId: string;
   senderName: string;
+  /** 仅包含发言人本人外层敲击的纯文本（严格剥离引用原文、合并转发、分享卡片与 CQ 码，防他人嵌套文本误触发唤醒或指令） */
+  authorText?: string;
   rawText: string;
   renderedText: string;
   mentionsSelf: boolean;
@@ -28,6 +30,29 @@ export interface ParsedInboundMessage {
   replyToSenderId: string;
   mediaIds: string[];
   tsMs: number;
+}
+
+/**
+ * 提取仅属于当前发言人本人的纯文本：
+ * 剥离 CQ 码及内联的引用头、合并转发、分享卡片与媒体占位块，确保转发/卡片标题中的机器人名字或暗号不会伪装成本人呼叫。
+ */
+export function extractCleanAuthorText(raw: unknown): string {
+  let s = String(raw ?? "");
+  if (!s) return "";
+  s = s.replace(/\[CQ:[^\]]*\]/gi, " ");
+  s = s.replace(
+    /\[(?:引用[^(\]\n]*?|回复[^(\]\n]*?)\(msg_id=[^)\s"]+\)(?::\s*"(?:(?!"\]).)*")?\]/g,
+    " ",
+  );
+  s = s.replace(/\[引用消息已撤回\]/g, " ");
+  s = s.replace(/\[(?:合并转发|嵌套转发|分享卡片)[\s\S]*?\]$/g, (m) =>
+    m.startsWith("[合并转发") || m.startsWith("[嵌套转发") || m.startsWith("[分享卡片") ? " " : m,
+  );
+  s = s.replace(
+    /\[(?:分享卡片|合并转发|嵌套转发|图片|表情包|短视频|语音|群文件|私聊文件)(?:[:(][^\]]*)?\]/g,
+    " ",
+  );
+  return s.replace(/\s+/g, " ").trim();
 }
 
 export interface RecallNoticeEvent {
@@ -905,6 +930,7 @@ export class OneBotClient extends EventEmitter {
             is_self: isSelf,
             raw_text: parsed.rawText,
             rendered_text: parsed.renderedText,
+            reply_to_msg_id: parsed.replyToMsgId,
             media_json: JSON.stringify(parsed.mediaIds),
             ts_ms: parsed.tsMs,
           });
@@ -951,10 +977,13 @@ export class OneBotClient extends EventEmitter {
     scopeKey: string,
     replyMsgId: string,
     skipRemoteLookup = false,
-  ): Promise<{ senderId: string; senderName: string; snippet: string }> {
+  ): Promise<{ senderId: string; senderName: string; snippet: string; recalled?: boolean }> {
+    if (this.db.isMessageRecalled(scopeKey, replyMsgId)) {
+      return { senderId: "", senderName: "", snippet: "", recalled: true };
+    }
     const localHit = this.db.getMessageByPlatformId(scopeKey, replyMsgId);
     if (localHit) {
-      let snip = localHit.rendered_text.slice(0, 240);
+      let snip = localHit.rendered_text.slice(0, 240).replace(/"\]/g, "”］");
       const hasLegacyUnexpandedFwd =
         localHit.rendered_text.includes("[合并转发") &&
         (/:\s*\[(?:image|json|forward)\]/.test(localHit.rendered_text) ||
@@ -999,7 +1028,7 @@ export class OneBotClient extends EventEmitter {
       } else {
         snip = String(remote.data.raw_message ?? "").slice(0, 220);
       }
-      return { senderId: sid, senderName: sname, snippet: snip };
+      return { senderId: sid, senderName: sname, snippet: snip.replace(/"\]/g, "”］") };
     }
     return { senderId: "", senderName: "", snippet: "" };
   }
@@ -1466,7 +1495,9 @@ export class OneBotClient extends EventEmitter {
             Boolean(opts?.skipHeavyRpc),
           );
           replyToSenderId = target.senderId;
-          if (target.senderId === cfg.bot.self_qq) {
+          if (target.recalled) {
+            renderedParts.push(`[引用消息已撤回] `);
+          } else if (target.senderId === cfg.bot.self_qq) {
             renderedParts.push(`[回复${cfg.bot.primary_name} (msg_id=${replyToMsgId}): "${target.snippet}"] `);
           } else if (target.senderName || target.snippet) {
             renderedParts.push(`[引用 ${target.senderName || target.senderId} (msg_id=${replyToMsgId}): "${target.snippet}"] `);
@@ -1586,6 +1617,8 @@ export class OneBotClient extends EventEmitter {
       renderedParts.push(`[${t}]`);
     }
 
+    const joinedRaw = rawParts.join("").trim();
+    const authorText = Array.isArray(evt.message) ? joinedRaw : extractCleanAuthorText(joinedRaw);
     return {
       scopeKey,
       isGroup,
@@ -1593,7 +1626,8 @@ export class OneBotClient extends EventEmitter {
       platformMsgId,
       senderId,
       senderName,
-      rawText: rawParts.join("").trim(),
+      authorText,
+      rawText: authorText,
       renderedText: renderedParts.join("").trim() || "[空消息]",
       mentionsSelf,
       mentionedUserIds: [...new Set(mentionedUserIds)],

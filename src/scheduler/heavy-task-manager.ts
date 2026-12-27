@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createInterface } from "node:readline";
+import { attachBoundedJsonlReader, type BoundedJsonlHandle } from "../utils/bounded-jsonl.ts";
 import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { HeavyTaskLedgerStatus, RuntimeDB } from "../db.ts";
 import {
@@ -1579,7 +1579,7 @@ export class HeavyTaskManager {
         stdio: ["pipe", "pipe", "pipe"],
         env,
       });
-      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      let rl!: BoundedJsonlHandle;
       let watchdogTimer: NodeJS.Timeout | null = null;
 
       const finish = (out: HeavyWorkerRunOutput, killChild: boolean) => {
@@ -1671,16 +1671,21 @@ export class HeavyTaskManager {
         stderrTail = (stderrTail + String(c)).slice(-800);
       });
 
-      rl.on("line", (line) => {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("{")) return;
-        let evt: Record<string, unknown>;
-        try {
-          evt = JSON.parse(trimmed) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        lastActivityMs = Date.now();
+      rl = attachBoundedJsonlReader(child.stdout, {
+        onOversized: () => {
+          lastActivityMs = Date.now();
+          console.warn(`[HeavyTaskManager] Skipped oversized stdout JSONL frame (>4MiB) on ${input.taskId}`);
+        },
+        onLine: (line) => {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("{")) return;
+          let evt: Record<string, unknown>;
+          try {
+            evt = JSON.parse(trimmed) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          lastActivityMs = Date.now();
         const et = String(evt.event ?? "");
         if (et === "init") {
           const cid = String(evt.conversation_id ?? "");
@@ -1723,6 +1728,7 @@ export class HeavyTaskManager {
             false,
           );
         }
+        },
       });
 
       child.once("close", (code) => {

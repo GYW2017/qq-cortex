@@ -2,10 +2,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import type { ConfigManager } from "../config.ts";
 import type { RuntimeDB } from "../db.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import { attachBoundedJsonlReader, type BoundedJsonlHandle } from "../utils/bounded-jsonl.ts";
 import type { AgentDriver, QuotaStatus, TurnExecutionResult } from "./types.ts";
 
 interface PendingTurnResolver {
@@ -26,7 +26,7 @@ interface WarmWorker {
   personaHash: string;
   conversationId: string;
   child: ChildProcessWithoutNullStreams;
-  rl: ReadlineInterface;
+  rl: BoundedJsonlHandle;
   busy: boolean;
   lastUsedMs: number;
   initDone: boolean;
@@ -366,8 +366,19 @@ export class AgySessionPool implements AgentDriver {
       }),
     });
 
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const worker: WarmWorker = {
+    let worker!: WarmWorker;
+    const rl = attachBoundedJsonlReader(child.stdout, {
+      onLine: (line) => {
+        this.handleWorkerLine(worker, line);
+      },
+      onOversized: () => {
+        if (worker?.pendingTurn) {
+          worker.pendingTurn.lastActivityMs = Date.now();
+        }
+        console.warn(`[AgySessionPool] Skipped oversized stdout JSONL frame (>4MiB) on ${scopeKey}`);
+      },
+    });
+    worker = {
       scopeKey,
       procGen,
       modelId,
@@ -421,10 +432,6 @@ export class AgySessionPool implements AgentDriver {
 
     child.stderr.on("data", (chunk) => {
       stderrTail = (stderrTail + String(chunk)).slice(-800);
-    });
-
-    rl.on("line", (line) => {
-      this.handleWorkerLine(worker, line);
     });
 
     child.once("close", (code) => {
@@ -753,7 +760,7 @@ export class AgySessionPool implements AgentDriver {
       let activeStepKey = "";
       let currentStepChunks: string[] = [];
       let latestNonEmptyStepText = "";
-      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      let rl!: BoundedJsonlHandle;
 
       const finishErr = (err: Error) => {
         if (settled) return;
@@ -788,16 +795,17 @@ export class AgySessionPool implements AgentDriver {
         finishErr(new Error("runOneShotJson timed out after 180s"));
       }, 180_000);
 
-      rl.on("line", (line) => {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("{")) return;
-        let evt: Record<string, unknown>;
-        try {
-          evt = JSON.parse(trimmed) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        const et = String(evt.event ?? "");
+      rl = attachBoundedJsonlReader(child.stdout, {
+        onLine: (line) => {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("{")) return;
+          let evt: Record<string, unknown>;
+          try {
+            evt = JSON.parse(trimmed) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          const et = String(evt.event ?? "");
         if (et === "step_update") {
           const su = (evt.step_update ?? {}) as Record<string, unknown>;
           if (String(su.step_type ?? "") === "agent_response" && typeof su.text_delta === "string") {
@@ -834,6 +842,7 @@ export class AgySessionPool implements AgentDriver {
             finishErr(e instanceof Error ? e : new Error(String(e)));
           }
         }
+        },
       });
 
       child.on("error", (err) => {

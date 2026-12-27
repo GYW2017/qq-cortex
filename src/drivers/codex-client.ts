@@ -2,7 +2,12 @@ import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStd
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createInterface } from "node:readline";
+import {
+  attachBoundedJsonlReader,
+  DEFAULT_MAX_JSONL_FRAME_BYTES,
+  hasLeadingJsonRpcMethod,
+  type BoundedJsonlHandle,
+} from "../utils/bounded-jsonl.ts";
 
 type Fields = Record<string, unknown>;
 type Launch = (bin: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
@@ -126,6 +131,7 @@ export class CodexClient {
   private readonly opts: CodexClientOptions;
   private readonly launch: Launch;
   private child?: ChildProcessWithoutNullStreams;
+  private lines?: BoundedJsonlHandle;
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
   private ready = false;
@@ -194,10 +200,29 @@ export class CodexClient {
         startupFlagMismatch = true;
       }
     });
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    lines.on("error", disconnected);
-    lines.on("line", line => this.receive(line));
-    lines.once("close", disconnected);
+    this.lines = attachBoundedJsonlReader(child.stdout, {
+      maxLineBytes: DEFAULT_MAX_JSONL_FRAME_BYTES,
+      onLine: (line) => this.receive(line),
+      onOversized: ({ prefix, leadingId }) => {
+        if (this.closing) return;
+        if (hasLeadingJsonRpcMethod(prefix)) {
+          if (typeof leadingId === "number" || typeof leadingId === "string") {
+            this.send({ id: leadingId, error: { code: -32600, message: "Request frame exceeded 4 MiB limit" } });
+          }
+          return;
+        }
+        if (typeof leadingId === "number") {
+          const pending = this.pending.get(leadingId);
+          if (pending) {
+            this.pending.delete(leadingId);
+            clearTimeout(pending.timer);
+            pending.reject(new Error(`Codex ${pending.method} response exceeded 4 MiB frame limit`));
+          }
+        }
+      },
+      onError: disconnected,
+      onClose: disconnected,
+    });
 
     const init = fields(await this.rpc("initialize", {
       clientInfo: { name: "bot_agy", version: "2.0.0" }, capabilities: { experimentalApi: true },
@@ -325,6 +350,8 @@ export class CodexClient {
   close(startupError?: Error): Promise<void> {
     if (this.closing) return this.closing;
     this.ready = false;
+    this.lines?.close();
+    this.lines = undefined;
     const rejectErr = startupError ?? new Error("Codex app-server disconnected");
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);

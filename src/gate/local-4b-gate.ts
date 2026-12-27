@@ -8,6 +8,7 @@ import {
   GroupAttentionRuleStore,
   type GroupAttentionRuleEntry,
 } from "./group-attention-rules.ts";
+import { extractCleanAuthorText } from "../qq/onebot-client.ts";
 
 export type GateMode = "hot" | "cold";
 export type GateAction = "wake" | "defer" | "ignore" | "fast_ignore" | "fail_silent";
@@ -305,7 +306,10 @@ function isEligibleForColdLogprobsPrefilter(opts: {
   let totalChars = 0;
   for (const m of opts.newBatch) {
     const text = String(m.rendered_text ?? "").trim();
-    if (opts.groupCodewords?.length && findMatchedGroupCodeword(text, opts.groupCodewords)) {
+    const speakerOnly = m.raw_text
+      ? extractCleanAuthorText(m.raw_text)
+      : extractCleanAuthorText(text);
+    if (opts.groupCodewords?.length && speakerOnly && findMatchedGroupCodeword(speakerOnly, opts.groupCodewords)) {
       return false;
     }
     totalChars += [...text].length;

@@ -215,3 +215,53 @@ export function pickWeightedStickerCandidate(candidates: readonly RankedStickerC
   }
   return top[0]!.sticker;
 }
+
+/**
+ * 汇总当前会话（`global` + 本群专属 `group:<gid>`）实际可用的高频表情包情绪标签列表：
+ * 供唤醒快照与选图反馈动态透出真实库存情绪词，消除主模型盲猜空词。
+ */
+export function summarizeAvailableStickerMoods(
+  allStickers: readonly StickerRow[],
+  opts: {
+    allowNsfw: boolean;
+    scopeKey?: string;
+    limit?: number;
+  },
+): string[] {
+  const limit = Math.min(20, Math.max(1, Math.floor(opts.limit ?? 12)));
+  const scores = new Map<string, { label: string; score: number }>();
+
+  for (const s of allStickers) {
+    if (!opts.allowNsfw && s.is_nsfw !== 0) continue;
+    if (!isStickerAllowedInScope(s, opts.scopeKey)) continue;
+
+    const weight =
+      1 +
+      (s.is_favorite ? 0.65 : 0) +
+      (opts.scopeKey && s.source_scope === opts.scopeKey ? 0.35 : 0) +
+      Math.min(6, Math.max(0, s.use_count)) * 0.08;
+
+    const rawParts = String(s.emotion_tags ?? "")
+      .split(/[,，、/·;；|\s]+/u)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 1 && [...t].length <= 8 && !NON_STICKER_PRIVACY_TAG_RE.test(t));
+
+    const seenInSticker = new Set<string>();
+    for (const tag of rawParts) {
+      const key = tag.normalize("NFKC").toLowerCase();
+      if (!key || seenInSticker.has(key)) continue;
+      seenInSticker.add(key);
+      const prev = scores.get(key);
+      if (prev) {
+        prev.score += weight;
+      } else {
+        scores.set(key, { label: tag, score: weight });
+      }
+    }
+  }
+
+  return [...scores.values()]
+    .sort((a, b) => b.score - a.score || a.label.localeCompare(b.label, "zh-CN"))
+    .slice(0, limit)
+    .map((x) => x.label);
+}

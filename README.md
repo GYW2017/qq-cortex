@@ -10,20 +10,20 @@
 ## 核心特性 (Highlights)
 
 1. **内心思考与开口动作彻底解耦（拥有沉默自由）**
-   - 主模型直接输出的文本仅作为本地内心独白（可在本地 WebUI 实时旁观，群友完全不可见），唯有显式调用 `qq_send_message`、`qq_send_voice`（可选开启 TTS 原生语音条，离线自动无缝降级文字）、`qq_send_image`、`qq_send_sticker`（支持按群作用域隐私隔离、情绪同义词召回与近 3 次防连发重复选图）或 `qq_poke` 时才会向 QQ 发出消息。
+   - 主模型直接输出的文本仅作为本地内心独白（可在本地 WebUI 实时旁观，群友完全不可见），唯有显式调用 `qq_send_message`、`qq_send_voice`（可选开启 TTS 原生语音条，离线自动无缝降级文字）、`qq_send_image`、`qq_send_sticker`（支持按群作用域隐私隔离、动态透出当前群可用高频情绪词、16 组同义词召回与近 3 次防连发重复选图）或 `qq_poke` 时才会向 QQ 发出消息。
 2. **三级注意力漏斗 + 本地 4B 小模型前置守门员（KV Cache 前缀稳定窗口 + 按群热更暗号与三段式未读蓄水池）**
-   - **L1 确定性硬门控 (`HardGuard`)**：$O(1)$ 反抢话铁律（群友 `@` 他人或同群友商 Bot 时绝不插嘴）、同群 Bot `300s` 防乒乓冷却、非主人高频刷屏熔断、按群分级参与策略与按群精细工具能力开关 (`ToolPolicy`)。
+   - **L1 确定性硬门控与本人发言来源隔离 (`HardGuard` + `authorText`)**：$O(1)$ 反抢话铁律（群友 `@` 他人或同群友商 Bot 时绝不插嘴）、**本人正文 `authorText` 与引用/合并转发/分享卡片文本严格剥离**（防卡片标题或转发记录夹带名字/暗号误触发抢话）、同群 Bot `300s` 防乒乓冷却、非主人高频刷屏熔断、按群分级参与策略与按群精细工具能力开关 (`ToolPolicy`)。
    - **P1 / P2 / P3 三档调度与三段式未读蓄水池 (`TurnQueue`)**：P1 直呼快响应（`1.2s` 合并）、P2 发言后 `240s` 热聊跟进窗口（支持 `defer` 顺延等待群友把半截话或截图发完，及单话题引用链衰减自然收尾）、P3 冷群 `15s` 聚合观察；门控判静默期间的群聊消息存入基于单调游标 `last_seen_msg_id` 的未读蓄水池，下次唤醒时自动按「已读历史背景 → 静默期暂存未读前情（弹性扩容至 24 条 + 超长零模型溢出摘录）→ 本轮触发消息」三段式打包投递（轮次超时失败绝不误推进游标），省开销且上下文零断层。
    - **L2 本地 GPU 守门员与按群热更新注意力规则 (`Local4BGate` + `GroupAttentionRuleStore`)**：基于 `llama-server` (`Qwen3.5-4B-Q4_K_M`)，采用整块步进历史锚点与动态头置尾的 KV Cache 前缀稳定布局，结合冷群 `1-token top_logprobs` 毫秒级二元初筛、三态 JSON (`wake | defer | ignore`) 与混批 `focus` 目标消息定位；支持「只读全局防抢话底座 + 按群 `mtime` 0ms 热更新的专属自然语言注意力偏好与软唤醒暗号（`memory/public/groups/<gid>.attention.md`，主人可口头对话或通过 WebUI 热改，内置防注入/防通配词校验与暗号冷群快刷免盲筛）」。
-3. **`PreInvocation` 主聊实时插话引导与撤回急停**
-   - 无需 PTY 伪终端，借助工作区 `PreInvocation` 钩子在主聊轮次每次模型推理步前拉取同会话新消息并以 `injectSteps` 动态注入当前轮（分身回调与闹钟轮次严格隔离不吞消息，未消费注入自动退回调度队列防丢），遇触发消息被撤回立即优雅停轮。
+3. **`PreInvocation` 主聊实时插话引导与引用链级联撤回急停**
+   - 无需 PTY 伪终端，借助工作区 `PreInvocation` 钩子在主聊轮次每次模型推理步前拉取同会话新消息并以 `injectSteps` 动态注入当前轮（分身回调与闹钟轮次严格隔离不吞消息，未消费注入自动退回调度队列防丢）；遇原消息或**被引用父消息撤回时自动沿引用链级联擦除子孙消息内联引用快照并联动中止在途主聊/后台分身**，杜绝借二次引用泄露他人已撤回内容。
 4. **主聊零阻塞的后台重活分身与网页游戏子代理**
    - **重活分身 (`HeavyTaskManager`)**：遇到 GIF 逐帧拆解重绘合成、考据生图/连续精修改图（内置公网参考图防 SSRF 重编码洗图、子代理参考图传参铁证审计、图像尾魔数截断防残图护栏及连续改绘链旧废稿自动剔除）、高清长图细读、多轮搜 X + 搜网页深查、长时段漫游历史汇总或私聊文件修改时，`qq_dispatch_task(ack_text=...)` 一步报信派单，SQLite 账本持久化排队执行，主对话继续畅聊不卡顿。
    - **网页交互与小游戏试玩分身 (`BrowserTaskManager` + `HeadlessBrowserSession`)**：内置零个人 Cookie 隔离无头 Chrome/Edge 沙箱（全请求级防内网 SSRF 与 DNS 重绑定拦截），支持群友发来的公网网页 Demo 上手点击/拖拽实机评测与合作指挥网页小游戏，后台标签页跨步保活并自动截取 `1280x800` 高清实况图引用回传。
 5. **热聊零停顿双缓冲睡眠记忆蒸馏与两段式证据防幻觉 (`SleepRunner`)**
    - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing,diary/<gid>}` 与 `memory/private/<qq>/notes.md`），群聊间按群分桶隔离、群聊与非主人私聊在代码层 100% 物理隔离；人物印象卡支持**本人逐字原话证据核验**、**两段式回复偏好晋升（明确要求即刻生效，隐式习惯需跨 2 条独立消息佐证才转正）**、**长期特征与 7 天自动衰减近期话题分层**以及**消息撤回联动记忆回滚/降级**。
 6. **五层纵深安全防御、单次 DNS 绑定防重绑定、本机凭据 DPAPI 密封与前后台动态资源退让 (Defense-in-Depth)**
-   - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、外链直连 Socket `lookup` 单次公网 DNS 强绑定（零 TOCTOU DNS Rebinding 时间窗）、带 1GB/64MB 资源配额与零特权栈帧隔离的无网 Python/Node 脚本沙箱、本机敏感密钥 Windows DPAPI / `0600` AES-256-GCM 落盘加密密封、双层凭据与 `U+FFFD` 乱码出站护栏、主聊优先的 `BackgroundResourceScheduler` 动态资源退让调度，以及仅监听本机回环的 Host/Origin/CSRF/CSP 防护 WebUI。
+   - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、常驻子进程 `4 MiB` 有界 JSONL 防炸帧流读取器 (`boundedJsonLines`)、外链直连 Socket `lookup` 单次公网 DNS 强绑定（零 TOCTOU DNS Rebinding 时间窗）、带 1GB/64MB 资源配额与零特权栈帧隔离的无网 Python/Node 脚本沙箱、本机敏感密钥 Windows DPAPI / `0600` AES-256-GCM 落盘加密密封、双层凭据与 `U+FFFD` 乱码出站护栏、主聊优先的 `BackgroundResourceScheduler` 动态资源退让调度，以及仅监听本机回环的 Host/Origin/CSRF/CSP 防护 WebUI。
 
 ---
 

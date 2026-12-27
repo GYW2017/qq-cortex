@@ -6,7 +6,7 @@ import {
   computeNextRecurringFireMs,
   parseAlarmRepeatRule,
 } from "./scheduler/alarm-timing.ts";
-import { rankStickersForQuery } from "./qq/sticker-matcher.ts";
+import { rankStickersForQuery, summarizeAvailableStickerMoods } from "./qq/sticker-matcher.ts";
 
 export interface StoredMessage {
   id: number;
@@ -18,10 +18,53 @@ export interface StoredMessage {
   is_self: number;
   raw_text: string;
   rendered_text: string;
+  reply_to_msg_id?: string;
   media_json: string;
   is_recalled: number;
   distilled: number;
   ts_ms: number;
+}
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** 提取渲染文本中内联的 `[引用 ... (msg_id=xxx)...]` / `[回复... (msg_id=xxx)...]` 父消息 ID */
+export function extractInlineQuotedMsgIds(renderedText: string): string[] {
+  if (!renderedText || !renderedText.includes("msg_id=")) return [];
+  const ids = new Set<string>();
+  const re = /\[(?:引用[^(\]\n]*?|回复[^(\]\n]*?)\(msg_id=([^)\s"]+)\)/g;
+  for (const m of renderedText.matchAll(re)) {
+    const id = String(m[1] ?? "").trim();
+    if (id) ids.add(id);
+  }
+  return [...ids];
+}
+
+/** 原地擦除子孙消息 `rendered_text` 中对已撤回父消息的内联引用原文快照（配合 `PRAGMA secure_delete = ON` 物理覆写） */
+export function scrubRecalledQuoteSnippets(
+  renderedText: string,
+  recalledMsgIds: ReadonlySet<string>,
+): { changed: boolean; text: string } {
+  if (!renderedText || recalledMsgIds.size === 0 || !renderedText.includes("msg_id=")) {
+    return { changed: false, text: renderedText };
+  }
+  let next = renderedText;
+  for (const rawId of recalledMsgIds) {
+    const id = String(rawId ?? "").trim();
+    if (!id) continue;
+    const esc = escapeRegExp(id);
+    const withSnippetRe = new RegExp(
+      `\\[(?:引用[^(\\]\\n]*?|回复[^(\\]\\n]*?)\\(msg_id=${esc}\\):\\s*"(?:(?!"\\]).)*"\\]`,
+      "g",
+    );
+    const bareQuoteRe = new RegExp(
+      `\\[(?:引用[^(\\]\\n]*?|回复[^(\\]\\n]*?)\\(msg_id=${esc}\\)\\]`,
+      "g",
+    );
+    next = next.replace(withSnippetRe, "[引用消息已撤回]").replace(bareQuoteRe, "[引用消息已撤回]");
+  }
+  return { changed: next !== renderedText, text: next };
 }
 
 export interface ScopeSessionRow {
@@ -181,6 +224,7 @@ export class RuntimeDB {
         is_self INTEGER NOT NULL DEFAULT 0,
         raw_text TEXT NOT NULL DEFAULT '',
         rendered_text TEXT NOT NULL DEFAULT '',
+        reply_to_msg_id TEXT NOT NULL DEFAULT '',
         media_json TEXT NOT NULL DEFAULT '[]',
         is_recalled INTEGER NOT NULL DEFAULT 0,
         distilled INTEGER NOT NULL DEFAULT 0,
@@ -423,6 +467,17 @@ export class RuntimeDB {
     if (!socialCols.has("notified")) {
       this.db.exec(`ALTER TABLE social_requests ADD COLUMN notified INTEGER NOT NULL DEFAULT 0`);
     }
+    const msgCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(messages)`).all() as Array<{ name?: string }>
+      ).map((c) => String(c.name ?? "")),
+    );
+    if (!msgCols.has("reply_to_msg_id")) {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN reply_to_msg_id TEXT NOT NULL DEFAULT ''`);
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_messages_scope_reply ON messages(scope_key, reply_to_msg_id)`,
+    );
     this.reviews = new TurnReviewStore(this.db);
   }
 
@@ -438,10 +493,15 @@ export class RuntimeDB {
 
   insertMessage(msg: Omit<StoredMessage, "id" | "is_recalled" | "distilled">): boolean {
     const preRecalled = this.hasRecallTombstone(msg.scope_key, msg.platform_msg_id) ? 1 : 0;
+    const replyToMsgId = preRecalled ? "" : String(msg.reply_to_msg_id ?? "").trim();
+    const rendered =
+      !preRecalled && replyToMsgId && this.isMessageRecalled(msg.scope_key, replyToMsgId)
+        ? scrubRecalledQuoteSnippets(msg.rendered_text, new Set([replyToMsgId])).text
+        : msg.rendered_text;
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO messages
-      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, media_json, is_recalled, distilled, ts_ms)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, reply_to_msg_id, media_json, is_recalled, distilled, ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       msg.scope_key,
@@ -451,7 +511,8 @@ export class RuntimeDB {
       msg.is_bot,
       msg.is_self,
       preRecalled ? "" : msg.raw_text,
-      preRecalled ? "[消息已撤回]" : msg.rendered_text,
+      preRecalled ? "[消息已撤回]" : rendered,
+      replyToMsgId,
       preRecalled ? "[]" : msg.media_json,
       preRecalled,
       preRecalled,
@@ -468,10 +529,15 @@ export class RuntimeDB {
    */
   insertBackfilledMessage(msg: Omit<StoredMessage, "id" | "is_recalled" | "distilled">): boolean {
     const preRecalled = this.hasRecallTombstone(msg.scope_key, msg.platform_msg_id) ? 1 : 0;
+    const replyToMsgId = preRecalled ? "" : String(msg.reply_to_msg_id ?? "").trim();
+    const rendered =
+      !preRecalled && replyToMsgId && this.isMessageRecalled(msg.scope_key, replyToMsgId)
+        ? scrubRecalledQuoteSnippets(msg.rendered_text, new Set([replyToMsgId])).text
+        : msg.rendered_text;
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO messages
-      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, media_json, is_recalled, distilled, ts_ms)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      (scope_key, platform_msg_id, sender_id, sender_name, is_bot, is_self, raw_text, rendered_text, reply_to_msg_id, media_json, is_recalled, distilled, ts_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
     `);
     const res = stmt.run(
       msg.scope_key,
@@ -480,9 +546,10 @@ export class RuntimeDB {
       msg.sender_name,
       msg.is_bot,
       msg.is_self,
-      msg.raw_text,
-      msg.rendered_text,
-      msg.media_json,
+      preRecalled ? "" : msg.raw_text,
+      preRecalled ? "[消息已撤回]" : rendered,
+      replyToMsgId,
+      preRecalled ? "[]" : msg.media_json,
       preRecalled,
       msg.ts_ms,
     );
@@ -568,15 +635,35 @@ export class RuntimeDB {
   }
 
   markMessageRecalled(scopeKey: string, platformMsgId: string, nowMs = Date.now()): boolean {
-    if (scopeKey && platformMsgId) {
+    return this.markMessageRecalledWithCascade(scopeKey, platformMsgId, nowMs).recalled;
+  }
+
+  /**
+   * 标记单条消息撤回并沿同会话引用链（`reply_to_msg_id` + 内联 `(msg_id=...)`）执行级联追踪：
+   * 1. 物理清零被撤回原消息正文与关联 `media_items`，自动销单未触发闹钟与自动收集的群表情包；
+   * 2. 顺着引用关系递归定位所有引用了该撤回消息的子孙消息（`cascadeDependentIds`），
+   *    原地物理覆写擦除这些子孙消息 `rendered_text` 中内联缓存的被撤回引用摘要（替换为 `[引用消息已撤回]`），
+   *    并返回受级联影响的子孙消息 ID 供调度器联动中止在途/排队回复与后台任务。
+   */
+  markMessageRecalledWithCascade(
+    scopeKey: string,
+    platformMsgId: string,
+    nowMs = Date.now(),
+  ): { recalled: boolean; cascadeDependentIds: string[]; scrubbedCount: number } {
+    const cleanScope = String(scopeKey ?? "").trim();
+    const cleanId = String(platformMsgId ?? "").trim();
+    const cascadeDependentIds: string[] = [];
+    let scrubbedCount = 0;
+
+    if (cleanScope && cleanId) {
       this.db
         .prepare(
           `INSERT OR IGNORE INTO recall_tombstones (scope_key, platform_msg_id, recalled_ms) VALUES (?, ?, ?)`,
         )
-        .run(scopeKey, platformMsgId, nowMs);
+        .run(cleanScope, cleanId, nowMs);
       this.db
         .prepare(`DELETE FROM media_items WHERE scope_key = ? AND source_msg_id = ?`)
-        .run(scopeKey, platformMsgId);
+        .run(cleanScope, cleanId);
 
       // 撤回联动 1：自动取消由该已撤回消息创建且尚未触发的定时闹钟，并物理擦除提醒正文与冻结提示词
       this.db
@@ -585,7 +672,7 @@ export class RuntimeDB {
            SET status = 'cancelled', note = '[原消息已撤回]', task_prompt = ''
            WHERE scope_key = ? AND source_msg_id = ? AND status = 'pending'`,
         )
-        .run(scopeKey, platformMsgId);
+        .run(cleanScope, cleanId);
 
       // 撤回联动 2：自动从表情包库撤下由该已撤回消息自动收集的群专属表情包并清理磁盘孤儿原图（保护手动全局/收藏素材）
       const recalledStickers = this.db
@@ -593,7 +680,10 @@ export class RuntimeDB {
           `SELECT md5, file_path FROM stickers
            WHERE source_scope = ? AND source_msg_id = ? AND source_scope != 'global'`,
         )
-        .all(scopeKey, platformMsgId) as Array<{ md5: string; file_path: string }>;
+        .all(cleanScope, cleanId) as Array<{ md5: string; file_path: string }>;
+      if (recalledStickers.length > 0) {
+        this.invalidateStickerMoodCache();
+      }
       for (const st of recalledStickers) {
         this.db.prepare(`DELETE FROM stickers WHERE md5 = ?`).run(st.md5);
         if (st.file_path) {
@@ -610,14 +700,81 @@ export class RuntimeDB {
         }
       }
     }
+
     const res = this.db
       .prepare(
         `UPDATE messages
          SET is_recalled = 1, raw_text = '', rendered_text = '[消息已撤回]', media_json = '[]'
          WHERE scope_key = ? AND platform_msg_id = ?`,
       )
-      .run(scopeKey, platformMsgId);
-    return Number(res.changes) > 0;
+      .run(cleanScope, cleanId);
+
+    if (cleanScope && cleanId) {
+      // 撤回联动 3：级联引用依赖图遍历 + 子孙消息内联引用原文快照物理覆写擦除
+      const candidates = this.db
+        .prepare(
+          `SELECT id, platform_msg_id, reply_to_msg_id, rendered_text
+           FROM messages
+           WHERE scope_key = ? AND is_recalled = 0 AND (reply_to_msg_id != '' OR rendered_text LIKE '%msg_id=%')
+           ORDER BY id DESC
+           LIMIT 500`,
+        )
+        .all(cleanScope) as Array<{
+        id: number;
+        platform_msg_id: string;
+        reply_to_msg_id: string;
+        rendered_text: string;
+      }>;
+
+      if (candidates.length > 0) {
+        const childrenByParent = new Map<string, Set<string>>();
+        for (const row of candidates) {
+          const parents = new Set<string>();
+          if (row.reply_to_msg_id) parents.add(row.reply_to_msg_id);
+          for (const qid of extractInlineQuotedMsgIds(row.rendered_text)) {
+            parents.add(qid);
+          }
+          for (const pid of parents) {
+            if (!pid || pid === row.platform_msg_id) continue;
+            let set = childrenByParent.get(pid);
+            if (!set) {
+              set = new Set<string>();
+              childrenByParent.set(pid, set);
+            }
+            set.add(row.platform_msg_id);
+          }
+        }
+
+        const visited = new Set<string>([cleanId]);
+        for (const parent of visited) {
+          for (const child of childrenByParent.get(parent) ?? []) {
+            if (!visited.has(child)) {
+              visited.add(child);
+              cascadeDependentIds.push(child);
+            }
+          }
+          if (visited.size >= 128) break;
+        }
+
+        const exactRecalledSet = new Set<string>([cleanId]);
+        const updateRenderedStmt = this.db.prepare(
+          `UPDATE messages SET rendered_text = ? WHERE id = ?`,
+        );
+        for (const row of candidates) {
+          const scrubbed = scrubRecalledQuoteSnippets(row.rendered_text, exactRecalledSet);
+          if (scrubbed.changed) {
+            updateRenderedStmt.run(scrubbed.text, row.id);
+            scrubbedCount += 1;
+          }
+        }
+      }
+    }
+
+    return {
+      recalled: Number(res.changes) > 0,
+      cascadeDependentIds,
+      scrubbedCount,
+    };
   }
 
   getRecentMessages(scopeKey: string, limit = 20): StoredMessage[] {
@@ -1012,7 +1169,41 @@ export class RuntimeDB {
       .get(md5.toLowerCase()) as unknown as StickerRow | undefined;
   }
 
+  private readonly stickerMoodCache = new Map<string, string[]>();
+
+  invalidateStickerMoodCache(): void {
+    this.stickerMoodCache.clear();
+  }
+
+  deleteSticker(md5: string): boolean {
+    if (!md5) return false;
+    const res = this.db.prepare(`DELETE FROM stickers WHERE md5 = ?`).run(md5.toLowerCase());
+    if (Number(res.changes) > 0) {
+      this.invalidateStickerMoodCache();
+      return true;
+    }
+    return false;
+  }
+
+  getAvailableStickerMoods(scopeKey: string, allowNsfw: boolean, limit = 12): string[] {
+    const cacheKey = `${scopeKey}|${allowNsfw ? 1 : 0}|${limit}`;
+    const cached = this.stickerMoodCache.get(cacheKey);
+    if (cached) return [...cached];
+    const nsfwClause = allowNsfw ? "" : "AND is_nsfw = 0";
+    const all = this.db
+      .prepare(`SELECT * FROM stickers WHERE enabled != 0 ${nsfwClause}`)
+      .all() as unknown as StickerRow[];
+    const moods = summarizeAvailableStickerMoods(all, { allowNsfw, scopeKey, limit });
+    if (this.stickerMoodCache.size >= 128) {
+      const oldest = this.stickerMoodCache.keys().next().value;
+      if (oldest) this.stickerMoodCache.delete(oldest);
+    }
+    this.stickerMoodCache.set(cacheKey, moods);
+    return [...moods];
+  }
+
   upsertSticker(row: StickerRow): void {
+    this.invalidateStickerMoodCache();
     const sourceScope = String(row.source_scope ?? "global").trim() || "global";
     const sourceMsgId = sourceScope === "global" ? "" : String(row.source_msg_id ?? "").trim();
     const isFav = row.is_favorite !== undefined ? (row.is_favorite ? 1 : 0) : 0;

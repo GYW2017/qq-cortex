@@ -2,6 +2,19 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.15.0] - 2026-12-27
+
+### Added & Hardened
+- **Cascading Quote-Chain Recall Scrubbing & Dependent Turn/Task Withdrawal (`RuntimeDB.markMessageRecalledWithCascade` / `TurnQueue.handleRecall` / `OneBotClient`)**:
+  - Added online-migrated `reply_to_msg_id` indexing on `messages` plus multi-hop quote-dependency traversal (`extractInlineQuotedMsgIds` + `reply_to_msg_id` BFS): when parent message `M1` is recalled, all descendant messages (`M2 -> M3 -> ...`) that quoted `M1` immediately have their inline cached quote snippets (`[引用 ... (msg_id=M1): "..."]`) physically overwritten on SQLite disk pages (`PRAGMA secure_delete = ON`) with `[引用消息已撤回]`.
+  - `TurnQueue.handleRecall` cascades withdrawal across all transitive quote descendants—removing dependent questions from pending debounce batches (while preserving unrelated coalesced messages in the same batch), cancelling dependent `Codex` research tasks, `HeavyTaskManager` subagents, and pending callbacks, preventing transient P1 retries from reviving withdrawn quote chains, and blocking `OneBotClient.resolveReplyTarget` from resurrecting pre-recalled quotes via `/get_msg`.
+- **Speaker `authorText` Authorship Isolation (`OneBotClient.extractCleanAuthorText` / `HardGuard` / `Local4BGate` / `TurnQueue`)**:
+  - Separated speaker-authored outer text (`authorText`) from embedded `[引用 ...]`, `[合并转发...]`, `[分享卡片...]`, and `[CQ:...]` segments so sharing a mini-app card, forwarding a chat transcript, or quoting someone else's message whose body mentions the bot's alias, a per-group wake codeword, or a builtin-draw keyword never falsely triggers P1 direct wakes, cold-cooldown bypasses, or draw-tier escalations.
+- **Cached Scoped Available Sticker Mood Hints (`summarizeAvailableStickerMoods` / `RuntimeDB.getAvailableStickerMoods` / `TurnQueue` / `QqMcpService`)**:
+  - Added an invalidated-on-write per-scope cache surfacing the actual Top 12 available sticker mood tags (`global` + current `group:<gid>`, honoring `nsfw_sticker_blocked_groups` and `ToolPolicy`) into wake snapshots (`[本会话可用表情包情绪]`) and `qq_send_sticker` miss diagnostics, while automatically skipping stale missing-file entries during candidate selection.
+- **Bounded `4 MiB` JSONL Subprocess Stream Framer (`src/utils/bounded-jsonl.ts` / `CodexClient` / `AgySessionPool` / `HeavyTaskManager` / `BrowserTaskManager`)**:
+  - Replaced unbounded `readline.createInterface` across persistent `Codex` and `agy` worker `stdout` pipes with `attachBoundedJsonlReader` (`4 MiB` per-frame hard ceiling): oversized single-line frames retain only a `2 KB` prefix to extract leading JSON-RPC `"id"` tokens and stream-discard remaining bytes to `\n`, allowing `CodexClient` to reject only the single oversized RPC call without OOM-ing or tearing down the persistent stdio session.
+
 ## [2.14.0] - 2026-12-26
 
 ### Added & Improved
