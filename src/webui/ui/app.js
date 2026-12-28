@@ -1626,8 +1626,8 @@ function populateVisualConfigForm() {
   }
 
   renderGlobalToolPolicyChecks();
-  await refreshGroupAttentionCache();
   renderGroupPolicyTable();
+  void refreshGroupAttentionCache().then(() => renderGroupPolicyTable());
 }
 
 async function refreshGroupAttentionCache() {

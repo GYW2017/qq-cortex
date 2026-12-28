@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { test } from "node:test";
 import { ConfigManager } from "../src/config.ts";
 import { RuntimeDB } from "../src/db.ts";
@@ -309,4 +310,9 @@ test("GrokFeedSync sends tunnel outage alert and runs local morning brief fallba
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("WebUI classic script src/webui/ui/app.js parses cleanly without top-level/sync await SyntaxError", () => {
+  const appJs = fs.readFileSync(path.resolve("src/webui/ui/app.js"), "utf8");
+  assert.doesNotThrow(() => new vm.Script(appJs, { filename: "app.js" }));
 });

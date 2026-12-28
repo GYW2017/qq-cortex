@@ -10,6 +10,8 @@ All notable changes to **qq-cortex** are documented in this file.
   - Added `GrokFeedSync.maybeRunLocalMorningBriefFallback` (`local_brief_fallback_enabled = true`, `local_brief_fallback_time = "08:15"` Beijing Time): when cloud MCP push has not delivered today's morning news by the fallback time (e.g., due to ISP blocking of Cloudflare tunnel ports), automatically takes over once per day—sending the full digest via paragraph-chunked owner DM, updating `feed.json` and `public/surfing/` memory, and pushing the compact brief to `auto_brief_groups`.
   - Added `inspectTunnelLogHealth` (`tunnel_stale_alert_min = 15`): inspects `cloudflared` JSON log state per `connIndex` to detect prolonged edge disconnections (`Lost connection with the edge` / `dial tcp ...:7844: i/o timeout`) even while the local bridge HTTP server remains healthy, sending a throttled DM outage alert and resetting automatically upon reconnection.
   - Switched `GrokFeedSync` date calculations to explicit UTC+8 Beijing date helpers (`formatBeijingDateStr`) for deterministic behavior regardless of host OS locale/timezone.
+- **WebUI Classic Script Syntax Fix & Guard (`src/webui/ui/app.js`)**:
+  - Fixed a classic-script `SyntaxError` caused by an `await` inside synchronous `populateVisualConfigForm()`, and added a `vm.Script` parse regression test so classic `<script src="/ui/app.js">` syntax errors are caught at test time.
 
 ## [2.15.0] - 2026-12-27
 
