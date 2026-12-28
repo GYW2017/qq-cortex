@@ -2,6 +2,18 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.16.0] - 2026-12-28
+
+### Added & Hardened
+- **Machine-Sealed Heavy-Task Unconfirmed Report Retention & Zero-Cost Requester Claim (`src/db.ts` / `src/scheduler/heavy-task-manager.ts` / `src/mcp/qq-mcp.ts` / `src/mcp/codex-tools.ts`)**:
+  - When a background heavy subagent completes (`completed` / `timed_out`) with a credential-clean report (`!detectOutboundCredentialLeak`), the report (bounded cleanly on Unicode code-point boundaries at `<= 32 KB`) is sealed via local AES-256-GCM (`machine-seal`) into `heavy_task_ledger.sealed_report` before callback delivery.
+  - Confirmed QQ delivery immediately wipes `sealed_report`; if delivery is unconfirmed due to OneBot timeout, silent drop, or a daemon restart during `delivering`, the original requester (or `owner_qq`) in the same scope can recover the full report at `0` token cost within 24 hours via `qq_list_tasks(claim_task_id="...")` (also exposed in `Codex` parity tools and surfaced in wake progress banners).
+  - Cascading message recalls (`RuntimeDB.markMessageRecalledWithCascade`) immediately delete affected `heavy_task_ledger` entries and sealed reports across all transitive quote descendants.
+- **Out-of-Window Quoted Ancestor & Media ID Pinning (`recoverOutOfWindowQuotedAncestors` / `src/scheduler/turn-queue.ts`)**:
+  - When a trigger message quotes 1-hop or 2-hop ancestor messages that have scrolled past the 18–24 recent-message sliding window, `TurnQueue.buildWakePrompt` recovers up to 4 non-recalled same-scope ancestors under a proportional `2,400`-char budget (allowing short quotes to yield unused headroom to longer ones) and automatically preserves attached `media_id=img_xxx` / `file_xxx` tokens without extra `qq_fetch_history` calls.
+- **Explicit Quote/Mention Reject Discrimination & Delivery-Time Policy Rechecks (`isExplicitQuoteOrMentionRejectError` / `src/mcp/qq-mcp.ts` / `src/scheduler/turn-queue.ts`)**:
+  - Restricted `qq_send_message` plain-text fallback retries strictly to explicit reply/quote/`@` target errors (missing, recalled, or expired target) rather than retrying on group mute or permission rejections, and added delivery-time `evaluateToolPolicy` rechecks before sending delayed generated images or browser-game callbacks.
+
 ## [2.15.2] - 2026-12-28
 
 ### Added & Improved

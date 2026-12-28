@@ -194,6 +194,7 @@ export interface HeavyTaskLedgerRow {
   tool_steps: number;
   last_tool: string;
   error_note: string;
+  sealed_report?: string;
   created_ms: number;
   updated_ms: number;
 }
@@ -344,11 +345,22 @@ export class RuntimeDB {
         tool_steps INTEGER NOT NULL DEFAULT 0,
         last_tool TEXT NOT NULL DEFAULT '',
         error_note TEXT NOT NULL DEFAULT '',
+        sealed_report TEXT NOT NULL DEFAULT '',
         created_ms INTEGER NOT NULL,
         updated_ms INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_heavy_task_ledger_scope ON heavy_task_ledger(scope_key, updated_ms DESC);
     `);
+    const ledgerCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(heavy_task_ledger)`).all() as Array<{ name?: string }>
+      ).map((c) => String(c.name ?? "")),
+    );
+    if (!ledgerCols.has("sealed_report")) {
+      this.db.exec(
+        `ALTER TABLE heavy_task_ledger ADD COLUMN sealed_report TEXT NOT NULL DEFAULT ''`,
+      );
+    }
     const mediaInfo = this.db.prepare(`PRAGMA table_info(media_items)`).all() as Array<{
       name?: string;
       pk?: number;
@@ -767,6 +779,15 @@ export class RuntimeDB {
             scrubbedCount += 1;
           }
         }
+      }
+
+      // 撤回联动 4：立即销毁与该撤回消息及其全部级联引用子孙关联的重活分身账本与加密暂存成果
+      const affectedIds = [cleanId, ...cascadeDependentIds];
+      const delLedgerStmt = this.db.prepare(
+        `DELETE FROM heavy_task_ledger WHERE scope_key = ? AND trigger_msg_id = ?`,
+      );
+      for (const mid of affectedIds) {
+        delLedgerStmt.run(cleanScope, mid);
       }
     }
 
@@ -1909,6 +1930,38 @@ export class RuntimeDB {
       .run(status, errorNote, errorNote, nowMs, taskId);
   }
 
+  saveSealedHeavyTaskReport(taskId: string, sealedEnvelopeJson: string, nowMs = Date.now()): void {
+    if (!taskId) return;
+    this.db
+      .prepare(
+        `UPDATE heavy_task_ledger SET sealed_report = ?, updated_ms = ? WHERE task_id = ?`,
+      )
+      .run(sealedEnvelopeJson, nowMs, taskId);
+  }
+
+  clearHeavyTaskSealedReport(taskId: string, nowMs = Date.now()): void {
+    if (!taskId) return;
+    this.db
+      .prepare(
+        `UPDATE heavy_task_ledger SET sealed_report = '', updated_ms = ? WHERE task_id = ? AND sealed_report != ''`,
+      )
+      .run(nowMs, taskId);
+  }
+
+  markHeavyTaskReportClaimed(taskId: string, nowMs = Date.now()): void {
+    if (!taskId) return;
+    this.db
+      .prepare(
+        `UPDATE heavy_task_ledger
+         SET status = CASE WHEN status IN ('delivering', 'interrupted', 'failed') THEN 'completed' ELSE status END,
+             error_note = '',
+             sealed_report = '',
+             updated_ms = ?
+         WHERE task_id = ?`,
+      )
+      .run(nowMs, taskId);
+  }
+
   getHeavyTaskLedgerById(taskId: string): HeavyTaskLedgerRow | undefined {
     if (!taskId) return undefined;
     return this.db
@@ -1918,11 +1971,18 @@ export class RuntimeDB {
 
   /**
    * 守护进程启动自检：将上次进程被重启、强杀或回调尚未完成投递的后台分身统一标记为 interrupted，
-   * 让主会话在下次唤醒或调用 qq_list_tasks 时能准确识别“服务重启打断了前序分身”而非盲猜仍在运行。
+   * 让主会话在下次唤醒或调用 qq_list_tasks 时能准确识别“服务重启打断了前序分身”而非盲猜仍在运行；
+   * 超过 24 小时的未确认加密暂存报告自动擦除。
    */
   markInterruptedHeavyTasks(nowMs = Date.now()): number {
     const pruneBeforeMs = nowMs - 7 * 24 * 3600_000;
+    const expireSealedBeforeMs = nowMs - 24 * 3600_000;
     this.db.prepare(`DELETE FROM heavy_task_ledger WHERE updated_ms < ?`).run(pruneBeforeMs);
+    this.db
+      .prepare(
+        `UPDATE heavy_task_ledger SET sealed_report = '' WHERE sealed_report != '' AND updated_ms < ?`,
+      )
+      .run(expireSealedBeforeMs);
     const res = this.db
       .prepare(
         `UPDATE heavy_task_ledger

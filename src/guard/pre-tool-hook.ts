@@ -90,6 +90,8 @@ export interface ActiveTurnAuth {
   outboundSilentDropQuotaExhausted?: boolean;
   /** 本轮已确证被群聊风控静默吞包的归一化原文列表（拦截模型一字不改原样重发） */
   silentDroppedNormalizedTexts?: string[];
+  /** 本轮已提取待补领的分身任务 ID 列表（一旦本轮成功发出消息或合并转发，自动核销并擦除加密暂存） */
+  claimedHeavyReportTaskIds?: string[];
   pokeAttempts?: number;
   outboundChars: number;
   outboundBubbles: number;

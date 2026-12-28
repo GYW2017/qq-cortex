@@ -449,6 +449,25 @@ function evaluateLiveOutboundPolicy(
   return { ok: true, cfg: liveCfg };
 }
 
+/**
+ * 精准识别协议端因 `reply` 引用目标或 `at` 目标段不存在/已撤回/已过期导致的明确拒绝：
+ * 仅在此类目标段失效时才自动剥离引用/@降级纯文本重试；若是群禁言、风控拦截或权限拒绝，绝不盲目二次重发。
+ */
+export function isExplicitQuoteOrMentionRejectError(err?: string): boolean {
+  const msg = String(err ?? "").trim();
+  if (!msg || msg.length > 1024) return false;
+  if (
+    /禁言|mute|shut\s*up|forbidden|permission|not\s+in\s+group|不在群|风控|敏感|违禁|屏蔽|频率|rate\s*limit|outbound_enabled/iu.test(
+      msg,
+    )
+  ) {
+    return false;
+  }
+  return /(?:quoted?\s+reply|reply|quoted?|referenced)(?:\s+(?:message|target|segment|id)){0,2}(?:\s+is|\s+was)?\s+(?:not\s+found|missing|invalid|expired|withdrawn|recalled)|(?:invalid|missing|expired)\s+(?:reply|quote|at)(?:\s+id|\s+message|\s+segment|\s+target)?|(?:引用|回复)(?:的)?(?:原)?(?:消息|目标|消息段)?(?:已|被)?(?:不存在|未找到|无效|失效|过期|撤回)|@目标无效|invalid\s+at/iu.test(
+    msg,
+  );
+}
+
 export class QqMcpService {
   private readonly configMgr: ConfigManager;
   private readonly db: RuntimeDB;
@@ -760,8 +779,14 @@ export class QqMcpService {
         }
         const attemptStartMs = Date.now();
         sendRes = await this.onebot.sendGroupSegments(gid, obSegments);
-        // 若因挂载的引用段或 @ 段失效被协议端明确拒绝（definitiveReject=true，确知未发出），自动剥离引用/@降级纯文本重试一次
-        if (!sendRes.ok && sendRes.definitiveReject && !turn.cancelled && obSegments.length > 1) {
+        // 仅当协议端明确回报引用段或 @ 目标失效（definitiveReject=true 且错误明确指向引用/@目标失效，而非群禁言或风控）时，自动剥离引用/@降级纯文本重试一次
+        if (
+          !sendRes.ok &&
+          sendRes.definitiveReject &&
+          !turn.cancelled &&
+          obSegments.length > 1 &&
+          isExplicitQuoteOrMentionRejectError(sendRes.error)
+        ) {
           attachedQuoteId = "";
           sendRes = await this.onebot.sendGroupSegments(gid, [
             { type: "text", data: { text: bubbleText } },
@@ -897,6 +922,13 @@ export class QqMcpService {
       });
     }
 
+    if (sentMsgIds.length > 0 && turn.claimedHeavyReportTaskIds?.length) {
+      for (const tid of turn.claimedHeavyReportTaskIds) {
+        this.db.markHeavyTaskReportClaimed?.(tid);
+      }
+      turn.claimedHeavyReportTaskIds = [];
+    }
+
     return {
       ok: true,
       text: `已发送 ${sentMsgIds.length} 条消息 (msg_id=${sentMsgIds.join(",")})`,
@@ -1029,6 +1061,13 @@ export class QqMcpService {
       scopeKey: turn.scopeKey,
       summary: `${cfg.bot.primary_name} 发出合并转发卡片：「${validated.title}」(${finalNodesText.length}段/${validated.totalChars}字)`,
     });
+
+    if (turn.claimedHeavyReportTaskIds?.length) {
+      for (const tid of turn.claimedHeavyReportTaskIds) {
+        this.db.markHeavyTaskReportClaimed?.(tid);
+      }
+      turn.claimedHeavyReportTaskIds = [];
+    }
 
     return {
       ok: true,
@@ -3315,6 +3354,27 @@ export class QqMcpService {
       };
     }
 
+    // 投递前一刻实时复核绘画工具授权（防后台画师分身运行期间管理员刚关闭本群绘画权限却仍迟发成图）
+    const realSandboxRoot = fs.existsSync(scopeScriptSandboxDir)
+      ? fs.realpathSync(scopeScriptSandboxDir)
+      : path.resolve(scopeScriptSandboxDir);
+    const relToSandbox = path.relative(realSandboxRoot, realTarget);
+    const isScriptSandboxPlot =
+      relToSandbox !== "" && !relToSandbox.startsWith("..") && !path.isAbsolute(relToSandbox);
+    const isBrowserShot =
+      providerTag === "browser_game" || /^(?:bg_shot_|browser_)/i.test(path.basename(realTarget));
+    if (!isScriptSandboxPlot && !isBrowserShot) {
+      const liveCfg = this.configMgr.snapshot.config;
+      const drawPolicy = evaluateToolPolicy(liveCfg, turn.scopeKey, "qq_draw_fallback");
+      if (!drawPolicy.allowed) {
+        return {
+          ok: false,
+          notSent: true,
+          text: drawPolicy.reason ?? "当前会话已关闭 AI 绘画权限，已取消成图投递",
+        };
+      }
+    }
+
     if (turn.uninspectedAutoDraftPaths?.includes(realTarget)) {
       return {
         ok: false,
@@ -5248,7 +5308,7 @@ export class QqMcpService {
 
   listHeavyTasks(
     turn: ActiveTurnAuth,
-    args?: { all_scopes?: boolean },
+    args?: { all_scopes?: boolean; claim_task_id?: string },
   ): { ok: boolean; text: string } {
     if (!this.heavyTasks) {
       return { ok: false, text: "当前守护进程未启用后台重活分身模块" };
@@ -5285,7 +5345,14 @@ export class QqMcpService {
       }
     }
 
-    const validImgs = payload.stagedImagePaths.filter((p) => p && fs.existsSync(p));
+    const drawAllowedAtDelivery = evaluateToolPolicy(
+      cfg,
+      payload.scopeKey,
+      "qq_draw_fallback",
+    ).allowed;
+    const validImgs = drawAllowedAtDelivery
+      ? payload.stagedImagePaths.filter((p) => p && fs.existsSync(p))
+      : [];
     const fallbackTurn: ActiveTurnAuth = {
       ...completedTurn,
       cancelled: false,

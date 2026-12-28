@@ -89,6 +89,56 @@ export interface SchedulerAttentionSnapshot {
 const QUOTED_MSG_ID_IN_TEXT_RE = /\[(?:回复|引用)\s+msg_id=([a-zA-Z0-9_:-]+)/g;
 const MEDIA_ID_REF_IN_TEXT_RE = /\bmedia_id=((?:img|gen|stk|avt|vid|aud|file|img_draft)_[a-zA-Z0-9_-]+)/gi;
 
+function extractReferencedParentIdsFromStoredMessage(m: StoredMessage): string[] {
+  const out = new Set<string>();
+  const directCol = String(m.reply_to_msg_id ?? "").trim();
+  if (directCol) out.add(directCol);
+
+  if (m.media_json) {
+    try {
+      const arr = JSON.parse(m.media_json);
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          const s = String(item ?? "");
+          if (s.startsWith("reply:") && s.length > 6) {
+            const id = s.slice(6).trim();
+            if (id) out.add(id);
+          }
+        }
+      }
+    } catch {
+      // ignore malformed media_json
+    }
+  }
+
+  const text = String(m.rendered_text ?? "");
+  QUOTED_MSG_ID_IN_TEXT_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = QUOTED_MSG_ID_IN_TEXT_RE.exec(text)) !== null) {
+    if (match[1]) out.add(match[1]);
+  }
+  return [...out];
+}
+
+function extractAttachedMediaTokensFromStoredMessage(m: StoredMessage): string[] {
+  const tokens: string[] = [];
+  if (!m.media_json) return tokens;
+  try {
+    const arr = JSON.parse(m.media_json);
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        const s = String(item ?? "").trim();
+        if (/^(?:img|gen|stk|avt|vid|aud|file|img_draft)_[a-zA-Z0-9_-]+$/i.test(s)) {
+          tokens.push(s);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return tokens;
+}
+
 /**
  * 提取当前轮次新增未读 / 直达呼叫 / 焦点消息所显式引用的全部历史平台 msg_id，
  * 以便在历史背景折叠时为被本轮引用的旧消息保留完整展开配额。
@@ -107,30 +157,125 @@ export function extractQuotedMessageIdsFromTurn(
       (Boolean(focusedMsgId) && m.platform_msg_id === focusedMsgId);
     if (!isTriggerCandidate) continue;
 
-    if (m.media_json) {
-      try {
-        const arr = JSON.parse(m.media_json);
-        if (Array.isArray(arr)) {
-          for (const item of arr) {
-            const s = String(item ?? "");
-            if (s.startsWith("reply:") && s.length > 6) {
-              quoted.add(s.slice(6).trim());
-            }
-          }
-        }
-      } catch {
-        // ignore malformed media_json
-      }
-    }
-
-    const text = String(m.rendered_text ?? "");
-    QUOTED_MSG_ID_IN_TEXT_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = QUOTED_MSG_ID_IN_TEXT_RE.exec(text)) !== null) {
-      if (match[1]) quoted.add(match[1]);
+    for (const pid of extractReferencedParentIdsFromStoredMessage(m)) {
+      quoted.add(pid);
     }
   }
   return quoted;
+}
+
+export interface RecoveredQuotedAncestor {
+  msg: StoredMessage;
+  depth: 1 | 2;
+  budgetedBody: string;
+}
+
+/**
+ * 当本轮消息引用了已滑出常规 18~24 条最近窗口外的远古消息（及其二级引用父消息）时，
+ * 按独立总字数预算回捞未撤回的同会话原消息，并自动补齐其携带的 `media_id=img_xxx` 附件索引，
+ * 让小消息把富余配额让渡给长消息，无需模型额外调用 qq_fetch_history 即可看全原上下文与老图片 ID。
+ */
+export function recoverOutOfWindowQuotedAncestors(opts: {
+  scopeKey: string;
+  recent: readonly StoredMessage[];
+  initialQuotedIds: ReadonlySet<string>;
+  getMessage: (scopeKey: string, msgId: string) => StoredMessage | undefined;
+  isRecalled?: (scopeKey: string, msgId: string) => boolean;
+  maxMessages?: number;
+  totalCharBudget?: number;
+}): RecoveredQuotedAncestor[] {
+  const maxMessages = Math.max(1, Math.min(8, opts.maxMessages ?? 4));
+  const totalBudget = Math.max(400, opts.totalCharBudget ?? 2400);
+  if (opts.initialQuotedIds.size === 0) return [];
+
+  const inWindowMap = new Map<string, StoredMessage>();
+  for (const m of opts.recent) {
+    if (m.platform_msg_id) inWindowMap.set(m.platform_msg_id, m);
+  }
+
+  const candidates = new Map<string, { msg: StoredMessage; depth: 1 | 2; fullBody: string }>();
+  const hop2Targets = new Set<string>();
+
+  const tryLoad = (msgId: string): StoredMessage | undefined => {
+    const clean = String(msgId ?? "").trim();
+    if (!clean) return undefined;
+    if (opts.isRecalled?.(opts.scopeKey, clean)) return undefined;
+    const row = opts.getMessage(opts.scopeKey, clean);
+    if (!row || row.is_recalled) return undefined;
+    return row;
+  };
+
+  const buildFullBodyWithMedia = (m: StoredMessage): string => {
+    let body = String(m.rendered_text ?? "");
+    const missingMedia = extractAttachedMediaTokensFromStoredMessage(m).filter(
+      (id) => !body.includes(id),
+    );
+    if (missingMedia.length > 0) {
+      body = `${body} [关联媒体: ${missingMedia.map((id) => `media_id=${id}`).join(", ")}]`.trim();
+    }
+    return body;
+  };
+
+  for (const qid of opts.initialQuotedIds) {
+    const inWin = inWindowMap.get(qid);
+    if (inWin) {
+      for (const p2 of extractReferencedParentIdsFromStoredMessage(inWin)) {
+        if (!inWindowMap.has(p2) && !opts.initialQuotedIds.has(p2)) {
+          hop2Targets.add(p2);
+        }
+      }
+      continue;
+    }
+    const loaded = tryLoad(qid);
+    if (!loaded) continue;
+    candidates.set(qid, { msg: loaded, depth: 1, fullBody: buildFullBodyWithMedia(loaded) });
+    for (const p2 of extractReferencedParentIdsFromStoredMessage(loaded)) {
+      if (!inWindowMap.has(p2) && !opts.initialQuotedIds.has(p2)) {
+        hop2Targets.add(p2);
+      }
+    }
+  }
+
+  for (const p2 of hop2Targets) {
+    if (candidates.size >= maxMessages * 2) break;
+    if (candidates.has(p2) || inWindowMap.has(p2)) continue;
+    const loaded = tryLoad(p2);
+    if (!loaded) continue;
+    candidates.set(p2, { msg: loaded, depth: 2, fullBody: buildFullBodyWithMedia(loaded) });
+  }
+
+  if (candidates.size === 0) return [];
+
+  // 优先保留直接引用 (depth=1)，其次保留二级祖先 (depth=2)
+  const selected = [...candidates.values()]
+    .sort((a, b) => a.depth - b.depth || b.msg.ts_ms - a.msg.ts_ms)
+    .slice(0, maxMessages);
+
+  // 按字数升序分配配额：短消息仅占用实际长度，将剩余预算让渡给长消息
+  const byLength = [...selected].sort(
+    (a, b) => [...a.fullBody].length - [...b.fullBody].length,
+  );
+  let remaining = totalBudget;
+  const budgetedById = new Map<string, string>();
+  for (let i = 0; i < byLength.length; i++) {
+    const item = byLength[i]!;
+    const slotsLeft = byLength.length - i;
+    const share = Math.max(200, Math.floor(remaining / slotsLeft));
+    const clipped = compactHistoricalTurnMessageBody(item.fullBody, {
+      isQuoted: true,
+      quotedBudget: share,
+    });
+    budgetedById.set(item.msg.platform_msg_id, clipped);
+    remaining = Math.max(0, remaining - Math.min([...item.fullBody].length, share));
+  }
+
+  return selected
+    .sort((a, b) => a.msg.ts_ms - b.msg.ts_ms || a.msg.id - b.msg.id)
+    .map((item) => ({
+      msg: item.msg,
+      depth: item.depth,
+      budgetedBody: budgetedById.get(item.msg.platform_msg_id) ?? item.fullBody,
+    }));
 }
 
 /**
@@ -1898,7 +2043,40 @@ export class TurnQueue {
       opts.focusedMsgId,
     );
 
+    const recoveredAncestors =
+      typeof this.db.getMessageByPlatformId === "function"
+        ? recoverOutOfWindowQuotedAncestors({
+            scopeKey: opts.scopeKey,
+            recent,
+            initialQuotedIds: quotedOldIds,
+            getMessage: (sk, mid) => this.db.getMessageByPlatformId(sk, mid),
+            isRecalled:
+              typeof this.db.isMessageRecalled === "function"
+                ? (sk, mid) => this.db.isMessageRecalled(sk, mid)
+                : undefined,
+          })
+        : [];
+
     const earlierLines: string[] = [];
+    for (const anc of recoveredAncestors) {
+      const m = anc.msg;
+      const t = new Date(m.ts_ms).toLocaleTimeString("zh-CN", { hour12: false });
+      const ownerTag = m.sender_id === cfg.bot.owner_qq ? "[主人]" : "";
+      const selfTag = m.is_self ? "[你自己]" : "";
+      const botTag = !m.is_self && m.is_bot ? "[同群其他Bot]" : "";
+      const ancTag = anc.depth === 1 ? "[滑窗外被引用原消息]" : "[滑窗外二级引用关联]";
+      const safeSender =
+        String(m.sender_name ?? m.sender_id)
+          .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+          .replace(/\[/g, "［")
+          .replace(/\]/g, "］")
+          .trim()
+          .slice(0, 48) || m.sender_id;
+      const safeBody = anc.budgetedBody.replace(/\r?\n/g, "\n  │ ");
+      earlierLines.push(
+        `[${t} msg_id=${m.platform_msg_id}] ${safeSender}(${m.sender_id})${ownerTag}${selfTag}${botTag}${ancTag}: ${safeBody}`,
+      );
+    }
     const reservoirLines: string[] = [];
     const freshLines: string[] = [];
 
@@ -2050,6 +2228,10 @@ export class TurnQueue {
         this.scheduleNextPendingWork(scopeKey);
         return;
       }
+    }
+    if (!evaluateToolPolicy(cfg, scopeKey, "qq_browser_game").allowed) {
+      this.scheduleNextPendingWork(scopeKey);
+      return;
     }
 
     // 若触发该步的原始消息已被撤回，不再挂载旧引用号
