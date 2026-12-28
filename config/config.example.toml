@@ -151,6 +151,8 @@ local_steps = 24
 [music]
 enabled = true
 group_cooldown_sec = 15
+# QQ 音乐全版本 VIP 锁死且未配置绿钻 Cookie 时，自动检索 Apple iTunes 官方 30 秒正版试听流供气泡内直接播放
+itunes_preview_fallback = true
 
 [video_card]
 enabled = true

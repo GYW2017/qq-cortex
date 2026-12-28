@@ -165,6 +165,7 @@ const ConfigSchema = z.object({
     .object({
       enabled: z.boolean().default(true),
       group_cooldown_sec: z.number().int().min(0).max(3600).default(15),
+      itunes_preview_fallback: z.boolean().default(true),
     })
     .default({}),
   video_card: z

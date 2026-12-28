@@ -13,6 +13,22 @@ export interface OneBotSegment {
   data: Record<string, unknown>;
 }
 
+export interface OneBotForwardNode {
+  type: "node";
+  data: {
+    user_id: number;
+    nickname: string;
+    content: OneBotSegment[];
+  };
+}
+
+export interface ForwardCardPreviewMeta {
+  source?: string;
+  summary?: string;
+  prompt?: string;
+  news?: Array<{ text: string }>;
+}
+
 export interface ParsedInboundMessage {
   scopeKey: string;
   isGroup: boolean;
@@ -443,6 +459,80 @@ export class OneBotClient extends EventEmitter {
     return {
       ok: res.ok,
       messageId: String(res.data?.message_id ?? ""),
+      error: res.error,
+      definitiveReject: res.definitiveReject,
+    };
+  }
+
+  async sendGroupForwardNodes(
+    groupId: string,
+    nodes: OneBotForwardNode[],
+    meta?: ForwardCardPreviewMeta,
+  ): Promise<{
+    ok: boolean;
+    messageId: string;
+    forwardId: string;
+    error?: string;
+    definitiveReject?: boolean;
+  }> {
+    const res = await this.callApi<{
+      message_id?: number | string;
+      forward_id?: string;
+      res_id?: string;
+    }>(
+      "/send_group_forward_msg",
+      {
+        group_id: Number(groupId),
+        messages: nodes,
+        ...(meta?.source ? { source: meta.source } : {}),
+        ...(meta?.summary ? { summary: meta.summary } : {}),
+        ...(meta?.prompt ? { prompt: meta.prompt } : {}),
+        ...(meta?.news && meta.news.length > 0 ? { news: meta.news } : {}),
+      },
+      true,
+      20_000,
+    );
+    return {
+      ok: res.ok,
+      messageId: String(res.data?.message_id ?? ""),
+      forwardId: String(res.data?.forward_id ?? res.data?.res_id ?? ""),
+      error: res.error,
+      definitiveReject: res.definitiveReject,
+    };
+  }
+
+  async sendPrivateForwardNodes(
+    userId: string,
+    nodes: OneBotForwardNode[],
+    meta?: ForwardCardPreviewMeta,
+  ): Promise<{
+    ok: boolean;
+    messageId: string;
+    forwardId: string;
+    error?: string;
+    definitiveReject?: boolean;
+  }> {
+    const res = await this.callApi<{
+      message_id?: number | string;
+      forward_id?: string;
+      res_id?: string;
+    }>(
+      "/send_private_forward_msg",
+      {
+        user_id: Number(userId),
+        messages: nodes,
+        ...(meta?.source ? { source: meta.source } : {}),
+        ...(meta?.summary ? { summary: meta.summary } : {}),
+        ...(meta?.prompt ? { prompt: meta.prompt } : {}),
+        ...(meta?.news && meta.news.length > 0 ? { news: meta.news } : {}),
+      },
+      true,
+      20_000,
+    );
+    return {
+      ok: res.ok,
+      messageId: String(res.data?.message_id ?? ""),
+      forwardId: String(res.data?.forward_id ?? res.data?.res_id ?? ""),
       error: res.error,
       definitiveReject: res.definitiveReject,
     };

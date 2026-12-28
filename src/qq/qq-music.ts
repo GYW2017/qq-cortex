@@ -25,6 +25,8 @@ export interface QqMusicResolvedCard {
   audioUrl: string;
   hasDirectStream: boolean;
   usedAlternateFreeStream: boolean;
+  usedItunesPreviewStream?: boolean;
+  previewDurationSec?: number;
 }
 
 export interface QqMusicCookieStatus {
@@ -36,11 +38,58 @@ export interface QqMusicCookieStatus {
 
 const QQ_MUSICU_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg";
 const QQ_SMARTBOX_URL = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg";
+const ITUNES_SEARCH_URL = "https://itunes.apple.com/search";
 const DEFAULT_COVER_URL = "https://y.gtimg.cn/mediastyle/global/img/album_300.png";
 const DEFAULT_UA = "Mozilla/5.0";
 
+const TRAD_TO_SIMP_PAIRS =
+  "倫伦傑杰陳陈張张學学鄧邓謙谦榮荣許许孫孙蕭萧謝谢楊杨劉刘黃黄趙赵吳吴鄭郑蘇苏盧卢蔣蒋韓韩馮冯" +
+  "髮发風风東东愛爱簡简單单氣气龍龙捲卷裡里裏里聽听說说话話戀恋夢梦淚泪傷伤遠远邊边過过還还讓让誰谁給给" +
+  "妳你們们這这个個時时间間點点開开关關門门電电視视频頻樂乐詞词專专辑輯場场國国語语粵粤歲岁華华麗丽" +
+  "紅红藍蓝綠绿銀银雲云陽阳陰阴島岛鳥鸟魚鱼馬马貓猫煙烟燈灯燭烛紙纸線线網网鏡镜鐘钟錶表鐵铁鋼钢劍剑雙双節节" +
+  "葉叶楓枫櫻樱薔蔷蘭兰蓮莲霧雾閃闪烁爍飛飞机機車车驛驿號号樓楼層层牆墙橋桥軌轨迹跡尋寻見见別别離离終终結结" +
+  "變变换換轉转輪轮迴回忆憶記记懷怀願愿擁拥親亲嘆叹瘋疯壞坏錯错對对虛虚實实滿满熱热涼凉鹹咸醜丑惡恶運运緣缘" +
+  "債债償偿買买卖賣貴贵賤贱貧贫窮穷贏赢輸输勝胜敗败戰战斗鬥爭争奪夺殺杀護护衛卫毀毁滅灭現现趕赶觀观聞闻問问" +
+  "講讲談谈論论議议評评价價數数寫写畫画讀读书書郵邮擺摆設设计計劃划謀谋術术藝艺強强長长寬宽淺浅舊旧輕轻難难" +
+  "軟软乾干濕湿淨净髒脏聲声音響响";
+
+const TRAD_TO_SIMP_MAP: Map<string, string> = (() => {
+  const m = new Map<string, string>();
+  const chars = [...TRAD_TO_SIMP_PAIRS];
+  for (let i = 0; i + 1 < chars.length; i += 2) {
+    m.set(chars[i]!, chars[i + 1]!);
+  }
+  return m;
+})();
+
+export function foldTraditionalMusicText(input: string): string {
+  let out = "";
+  for (const ch of input) {
+    out += TRAD_TO_SIMP_MAP.get(ch) ?? ch;
+  }
+  return out;
+}
+
+export function isSafeApplePreviewStreamUrl(rawUrl: string): boolean {
+  const clean = String(rawUrl ?? "").trim();
+  if (!clean || clean.length > 1024) return false;
+  try {
+    const u = new URL(clean);
+    if (u.protocol !== "https:" || u.username || u.password || u.port) return false;
+    const host = u.hostname.toLowerCase();
+    const allowedHost =
+      host === "itunes.apple.com" ||
+      host.endsWith(".itunes.apple.com") ||
+      host.endsWith(".mzstatic.com");
+    if (!allowedHost) return false;
+    return /\.(?:m4a|aac|mp3)$/i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
 function normalizeMatchText(s: string): string {
-  return s
+  return foldTraditionalMusicText(s)
     .toLowerCase()
     .replace(/[《》〈〉「」『』【】()（）[\]\s·.,，。!！?？'’"“”\-_/\\]+/g, "")
     .trim();
@@ -451,14 +500,160 @@ export class QqMusicService {
   }
 
   /**
+   * 从 Apple iTunes Search API 检索合法官方 30 秒正版试听流（.m4a / HTTPS 官方 CDN）：
+   * - 仅用于 QQ 音乐 VIP 曲目且未配置绿钻 Cookie 时的正版试听兜底，不绕过任何付费墙；
+   * - 强制核验歌名与原唱歌手（内置港台繁体→简体折叠比对，过滤伴奏/翻唱/铃声）及 Apple 官方 CDN 域名白名单。
+   */
+  async resolveItunesOfficialPreviewStream(
+    track: QqMusicTrack,
+  ): Promise<{ previewUrl: string; previewDurationSec: number } | null> {
+    const cleanTitle = track.title.trim();
+    if (!cleanTitle) return null;
+
+    const rawSingers = track.singer
+      .split(/[/、,&+]/)
+      .map((s) => s.trim())
+      .filter((s) => Boolean(s) && s !== "未知歌手");
+    const primarySinger = rawSingers[0] ?? "";
+    const searchTerm = primarySinger ? `${cleanTitle} ${primarySinger}` : cleanTitle;
+
+    const stripBracketNoise = (s: string) =>
+      s
+        .replace(/\s*[(（\[【](?:feat\.?|ft\.?|from|ost|电影|电视剧|动画|插曲|主题曲|片尾曲)[^)）\]】]*[)）\]】]/gi, "")
+        .trim();
+
+    const normTargetTitle = normalizeMatchText(cleanTitle);
+    const normTargetBaseTitle = normalizeMatchText(stripBracketNoise(cleanTitle)) || normTargetTitle;
+    if (!normTargetBaseTitle) return null;
+
+    const normSingers = rawSingers.map((s) => normalizeMatchText(s)).filter(Boolean);
+    const wantsInst = /伴奏|纯音乐|\binst\b|instrumental|karaoke|卡拉ok/i.test(
+      `${track.title} ${track.subtitle}`,
+    );
+    const wantsLive = /\blive\b|现场|演唱会/i.test(`${track.title} ${track.subtitle}`);
+    const isAsciiOnly = /^[\x20-\x7E]+$/.test(`${cleanTitle} ${primarySinger}`);
+    const regions = isAsciiOnly ? ["US", "HK"] : ["HK", "CN"];
+
+    for (const country of regions) {
+      try {
+        const url =
+          `${ITUNES_SEARCH_URL}?term=${encodeURIComponent(searchTerm)}` +
+          `&media=music&entity=song&country=${country}&limit=8`;
+        const resp = await this.fetchImpl(url, {
+          headers: { "User-Agent": DEFAULT_UA },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!resp.ok) continue;
+
+        const json = (await resp.json()) as {
+          results?: Array<{
+            trackName?: string;
+            artistName?: string;
+            collectionName?: string;
+            previewUrl?: string;
+          }>;
+        };
+        const items = Array.isArray(json.results) ? json.results : [];
+        let bestUrl = "";
+        let bestScore = -Infinity;
+
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx]!;
+          const previewUrl = String(item.previewUrl ?? "").trim();
+          if (!isSafeApplePreviewStreamUrl(previewUrl)) continue;
+
+          const candRawTitle = String(item.trackName ?? "").trim();
+          const candRawArtist = String(item.artistName ?? "").trim();
+          if (!candRawTitle) continue;
+
+          const fullMetaLower = `${candRawTitle} ${candRawArtist} ${String(item.collectionName ?? "")}`.toLowerCase();
+          if (
+            !wantsInst &&
+            /伴奏|instrumental|karaoke|卡拉ok|铃声|ringtone|tribute|cover\s+by|翻唱/i.test(fullMetaLower)
+          ) {
+            continue;
+          }
+
+          const normCandTitle = normalizeMatchText(candRawTitle);
+          const normCandBaseTitle =
+            normalizeMatchText(
+              stripBracketNoise(candRawTitle).replace(/\b(?:live|acoustic|remix|version)\b/gi, ""),
+            ) || normCandTitle;
+
+          let titleScore = 0;
+          if (normCandTitle === normTargetTitle || normCandBaseTitle === normTargetBaseTitle) {
+            titleScore = 45;
+          } else if (
+            normTargetBaseTitle.length >= 2 &&
+            normCandBaseTitle.length >= 2 &&
+            (normCandBaseTitle.includes(normTargetBaseTitle) ||
+              normTargetBaseTitle.includes(normCandBaseTitle))
+          ) {
+            const ratio =
+              Math.min(normCandBaseTitle.length, normTargetBaseTitle.length) /
+              Math.max(normCandBaseTitle.length, normTargetBaseTitle.length);
+            if (ratio >= 0.65) {
+              titleScore = 28;
+            }
+          }
+          if (titleScore === 0) continue;
+
+          let singerMatched = normSingers.length === 0;
+          const normCandArtist = normalizeMatchText(candRawArtist);
+          if (!singerMatched && normCandArtist) {
+            for (const ns of normSingers) {
+              if (normCandArtist.includes(ns) || ns.includes(normCandArtist)) {
+                singerMatched = true;
+                break;
+              }
+              if (ns.length >= 2) {
+                const candSet = new Set([...normCandArtist]);
+                const shared = [...ns].filter((c) => candSet.has(c)).length;
+                if (shared >= Math.ceil(ns.length * 0.66) && shared >= 2) {
+                  singerMatched = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!singerMatched) continue;
+
+          let score = titleScore + 30 - idx * 2;
+          if (!wantsLive && /\blive\b|现场版|演唱会/i.test(candRawTitle)) {
+            score -= 18;
+          }
+          if (!/\bdj\b|remix/i.test(track.title) && /\bdj\b|remix/i.test(candRawTitle)) {
+            score -= 22;
+          }
+
+          if (score > bestScore) {
+            bestScore = score;
+            bestUrl = previewUrl;
+          }
+        }
+
+        if (bestUrl && bestScore >= 45) {
+          return { previewUrl: bestUrl, previewDurationSec: 30 };
+        }
+      } catch {
+        // try next region or fall through cleanly
+      }
+    }
+
+    return null;
+  }
+
+  /**
    * 为选定歌曲解析可在 QQ 聊天窗内点击 ▶ 直接播放的音频流：
    * 1. 若歌曲本身免费，或已配置绿钻 Cookie，直接取该 mid 的高可用音频流；
    * 2. 若歌曲本身为 VIP 且未配 Cookie，自动在同一批候选里查找同名同歌手的免费音源流作为播放源；
-   * 3. 若均无直链，优雅回退至歌曲详情页 URL（SnowLuma 依然能签出正规官方 QQ 音乐卡片，点击卡片直达 QQ 音乐 App）。
+   * 3. 若 QQ 音乐全版本均为 VIP 无直链，按配置自动检索 Apple iTunes Search API 官方 30 秒正版试听流（.m4a）；
+   * 4. 若均无直链，优雅回退至歌曲详情页 URL（SnowLuma 依然能签出正规官方 QQ 音乐卡片，点击卡片直达 QQ 音乐 App）。
    */
   async resolveCardPayload(
     primary: QqMusicTrack,
     candidates: QqMusicTrack[] = [],
+    opts?: { allowItunesPreviewFallback?: boolean },
   ): Promise<QqMusicResolvedCard> {
     const normPrimaryTitle = normalizeMatchText(primary.title);
     const normPrimarySinger = normalizeMatchText(primary.singer);
@@ -564,11 +759,26 @@ export class QqMusicService {
       // fall back cleanly to jumpUrl
     }
 
+    if (opts?.allowItunesPreviewFallback !== false) {
+      const itunesPreview = await this.resolveItunesOfficialPreviewStream(primary);
+      if (itunesPreview) {
+        return {
+          track: primary,
+          audioUrl: itunesPreview.previewUrl,
+          hasDirectStream: true,
+          usedAlternateFreeStream: false,
+          usedItunesPreviewStream: true,
+          previewDurationSec: itunesPreview.previewDurationSec,
+        };
+      }
+    }
+
     return {
       track: primary,
       audioUrl: primary.jumpUrl,
       hasDirectStream: false,
       usedAlternateFreeStream: false,
+      usedItunesPreviewStream: false,
     };
   }
 }

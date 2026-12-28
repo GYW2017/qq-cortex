@@ -18,6 +18,7 @@ export const TOOL_CAPABILITY_GROUPS: Record<string, readonly string[]> = {
   web_search: ["search_web", "read_url_content", "search_images", "qq_search_x", "qq_searxng_search"],
   alarm: ["life_set_alarm", "life_update_alarm", "life_list_alarms", "life_cancel_alarm"],
   poke: ["qq_poke"],
+  forward: ["qq_send_forward"],
 };
 
 export const TOOL_CAPABILITY_LABELS: Record<string, string> = {
@@ -30,10 +31,12 @@ export const TOOL_CAPABILITY_LABELS: Record<string, string> = {
   web_search: "公网与 X 实时检索",
   alarm: "定时提醒与闹钟",
   poke: "戳一戳互动",
+  forward: "合并转发长文卡片",
 };
 
 const CORE_ESSENTIAL_TOOLS = new Set([
   "qq_send_message",
+  "qq_send_forward",
   "qq_prepare_media",
   "qq_prepare_file",
   "qq_prepare_avatar",

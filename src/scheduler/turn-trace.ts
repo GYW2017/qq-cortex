@@ -5,9 +5,11 @@ import { TOOL_FAILURE_STAGE, type ReviewEvent } from "../turn-review.ts";
 
 const OUTBOUND_SEND_TOOLS = new Set([
   "qq_send_message",
+  "qq_send_forward",
   "qq_send_voice",
   "qq_send_sticker",
   "qq_send_morning_news",
+  "qq_send_music",
   "qq_send_music_card",
   "qq_draw_fallback",
   "qq_draw_local",

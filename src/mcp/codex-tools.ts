@@ -9,7 +9,7 @@ import type { DaemonMcpRouter, McpToolDefinition } from "./router.ts";
 
 // 只公布明确适配的工具。新 MCP 工具需先审查，不自动继承；绘图由服务端生成并发送。
 const ALLOWED = new Set([
-  "qq_send_message", "qq_send_voice", "qq_send_sticker", "qq_draw_fallback", "qq_draw_local", "qq_resend_pending_image", "qq_poke",
+  "qq_send_message", "qq_send_forward", "qq_send_voice", "qq_send_sticker", "qq_draw_fallback", "qq_draw_local", "qq_resend_pending_image", "qq_poke",
   "qq_prepare_media", "qq_prepare_avatar", "qq_collect_sticker", "qq_fetch_history",
   "qq_send_morning_news", "qq_cross_group_digest", "qq_read_forward", "qq_inspect_card",
   "qq_prepare_music_card", "qq_send_music", "qq_search_music", "memory_read", "memory_write",

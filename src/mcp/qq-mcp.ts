@@ -32,7 +32,11 @@ import {
   type GrokXSearchRequest,
 } from "../drivers/grok-search.ts";
 import { searxngWebSearch } from "../drivers/searxng-search.ts";
-import { sanitizeAndValidateOutbound, type OutboundLengthExceeded } from "../guard/outbound-guard.ts";
+import {
+  sanitizeAndValidateOutbound,
+  validateSafeForwardNodes,
+  type OutboundLengthExceeded,
+} from "../guard/outbound-guard.ts";
 import { evaluateToolPolicy } from "../guard/tool-policy.ts";
 import {
   hasFalseVoicePluginExcuse,
@@ -896,6 +900,139 @@ export class QqMcpService {
     return {
       ok: true,
       text: `已发送 ${sentMsgIds.length} 条消息 (msg_id=${sentMsgIds.join(",")})`,
+    };
+  }
+
+  /**
+   * 受控出站合并转发卡片（仅限完整代码、多条目深度考据或超长整理清单使用；强制锁定机器人自身身份节点，防伪造他人发言）。
+   */
+  async sendForward(
+    turn: ActiveTurnAuth,
+    args: {
+      title?: string;
+      summary?: string;
+      nodes?: unknown[];
+    },
+  ): Promise<{ ok: boolean; text: string }> {
+    const policy = this.checkLiveOutboundPolicy(turn);
+    if (!policy.ok) {
+      return { ok: false, text: policy.text };
+    }
+    const cfg = policy.cfg;
+
+    const validated = validateSafeForwardNodes({
+      rawNodes: args.nodes,
+      title: args.title,
+      summary: args.summary,
+      botName: cfg.bot.primary_name,
+      isGroup: turn.isGroup,
+      budget: { charsSent: turn.outboundChars, bubblesSent: turn.outboundBubbles },
+      maxGroupBubbles: cfg.limits.group_max_bubbles,
+    });
+    if (!validated.ok) {
+      if (turn.trace) {
+        turn.trace.blocked = true;
+        turn.trace.event("发送前拦截", validated.reason ?? "合并转发校验未通过", { status: "blocked" });
+      }
+      return { ok: false, text: `合并转发被出站护栏拦截：${validated.reason}` };
+    }
+
+    const finalNodesText: string[] = [];
+    for (const rawNode of validated.nodes) {
+      const text = turn.targetIsPeerBot ? stripPeerBotMentionsOnly(rawNode) : rawNode;
+      if (text) finalNodesText.push(text);
+    }
+    if (finalNodesText.length === 0) {
+      return { ok: false, text: "合并转发剥离无效提及后内容为空" };
+    }
+
+    const segmentIdx = nextOutboundSegmentIdx(turn);
+    const attemptSig = `[forward:${validated.title}:${finalNodesText.length}:${validated.totalChars}]`;
+    if (!this.db.registerOutboundAttempt(turn.turnId, segmentIdx, turn.scopeKey, attemptSig)) {
+      return {
+        ok: false,
+        text: "宁漏勿重拦截：本轮该序号合并转发卡片已存在发送记录，请勿重复发送",
+      };
+    }
+
+    const selfUin = Number(cfg.bot.self_qq) || 10000;
+    const obNodes = finalNodesText.map((nodeText) => ({
+      type: "node" as const,
+      data: {
+        user_id: selfUin,
+        nickname: cfg.bot.primary_name,
+        content: [{ type: "text", data: { text: nodeText } }],
+      },
+    }));
+
+    const previewNews = finalNodesText.slice(0, 4).map((nodeText) => {
+      const oneLine = nodeText.replace(/\s+/g, " ").trim();
+      const snip = [...oneLine].length > 42 ? `${[...oneLine].slice(0, 42).join("")}…` : oneLine;
+      return { text: `${cfg.bot.primary_name}: ${snip}` };
+    });
+    const previewMeta = {
+      source: validated.title,
+      summary: validated.summary,
+      prompt: `[聊天记录] ${validated.title}`,
+      news: previewNews,
+    };
+
+    const sendRes = turn.isGroup
+      ? await this.onebot.sendGroupForwardNodes(
+          turn.scopeKey.slice("group:".length),
+          obNodes,
+          previewMeta,
+        )
+      : await this.onebot.sendPrivateForwardNodes(
+          turn.scopeKey.slice("private:".length),
+          obNodes,
+          previewMeta,
+        );
+
+    if (!sendRes.ok) {
+      recordOutboundFailure(this.db, turn, segmentIdx, sendRes.definitiveReject);
+      return {
+        ok: false,
+        text: sendRes.definitiveReject
+          ? `合并转发卡片被协议端明确拒绝（已释放后续发送序号）：${sendRes.error ?? "rejected"}`
+          : `合并转发卡片发送未确认（为防重发刷屏，请勿重试）：${sendRes.error ?? "unknown"}`,
+      };
+    }
+
+    this.db.finalizeOutboundAttempt(turn.turnId, segmentIdx, "confirmed", sendRes.messageId);
+    turn.outboundBubbles += 1;
+    turn.outboundChars += Math.min(200, validated.totalChars);
+    turn.pendingTaskResultAfterAck = false;
+
+    const previewDigest = finalNodesText
+      .slice(0, 3)
+      .map((s, idx) => {
+        const flat = s.replace(/\s+/g, " ").trim();
+        return `(${idx + 1}) ${[...flat].length > 100 ? `${[...flat].slice(0, 100).join("")}…` : flat}`;
+      })
+      .join("\n");
+    const storedSummary = `[发出合并转发卡片: ${validated.title}（共 ${finalNodesText.length} 段 / ${validated.totalChars} 字）]\n${previewDigest}`;
+    this.db.insertMessage({
+      scope_key: turn.scopeKey,
+      platform_msg_id: sendRes.messageId || `self_fwd_${turn.turnId}_${segmentIdx}`,
+      sender_id: cfg.bot.self_qq,
+      sender_name: cfg.bot.primary_name,
+      is_bot: 1,
+      is_self: 1,
+      raw_text: storedSummary,
+      rendered_text: storedSummary,
+      media_json: "[]",
+      ts_ms: Date.now(),
+    });
+    this.activityBus?.push({
+      kind: "outbound",
+      scopeKey: turn.scopeKey,
+      summary: `${cfg.bot.primary_name} 发出合并转发卡片：「${validated.title}」(${finalNodesText.length}段/${validated.totalChars}字)`,
+    });
+
+    return {
+      ok: true,
+      text: `已发送合并转发卡片「${validated.title}」（共 ${finalNodesText.length} 段，${validated.totalChars} 字，msg_id=${sendRes.messageId}）`,
     };
   }
 
@@ -2698,7 +2835,10 @@ export class QqMcpService {
       };
     }
 
-    const resolved = await this.qqMusic.resolveCardPayload(chosenTrack, candidates);
+    const allowItunesPreview = this.configMgr.snapshot.config.music.itunes_preview_fallback !== false;
+    const resolved = await this.qqMusic.resolveCardPayload(chosenTrack, candidates, {
+      allowItunesPreviewFallback: allowItunesPreview,
+    });
     return { ok: true, resolved, candidates };
   }
 
@@ -2723,16 +2863,26 @@ export class QqMcpService {
       return { ok: false, text: res.error ?? "音乐卡片组装失败" };
     }
 
-    const { track, audioUrl, hasDirectStream } = res.resolved;
+    const { track, audioUrl, hasDirectStream, usedItunesPreviewStream, previewDurationSec } =
+      res.resolved;
+    const defaultContent = usedItunesPreviewStream
+      ? `${track.singer} · ${previewDurationSec ?? 30}s官方试听`
+      : track.singer;
     const draftCard = {
       title: track.title,
-      content: track.singer,
+      content: defaultContent,
       image: track.coverUrl,
       url: track.jumpUrl,
       audio: audioUrl,
       mid: track.mid,
       album: track.album || "",
       has_direct_stream: hasDirectStream,
+      ...(usedItunesPreviewStream
+        ? {
+            is_official_preview: true,
+            preview_duration_sec: previewDurationSec ?? 30,
+          }
+        : {}),
     };
 
     const altLines = (res.candidates ?? [])
@@ -2880,9 +3030,10 @@ export class QqMcpService {
     }
 
     const finalTitle = argTitle || baseResolved?.track.title || "";
-    const finalContent = hasContentOverride
-      ? argContent
+    const defaultResolvedContent = baseResolved?.usedItunesPreviewStream
+      ? `${baseResolved.track.singer} · ${baseResolved.previewDurationSec ?? 30}s官方试听`
       : (baseResolved?.track.singer ?? "");
+    const finalContent = hasContentOverride ? argContent : defaultResolvedContent;
     const finalUrl = argUrl || baseResolved?.track.jumpUrl || "";
     const finalAudio = argAudio || baseResolved?.audioUrl || finalUrl;
     const finalImage =
@@ -2906,6 +3057,7 @@ export class QqMcpService {
 
     const isCustomized =
       !baseResolved ||
+      Boolean(baseResolved.usedItunesPreviewStream) ||
       finalTitle !== baseResolved.track.title ||
       finalContent !== baseResolved.track.singer ||
       finalUrl !== baseResolved.track.jumpUrl ||
@@ -2994,9 +3146,11 @@ export class QqMcpService {
     });
 
     const streamNote = baseResolved
-      ? baseResolved.hasDirectStream
-        ? "含窗内直接播放音频流"
-        : "VIP曲目，群友点击卡片可直跳 QQ 音乐播放"
+      ? baseResolved.usedItunesPreviewStream && finalAudio === baseResolved.audioUrl
+        ? `原曲为 VIP 曲目，已自动挂载 ${baseResolved.previewDurationSec ?? 30} 秒官方正版试听流供气泡内直接播放`
+        : baseResolved.hasDirectStream
+          ? "含窗内直接播放音频流"
+          : "VIP曲目，群友点击卡片可直跳 QQ 音乐播放"
       : "已按预组装卡片参数发送";
     return {
       ok: true,

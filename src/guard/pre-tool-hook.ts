@@ -331,11 +331,12 @@ export function checkAndNoteUpfrontTaskAck(
     return { block: false };
   }
   const bare = extractBareMcpToolName(toolName);
-  if (bare === "qq_send_message") {
+  if (bare === "qq_send_message" || bare === "qq_send_forward") {
     const hasText =
       (typeof args.text === "string" && args.text.trim().length > 0) ||
       (typeof args.message === "string" && args.message.trim().length > 0) ||
-      (Array.isArray(args.segments) && args.segments.some((x) => String(x ?? "").trim().length > 0));
+      (Array.isArray(args.segments) && args.segments.some((x) => String(x ?? "").trim().length > 0)) ||
+      (Array.isArray(args.nodes) && args.nodes.length > 0);
     if (hasText) {
       turn.taskAckInitiated = true;
     }

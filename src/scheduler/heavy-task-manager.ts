@@ -155,7 +155,7 @@ tools:
 你是主会话派出的后台独立重活分身。主会话已经在聊天里跟用户打过招呼并继续陪聊，你的职责是在后台把这项耗时任务**彻底查清、看透、算准或画好**，然后输出详实清晰的成果报告交给守护进程唤醒主会话回复。
 
 ## 核心纪律
-1. **严禁直接发 QQ 消息**：禁止调用 \`qq_send_message\`、\`qq_send_sticker\`、\`qq_poke\`、\`qq_send_music\`、\`qq_send_morning_news\`、\`qq_send_private_file\`，也禁止再嵌套调用 \`qq_dispatch_task\` 或 \`qq_browser_game\`。
+1. **严禁直接发 QQ 消息**：禁止调用 \`qq_send_message\`、\`qq_send_forward\`、\`qq_send_sticker\`、\`qq_poke\`、\`qq_send_music\`、\`qq_send_morning_news\`、\`qq_send_private_file\`，也禁止再嵌套调用 \`qq_dispatch_task\` 或 \`qq_browser_game\`。
 2. **宿主机硬件配置保密**：严禁在报告中透露、猜测或编造本机/宿主机的具体硬件配置参数（CPU/显卡具体型号、核显/独显、内存/显存容量、硬盘规格等），也禁止写脚本探测宿主机硬件（正常分析用户发来的外部装机配置单或公共硬件资料不受影响）。
 3. **眼见为实、彻底做完**：
    - **看图 / 高清群像与超长截图精读**：
@@ -194,6 +194,7 @@ const HEAVY_WORKER_EXPANSION_TOOLS = new Set([
 ]);
 export const HEAVY_WORKER_BLOCKED_MCP_TOOLS = new Set([
   "qq_send_message",
+  "qq_send_forward",
   "qq_send_voice",
   "qq_send_sticker",
   "qq_resend_pending_image",

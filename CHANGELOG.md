@@ -2,6 +2,15 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.15.2] - 2026-12-28
+
+### Added & Improved
+- **Official Apple iTunes 30-Second Preview Stream Fallback for VIP-Locked Music Cards (`src/qq/qq-music.ts` / `src/mcp/qq-mcp.ts` / `src/config.ts`)**:
+  - When a requested track is VIP-locked across all QQ Music candidates and no VIP cookie is configured (`music.itunes_preview_fallback = true` by default), `QqMusicService.resolveCardPayload` queries Apple's public iTunes Search API (`HK` / `CN` / `US`), enforces strict Apple HTTPS CDN host validation (`*.itunes.apple.com` / `*.mzstatic.com`) plus Traditional-to-Simplified title & original-artist verification (filtering out covers, karaoke, and instrumentals), and attaches the legal official 30-second `.m4a` preview stream so clicking `▶` inside the QQ chat bubble plays audio immediately while clicking the card still opens the official QQ Music song page.
+- **Controlled Outbound Merged-Forward Card Tool `qq_send_forward` (`src/qq/onebot-client.ts` / `src/mcp/qq-mcp.ts` / `src/guard/outbound-guard.ts` / `ToolPolicy` / `Codex` Parity)**:
+  - Added `qq_send_forward` (`send_group_forward_msg` / `send_private_forward_msg`) for folding full code listings, multi-item research reports, and long structured summaries (`1..12` nodes, up to `3,500` chars/node and `16,000` chars/card) into a single non-spamming QQ merged-forward card.
+  - Enforces full outbound credential/private-key/workspace-path scanning across every node and card header, locks every node's `user_id` & `nickname` to the bot's own identity (preventing user impersonation), enforces single-flight idempotency and group bubble quotas, blocks direct invocation by background subagents, and exposes a `forward` capability toggle in `ToolPolicy` & WebUI.
+
 ## [2.15.1] - 2026-12-28
 
 ### Added & Hardened

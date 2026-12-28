@@ -1672,6 +1672,7 @@ function openGroupAttentionEditor(gid) {
 const VISUAL_TOOL_CAPABILITIES = [
   ["sticker", "表情包"],
   ["music", "点歌"],
+  ["forward", "合并转发"],
   ["browser_game", "网页游戏"],
   ["sandbox_script", "代码沙箱"],
   ["web_search", "联网检索"],

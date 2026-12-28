@@ -49,6 +49,31 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
     },
   },
   {
+    name: "qq_send_forward",
+    description:
+      "向当前 QQ 聊天窗口发送一张折叠的「合并转发长文卡片」（不刷屏）。注意：日常闲聊、普通问答与接单报信请一律使用 qq_send_message 普通气泡，严禁把几句话的短回复包成合并转发！仅当对方明确要求贴完整代码/长脚本、多条目深度考据报告、多版本详细对比清单或长篇汇总（单条超过群聊 700 字上限、强行删减会丢失核心代码或干货）时调用本工具，按逻辑章节传入 nodes 数组（1~12 段）折叠成单张卡片发送。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          description: "可选：折叠卡片顶栏标题（最长 40 字，例如 'Python 完整脚本与说明' 或 '深度考据报告'）",
+        },
+        summary: {
+          type: "string",
+          description: "可选：折叠卡片底栏摘要（最长 40 字，例如 '共 3 段完整代码与说明，点击展开'）",
+        },
+        nodes: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "必填：卡片展开后的分段正文列表（1~12 段，每段对应展开后的一条独立消息节点，可含完整代码块，单段上限 3500 字，整卡总上限 16000 字）",
+        },
+      },
+      required: ["nodes"],
+    },
+  },
+  {
     name: "qq_send_voice",
     description:
       "【原生 QQ 语音条回复工具】用本机/已配置的专属音色合成并向当前会话发送一条 QQ 原生语音气泡（仅当系统开启 TTS 时才暴露本工具，无需额外插件）。当对方明确想听你说话、试音，或语境非常适合简短语音互动时调用；text 只填自然流畅的口语台词（默认上限 120 字，严禁包含网址链接、代码块、Markdown 符号或括号动作描写）。链接、代码、长篇解答与接单前置回执请一律用 qq_send_message 文字发送。若本机语音服务临时离线，系统会自动无缝降级为文字气泡送达，无需重复调用 qq_send_message。",
@@ -1390,6 +1415,10 @@ export class DaemonMcpRouter {
       }
       case "qq_read_forward": {
         const r = await this.qqMcp.readForward(turn, rawArgs as Parameters<QqMcpService["readForward"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_send_forward": {
+        const r = await this.qqMcp.sendForward(turn, rawArgs as Parameters<QqMcpService["sendForward"]>[1]);
         return { isError: !r.ok, text: r.text };
       }
       case "qq_inspect_card": {

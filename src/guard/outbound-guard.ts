@@ -244,3 +244,183 @@ export function sanitizeAndValidateOutbound(
 
   return { ok: true, segments: cleaned };
 }
+
+export interface SafeForwardValidationResult {
+  ok: boolean;
+  title: string;
+  summary: string;
+  nodes: string[];
+  totalChars: number;
+  reason?: string;
+}
+
+const MAX_FORWARD_NODES = 12;
+const MAX_FORWARD_NODE_CHARS = 3500;
+const MAX_FORWARD_TOTAL_CHARS = 16000;
+
+function sanitizeSingleLineCardMeta(raw: unknown, fallback: string, maxChars = 40): string {
+  const s = String(raw ?? "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+  if (!s) return fallback;
+  const chars = [...s];
+  return chars.length > maxChars ? chars.slice(0, maxChars).join("") : s;
+}
+
+function checkTextSecurity(text: string): string | null {
+  if (text.includes("\uFFFD")) {
+    return "文本包含乱码替换字符 (U+FFFD)，请重新组织文字发送";
+  }
+  const credHit = detectOutboundCredentialLeak(text);
+  if (credHit) {
+    return credHit.reason;
+  }
+  for (const rule of FORBIDDEN_PATTERNS) {
+    if (rule.re.test(text)) {
+      return rule.reason;
+    }
+  }
+  return null;
+}
+
+/**
+ * 校验并清洗出站合并转发卡片节点与外层摘要（防凭据泄露、防工作目录路径泄露、防超长炸包、计入单轮气泡配额）。
+ */
+export function validateSafeForwardNodes(opts: {
+  rawNodes: unknown;
+  title?: unknown;
+  summary?: unknown;
+  botName: string;
+  isGroup: boolean;
+  budget: OutboundBudgetState;
+  maxGroupBubbles: number;
+}): SafeForwardValidationResult {
+  if (opts.isGroup && opts.budget.bubblesSent + 1 > opts.maxGroupBubbles) {
+    return {
+      ok: false,
+      title: "",
+      summary: "",
+      nodes: [],
+      totalChars: 0,
+      reason: `群聊单轮最多发送 ${opts.maxGroupBubbles} 条气泡（含合并转发卡片，当前已发 ${opts.budget.bubblesSent} 条）`,
+    };
+  }
+
+  if (!Array.isArray(opts.rawNodes) || opts.rawNodes.length === 0) {
+    return {
+      ok: false,
+      title: "",
+      summary: "",
+      nodes: [],
+      totalChars: 0,
+      reason: "合并转发卡片缺少 nodes 分段内容列表（至少 1 段）",
+    };
+  }
+
+  if (opts.rawNodes.length > MAX_FORWARD_NODES) {
+    return {
+      ok: false,
+      title: "",
+      summary: "",
+      nodes: [],
+      totalChars: 0,
+      reason: `合并转发单卡最多包含 ${MAX_FORWARD_NODES} 个节点段落（当前传入 ${opts.rawNodes.length} 段），请合并相关段落`,
+    };
+  }
+
+  const cleanedNodes: string[] = [];
+  let totalChars = 0;
+
+  for (let i = 0; i < opts.rawNodes.length; i++) {
+    const item = opts.rawNodes[i];
+    let text = "";
+    if (typeof item === "string") {
+      text = item.trim();
+    } else if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      const heading = String(rec.title ?? rec.heading ?? "").trim();
+      const body = String(rec.text ?? rec.content ?? "").trim();
+      text = heading && body ? `【${heading}】\n${body}` : body || heading;
+    }
+    if (!text) continue;
+
+    const secErr = checkTextSecurity(text);
+    if (secErr) {
+      return {
+        ok: false,
+        title: "",
+        summary: "",
+        nodes: [],
+        totalChars: 0,
+        reason: `第 ${i + 1} 段内容未通过安全护栏：${secErr}`,
+      };
+    }
+
+    const nodeLen = [...text].length;
+    if (nodeLen > MAX_FORWARD_NODE_CHARS) {
+      return {
+        ok: false,
+        title: "",
+        summary: "",
+        nodes: [],
+        totalChars: 0,
+        reason: `第 ${i + 1} 段内容共 ${nodeLen} 字，超出单节点 ${MAX_FORWARD_NODE_CHARS} 字上限，请拆分为多段节点`,
+      };
+    }
+
+    totalChars += nodeLen;
+    if (totalChars > MAX_FORWARD_TOTAL_CHARS) {
+      return {
+        ok: false,
+        title: "",
+        summary: "",
+        nodes: [],
+        totalChars: 0,
+        reason: `合并转发整卡总字数超出 ${MAX_FORWARD_TOTAL_CHARS} 字上限`,
+      };
+    }
+
+    cleanedNodes.push(text);
+  }
+
+  if (cleanedNodes.length === 0) {
+    return {
+      ok: false,
+      title: "",
+      summary: "",
+      nodes: [],
+      totalChars: 0,
+      reason: "合并转发清理后无有效正文节点",
+    };
+  }
+
+  const cleanBot = sanitizeSingleLineCardMeta(opts.botName, "助手", 16);
+  const title = sanitizeSingleLineCardMeta(opts.title, `${cleanBot}的详细整理`, 40);
+  const summary = sanitizeSingleLineCardMeta(
+    opts.summary,
+    `共 ${cleanedNodes.length} 段内容，点击展开查看`,
+    40,
+  );
+
+  for (const metaField of [title, summary]) {
+    const metaErr = checkTextSecurity(metaField);
+    if (metaErr) {
+      return {
+        ok: false,
+        title: "",
+        summary: "",
+        nodes: [],
+        totalChars: 0,
+        reason: `卡片标题/摘要未通过安全护栏：${metaErr}`,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    title,
+    summary,
+    nodes: cleanedNodes,
+    totalChars,
+  };
+}
