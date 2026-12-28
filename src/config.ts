@@ -135,6 +135,12 @@ const ConfigSchema = z.object({
     fallback_news_group: z.string(),
     auto_brief_groups: z.array(z.string()).default([]),
     poll_interval_sec: z.number().int().min(10),
+    local_brief_fallback_enabled: z.boolean().default(true),
+    local_brief_fallback_time: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):([0-5]\d)$/)
+      .default("08:15"),
+    tunnel_stale_alert_min: z.number().int().min(5).max(1440).default(15),
   }),
   drawing: z
     .object({

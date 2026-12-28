@@ -2,6 +2,15 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.15.1] - 2026-12-28
+
+### Added & Hardened
+- **Local Self-Driven Morning Brief Fallback & Cloudflare Tunnel Dead-Link Alerting (`src/drivers/grok-search.ts` / `src/scheduler/grok-feed-sync.ts` / `src/config.ts`)**:
+  - Added `grokGenerateMorningDigest` (`grokMorningDigestCommand` + `parseGrokMorningDigestResult`): invokes the local proxy-backed `grok` CLI with `web_search`, enforces real backend `WebSearch` source verification (scrubbing unverified URLs), excludes recent previous-day headlines, and outputs the structured 3-section Chinese morning digest (`今日要闻` / `AI 专题` / `值得继续看`).
+  - Added `GrokFeedSync.maybeRunLocalMorningBriefFallback` (`local_brief_fallback_enabled = true`, `local_brief_fallback_time = "08:15"` Beijing Time): when cloud MCP push has not delivered today's morning news by the fallback time (e.g., due to ISP blocking of Cloudflare tunnel ports), automatically takes over once per day—sending the full digest via paragraph-chunked owner DM, updating `feed.json` and `public/surfing/` memory, and pushing the compact brief to `auto_brief_groups`.
+  - Added `inspectTunnelLogHealth` (`tunnel_stale_alert_min = 15`): inspects `cloudflared` JSON log state per `connIndex` to detect prolonged edge disconnections (`Lost connection with the edge` / `dial tcp ...:7844: i/o timeout`) even while the local bridge HTTP server remains healthy, sending a throttled DM outage alert and resetting automatically upon reconnection.
+  - Switched `GrokFeedSync` date calculations to explicit UTC+8 Beijing date helpers (`formatBeijingDateStr`) for deterministic behavior regardless of host OS locale/timezone.
+
 ## [2.15.0] - 2026-12-27
 
 ### Added & Hardened

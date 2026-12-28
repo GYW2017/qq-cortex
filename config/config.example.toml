@@ -124,6 +124,11 @@ primary_news_group = ""
 fallback_news_group = ""
 auto_brief_groups = [ "200000001", "200000002" ]
 poll_interval_sec = 30
+# 云端早报未按时送达（如公网隧道阻断）时，由本机 Grok CLI 走本地代理自动接管生成并推送当日早报
+local_brief_fallback_enabled = true
+local_brief_fallback_time = "08:15"
+# tunnel.log 连续断连超时达到该分钟数时向管理员私聊发送隧道假死告警
+tunnel_stale_alert_min = 15
 
 [drawing]
 enabled = true

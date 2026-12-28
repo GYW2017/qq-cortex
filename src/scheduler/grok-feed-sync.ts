@@ -3,6 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ConfigManager } from "../config.ts";
 import type { RuntimeDB } from "../db.ts";
+import {
+  grokGenerateMorningDigest,
+  type GrokMorningDigestOutput,
+  type GrokMorningDigestRequest,
+} from "../drivers/grok-search.ts";
 import { schedulingMode, type AgentDriver } from "../drivers/types.ts";
 import type { OneBotClient, OneBotSegment } from "../qq/onebot-client.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
@@ -26,9 +31,158 @@ interface SyncState {
   processedNewsTs: number[];
   lastKnownTunnelUrl: string;
   lastBridgeAlertMs: number;
+  lastTunnelAlertMs?: number;
+  tunnelOutageAlerted?: boolean;
   lastBriefDigestHash?: string;
   /** 已自动推送过早报的 "YYYY-MM-DD:groupId" 幂等键列表 */
   autoPushedBriefKeys?: string[];
+  /** 已通过本机兜底生成并投递早报的北京时间日期 "YYYY-MM-DD" */
+  lastLocalBriefDate?: string;
+  localBriefAttemptDate?: string;
+  localBriefAttempts?: number;
+  lastLocalBriefAttemptMs?: number;
+}
+
+const BEIJING_OFFSET_MS = 8 * 3600_000;
+
+export function formatBeijingDateStr(ms = Date.now()): string {
+  return new Date(ms + BEIJING_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+export function getBeijingMinutesOfDay(ms = Date.now()): number {
+  const d = new Date(ms + BEIJING_OFFSET_MS);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+}
+
+export function parseClockToMinutes(clock: string, fallback = 8 * 60 + 15): number {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(clock ?? "").trim());
+  if (!m) return fallback;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export interface TunnelLogHealth {
+  hasLogEntries: boolean;
+  everRegistered: boolean;
+  connected: boolean;
+  activeConnections: number;
+  disconnectedSinceMs: number | null;
+  disconnectedDurationMs: number;
+  lastError: string;
+}
+
+/**
+ * 解析 cloudflared JSON 日志（tunnel.log）的边缘连接健康度，解决“本机 :8766 存活但公网隧道边缘断死”的监控盲区。
+ */
+export function inspectTunnelLogHealth(logContent: string, nowMs = Date.now()): TunnelLogHealth {
+  const activeConns = new Set<number>();
+  let hasLogEntries = false;
+  let everRegistered = false;
+  let disconnectedSinceMs: number | null = null;
+  let lastError = "";
+
+  for (const rawLine of String(logContent ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) continue;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const msg = typeof obj.message === "string" ? obj.message : "";
+    if (!msg) continue;
+    hasLogEntries = true;
+
+    const parsedTime = typeof obj.time === "string" ? Date.parse(obj.time) : NaN;
+    const lineTsMs = Number.isFinite(parsedTime) ? parsedTime : nowMs;
+    const connIdx = typeof obj.connIndex === "number" ? obj.connIndex : 0;
+
+    if (msg.includes("Registered tunnel connection")) {
+      everRegistered = true;
+      activeConns.add(connIdx);
+      disconnectedSinceMs = null;
+      lastError = "";
+      continue;
+    }
+
+    if (
+      msg.includes("Unregistered tunnel connection") ||
+      msg.includes("Lost connection with the edge") ||
+      msg.includes("Connection terminated")
+    ) {
+      activeConns.delete(connIdx);
+      if (typeof obj.error === "string" && obj.error.trim()) {
+        lastError = obj.error.trim().slice(0, 180);
+      }
+      if (activeConns.size === 0 && disconnectedSinceMs === null) {
+        disconnectedSinceMs = lineTsMs;
+      }
+      continue;
+    }
+
+    if (
+      msg.includes("Unable to establish connection with Cloudflare edge") ||
+      msg.includes("Serve tunnel error")
+    ) {
+      if (typeof obj.error === "string" && obj.error.trim()) {
+        lastError = obj.error.trim().slice(0, 180);
+      }
+      if (activeConns.size === 0 && disconnectedSinceMs === null) {
+        disconnectedSinceMs = lineTsMs;
+      }
+    }
+  }
+
+  const connected = activeConns.size > 0;
+  const disconnectedDurationMs =
+    !connected && disconnectedSinceMs !== null ? Math.max(0, nowMs - disconnectedSinceMs) : 0;
+
+  return {
+    hasLogEntries,
+    everRegistered,
+    connected,
+    activeConnections: activeConns.size,
+    disconnectedSinceMs,
+    disconnectedDurationMs,
+    lastError,
+  };
+}
+
+export function splitLongDmChunks(text: string, maxChars = 2800): string[] {
+  const clean = String(text ?? "").trim();
+  if (!clean) return [];
+  if ([...clean].length <= maxChars) return [clean];
+
+  const chunks: string[] = [];
+  let current = "";
+  for (const block of clean.split(/\n{2,}/)) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    const candidate = current ? `${current}\n\n${trimmed}` : trimmed;
+    if ([...candidate].length <= maxChars) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      chunks.push(current);
+      current = "";
+    }
+    if ([...trimmed].length <= maxChars) {
+      current = trimmed;
+      continue;
+    }
+    for (const line of trimmed.split(/\r?\n/)) {
+      const nextLine = current ? `${current}\n${line}` : line;
+      if ([...nextLine].length <= maxChars) {
+        current = nextLine;
+      } else {
+        if (current) chunks.push(current);
+        current = line.slice(0, maxChars);
+      }
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -486,12 +640,18 @@ export class GrokFeedSync {
   private readonly memoryRoot: string;
   private readonly statePath: string;
   private readonly activityBus?: ActivityBus;
+  private readonly generateMorningDigest: (
+    req: GrokMorningDigestRequest,
+  ) => Promise<GrokMorningDigestOutput>;
+  private readonly nowFn: () => number;
   private pollTimer: NodeJS.Timeout | null = null;
+  private startupFallbackTimer: NodeJS.Timeout | null = null;
   private quotaTimer: NodeJS.Timeout | null = null;
   private feedWatcher: fs.FSWatcher | null = null;
   private feedWatchDebounce: NodeJS.Timeout | null = null;
   private syncing = false;
   private pendingResync = false;
+  private generatingLocalBrief = false;
   private state: SyncState;
 
   constructor(opts: {
@@ -502,6 +662,8 @@ export class GrokFeedSync {
     memoryRoot: string;
     stateDir: string;
     activityBus?: ActivityBus;
+    generateMorningDigest?: (req: GrokMorningDigestRequest) => Promise<GrokMorningDigestOutput>;
+    nowFn?: () => number;
   }) {
     this.configMgr = opts.configMgr;
     this.db = opts.db;
@@ -510,6 +672,8 @@ export class GrokFeedSync {
     this.memoryRoot = path.resolve(opts.memoryRoot);
     this.statePath = path.join(path.resolve(opts.stateDir), "grok_sync_state.json");
     this.activityBus = opts.activityBus;
+    this.generateMorningDigest = opts.generateMorningDigest ?? grokGenerateMorningDigest;
+    this.nowFn = opts.nowFn ?? Date.now;
     this.state = this.loadState();
   }
 
@@ -545,9 +709,16 @@ export class GrokFeedSync {
     void this.pollQuotaAndAlertOnce();
 
     if (cfg.grok_sync.enabled) {
+      this.startupFallbackTimer = setTimeout(() => {
+        this.startupFallbackTimer = null;
+        void this.checkBridgeAndTunnelOnce();
+        void this.maybeRunLocalMorningBriefFallback();
+      }, 3000);
+
       this.pollTimer = setInterval(() => {
         void this.syncFeedOnce();
         void this.checkBridgeAndTunnelOnce();
+        void this.maybeRunLocalMorningBriefFallback();
       }, cfg.grok_sync.poll_interval_sec * 1000);
 
       // 实时监听 feed.json 目录变更：Grok 私发给主人的同一秒即刻触发群聊早报同步推送
@@ -578,6 +749,10 @@ export class GrokFeedSync {
   }
 
   stop(): void {
+    if (this.startupFallbackTimer) {
+      clearTimeout(this.startupFallbackTimer);
+      this.startupFallbackTimer = null;
+    }
     if (this.feedWatchDebounce) {
       clearTimeout(this.feedWatchDebounce);
       this.feedWatchDebounce = null;
@@ -602,7 +777,11 @@ export class GrokFeedSync {
 
   private async notifyOwnerDm(text: string): Promise<void> {
     const ownerQq = this.configMgr.snapshot.config.bot.owner_qq;
-    await this.onebot.sendPrivateSegments(ownerQq, [{ type: "text", data: { text } }]);
+    const chunks = splitLongDmChunks(text, 2800);
+    for (let i = 0; i < chunks.length; i++) {
+      if (i > 0) await sleep(800);
+      await this.onebot.sendPrivateSegments(ownerQq, [{ type: "text", data: { text: chunks[i]! } }]);
+    }
   }
 
   async pollQuotaAndAlertOnce(): Promise<void> {
@@ -974,7 +1153,8 @@ export class GrokFeedSync {
     } catch {
       return;
     }
-    const todayStr = new Date().toLocaleDateString("sv-SE"); // YYYY-MM-DD
+    const nowMs = this.nowFn();
+    const todayStr = formatBeijingDateStr(nowMs); // YYYY-MM-DD (UTC+8)
     const surfingDir = path.join(this.memoryRoot, "public", "surfing");
     const todayBriefPath = path.join(surfingDir, `group_brief_${todayStr}.md`);
     let briefNeedsRefresh = !fs.existsSync(todayBriefPath);
@@ -1010,7 +1190,7 @@ export class GrokFeedSync {
       const tsNum = Number(it.ts ?? 0);
       const cat = String(it.category ?? "").trim();
       if ((cat === "今日热讯" || cat === "额度提醒") && tsNum > 0) {
-        const itemDateStr = new Date(tsNum * 1000).toLocaleDateString("sv-SE");
+        const itemDateStr = formatBeijingDateStr(tsNum * 1000);
         const isFresh = !this.state.processedNewsTs.includes(Math.floor(tsNum));
         const inlineFull = typeof it.full_content === "string" ? it.full_content.trim() : "";
 
@@ -1025,7 +1205,7 @@ export class GrokFeedSync {
             isFresh &&
             isFullDigest &&
             itemDateStr === todayStr &&
-            Math.abs(Date.now() / 1000 - tsNum) <= 4 * 3600
+            Math.abs(nowMs / 1000 - tsNum) <= 6 * 3600
           ) {
             hasFreshTodayFullDigest = true;
           }
@@ -1160,11 +1340,259 @@ export class GrokFeedSync {
     this.saveState();
   }
 
+  private hasTodayMorningDigestAlready(todayStr: string): boolean {
+    if (this.state.lastLocalBriefDate === todayStr) return true;
+    if ((this.state.autoPushedBriefKeys ?? []).some((k) => k.startsWith(`${todayStr}:`))) {
+      return true;
+    }
+    const todayBriefPath = path.join(this.memoryRoot, "public", "surfing", `group_brief_${todayStr}.md`);
+    if (fs.existsSync(todayBriefPath)) {
+      try {
+        if (fs.readFileSync(todayBriefPath, "utf8").trim().length >= 80) return true;
+      } catch {
+        // ignore
+      }
+    }
+    const feedPath = this.configMgr.snapshot.config.grok_sync.feed_json_path;
+    if (feedPath && fs.existsSync(feedPath)) {
+      try {
+        const feed = JSON.parse(fs.readFileSync(feedPath, "utf8")) as GrokFeedFile;
+        for (const it of (feed.surfing ?? []).slice(-20)) {
+          const tsNum = Number(it.ts ?? 0);
+          if (
+            String(it.category ?? "").trim() === "今日热讯" &&
+            tsNum > 0 &&
+            formatBeijingDateStr(tsNum * 1000) === todayStr &&
+            String(it.full_content ?? it.summary ?? "").trim().length >= 200
+          ) {
+            return true;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return false;
+  }
+
+  private collectRecentHeadlinesForDedup(): string[] {
+    const headlines: string[] = [];
+    const latestBriefPath = path.join(this.memoryRoot, "public", "surfing", "latest_group_brief.md");
+    if (fs.existsSync(latestBriefPath)) {
+      try {
+        const parsed = parseRenderedMorningBrief(fs.readFileSync(latestBriefPath, "utf8"));
+        for (const sec of parsed.sections) {
+          for (const b of sec.bullets) {
+            if (b.text) headlines.push(b.text);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return headlines.slice(0, 20);
+  }
+
+  /**
+   * 本机定时自驱早报自动兜底：
+   * 当北京时间已过 `local_brief_fallback_time`（默认 08:15，截止 12:30 窗口内）且云端早报仍未到达时，
+   * 直接调用本机走代理的 Grok CLI 实时检索生成当日《每日热讯》，落盘至 feed.json / surfing 记忆库，
+   * 私发主人完整版并自动推送精简版到配置群聊。
+   */
+  async maybeRunLocalMorningBriefFallback(): Promise<boolean> {
+    if (this.generatingLocalBrief) return false;
+    const cfg = this.configMgr.snapshot.config;
+    if (
+      !cfg.grok_sync.enabled ||
+      !cfg.grok_sync.local_brief_fallback_enabled ||
+      !cfg.network.outbound_enabled
+    ) {
+      return false;
+    }
+
+    const nowMs = this.nowFn();
+    const todayStr = formatBeijingDateStr(nowMs);
+    const minsOfDay = getBeijingMinutesOfDay(nowMs);
+    const fallbackMins = parseClockToMinutes(cfg.grok_sync.local_brief_fallback_time, 8 * 60 + 15);
+    const windowEndMins = Math.max(fallbackMins + 180, 12 * 60 + 30);
+    if (minsOfDay < fallbackMins || minsOfDay > windowEndMins) {
+      return false;
+    }
+
+    if (this.hasTodayMorningDigestAlready(todayStr)) {
+      return false;
+    }
+
+    const attemptsToday =
+      this.state.localBriefAttemptDate === todayStr ? (this.state.localBriefAttempts ?? 0) : 0;
+    if (attemptsToday >= 3) {
+      return false;
+    }
+    if (
+      this.state.localBriefAttemptDate === todayStr &&
+      nowMs - (this.state.lastLocalBriefAttemptMs ?? 0) < 15 * 60_000
+    ) {
+      return false;
+    }
+
+    return this.triggerLocalMorningBriefNow();
+  }
+
+  async triggerLocalMorningBriefNow(): Promise<boolean> {
+    if (this.generatingLocalBrief) return false;
+    const cfg = this.configMgr.snapshot.config;
+    const nowMs = this.nowFn();
+    const todayStr = formatBeijingDateStr(nowMs);
+    if (this.hasTodayMorningDigestAlready(todayStr)) {
+      return false;
+    }
+
+    this.generatingLocalBrief = true;
+    const prevAttempts =
+      this.state.localBriefAttemptDate === todayStr ? (this.state.localBriefAttempts ?? 0) : 0;
+    this.state.localBriefAttemptDate = todayStr;
+    this.state.localBriefAttempts = prevAttempts + 1;
+    this.state.lastLocalBriefAttemptMs = nowMs;
+    this.saveState();
+
+    this.activityBus?.push({
+      kind: "system",
+      summary: `[本机早报兜底] 检测到 ${todayStr} 云端早报未送达，正在通过本机 Grok CLI 实时检索生成今日早报...`,
+    });
+
+    try {
+      const generated = await this.generateMorningDigest({
+        rootDir: this.configMgr.rootDir,
+        network: cfg.network,
+        excludeHeadlines: this.collectRecentHeadlinesForDedup(),
+        now: new Date(nowMs),
+      });
+
+      const digest = generated.digestMarkdown.trim();
+      const completeMs = this.nowFn();
+      const completeSec = completeMs / 1000;
+
+      this.state.lastLocalBriefDate = todayStr;
+      this.saveState();
+
+      // 1. 私发主人完整版早报
+      const dmHeader = `【每日热讯 · ${todayStr}（本机自动兜底生成）】\n\n`;
+      await this.notifyOwnerDm(dmHeader + digest).catch((err) => {
+        console.warn(
+          "[GrokFeedSync] Failed to send local fallback full digest DM:",
+          err instanceof Error ? err.message : String(err),
+        );
+      });
+
+      // 2. 若配置了 feed.json 且目录存在，原子追加今日热讯并复用 syncFeedOnce 全链路归档与群推送
+      const feedPath = cfg.grok_sync.feed_json_path;
+      const feedDir = feedPath ? path.dirname(path.resolve(feedPath)) : "";
+      if (feedPath && feedDir && fs.existsSync(feedDir)) {
+        let feed: GrokFeedFile = { surfing: [], deliveries: [] };
+        if (fs.existsSync(feedPath)) {
+          try {
+            const loaded = JSON.parse(fs.readFileSync(feedPath, "utf8")) as GrokFeedFile;
+            if (loaded && typeof loaded === "object") {
+              feed = {
+                surfing: Array.isArray(loaded.surfing) ? loaded.surfing : [],
+                deliveries: Array.isArray(loaded.deliveries) ? loaded.deliveries : [],
+              };
+            }
+          } catch {
+            // preserve clean structure if unreadable
+          }
+        }
+        feed.surfing = [
+          ...(feed.surfing ?? []).filter((x) => completeSec - Number(x.ts ?? 0) <= 48 * 3600),
+          {
+            ts: completeSec,
+            category: "今日热讯",
+            title: "每日热讯播报",
+            summary: digest.slice(0, 500),
+            full_content: digest.slice(0, 12_000),
+          },
+        ].slice(-60);
+        const fTmp = `${feedPath}.${process.pid}.tmp`;
+        fs.writeFileSync(fTmp, JSON.stringify(feed, null, 2), "utf8");
+        fs.renameSync(fTmp, feedPath);
+
+        this.state.lastFeedMtimeMs = 0;
+        this.saveState();
+        await this.syncFeedOnce();
+      } else {
+        // 未配置外部 feed.json 的纯独立部署模式：直接落盘 surfing 记忆并执行群聊推送
+        const surfingDir = path.join(this.memoryRoot, "public", "surfing");
+        fs.mkdirSync(surfingDir, { recursive: true });
+        const dayFile = path.join(surfingDir, `${todayStr}.md`);
+        fs.writeFileSync(
+          dayFile,
+          `# 每日热讯与冲浪见闻 (${todayStr})\n> completeness: full\n\n## 早八点《每日热讯》完整正文\n\n${digest}\n`,
+          "utf8",
+        );
+        const compactText = buildCompactMorningNews(digest);
+        this.persistSanitizedGroupBrief(todayStr, compactText);
+        this.db.insertMessage({
+          scope_key: `private:${cfg.bot.owner_qq}`,
+          platform_msg_id: `groknews_dm_${Math.floor(completeSec)}`,
+          sender_id: cfg.bot.self_qq,
+          sender_name: cfg.bot.primary_name,
+          is_bot: 1,
+          is_self: 1,
+          raw_text: digest,
+          rendered_text: digest,
+          media_json: "[]",
+          ts_ms: Math.floor(completeMs),
+        });
+        if (compactText) {
+          await this.autoPushBriefToConfiguredGroups(todayStr, compactText);
+        }
+      }
+
+      this.activityBus?.push({
+        kind: "system",
+        summary: `[本机早报兜底完成] 已生成并同步 ${todayStr} 每日热讯（检索 ${generated.searchCount} 轮，核验来源 ${generated.verifiedUrlCount} 条）`,
+      });
+      return true;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(`[GrokFeedSync] Local morning brief fallback failed: ${errMsg}`);
+      this.activityBus?.push({
+        kind: "system",
+        summary: `[本机早报兜底失败] ${errMsg}`,
+      });
+      if ((this.state.localBriefAttempts ?? 0) >= 3) {
+        await this.notifyOwnerDm(
+          `【本机早报兜底失败提醒】今日 (${todayStr}) 云端早报未送达，且本机 Grok CLI 连续 3 次兜底生成失败（${errMsg}），请检查本机代理或 Grok CLI 登录状态。`,
+        ).catch(() => {});
+      }
+      return false;
+    } finally {
+      this.generatingLocalBrief = false;
+    }
+  }
+
+  private readTunnelLogTail(tunnelLog: string, maxBytes = 262_144): string {
+    const st = fs.statSync(tunnelLog);
+    if (st.size <= maxBytes) {
+      return fs.readFileSync(tunnelLog, "utf8");
+    }
+    const fd = fs.openSync(tunnelLog, "r");
+    try {
+      const buf = Buffer.alloc(maxBytes);
+      const bytesRead = fs.readSync(fd, buf, 0, maxBytes, st.size - maxBytes);
+      const slice = buf.subarray(0, bytesRead).toString("utf8");
+      const firstNewline = slice.indexOf("\n");
+      return firstNewline >= 0 ? slice.slice(firstNewline + 1) : slice;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   private async checkBridgeAndTunnelOnce(): Promise<void> {
     const cfg = this.configMgr.snapshot.config;
     if (!cfg.grok_sync.enabled) return;
 
-    // 1. 监控 tunnel.log 新 URL（若旧版 MaiBot_TunnelSync 已同步过相同 URL 则自动去重不重发）
+    // 1. 监控 tunnel.log 新 URL 与边缘连接假死（若旧版 MaiBot_TunnelSync 已同步过相同 URL 则自动去重不重发）
     const tunnelLog = cfg.grok_sync.tunnel_log_path;
     if (tunnelLog && fs.existsSync(tunnelLog)) {
       try {
@@ -1190,6 +1618,43 @@ export class GrokFeedSync {
               );
             }
           }
+        }
+
+        const nowMs = this.nowFn();
+        const tailText = content.length <= 262_144 ? content : this.readTunnelLogTail(tunnelLog);
+        const health = inspectTunnelLogHealth(tailText, nowMs);
+        const staleThresholdMs = cfg.grok_sync.tunnel_stale_alert_min * 60_000;
+
+        if (
+          health.hasLogEntries &&
+          !health.connected &&
+          health.disconnectedDurationMs >= staleThresholdMs
+        ) {
+          const alertCooldownMs = 6 * 3600_000;
+          if (
+            !this.state.tunnelOutageAlerted ||
+            nowMs - (this.state.lastTunnelAlertMs ?? 0) > alertCooldownMs
+          ) {
+            const mins = Math.max(1, Math.round(health.disconnectedDurationMs / 60_000));
+            this.state.tunnelOutageAlerted = true;
+            this.state.lastTunnelAlertMs = nowMs;
+            this.saveState();
+            this.activityBus?.push({
+              kind: "system",
+              summary: `[隧道假死告警] Cloudflare Quick Tunnel 已连续断连 ${mins} 分钟（${health.lastError || "边缘连接断开"}）`,
+            });
+            await this.notifyOwnerDm(
+              `【隧道假死告警】检测到 Cloudflare Quick Tunnel 边缘连接已连续中断 ${mins} 分钟（${health.lastError || "边缘连接断开"}），云端 Grok MCP 回调暂时无法连入本机。\n` +
+                `（若当日早报尚未送达，本机 Grok CLI 早报兜底将在 ${cfg.grok_sync.local_brief_fallback_time} 后自动接管生成，无需担心断更。）`,
+            ).catch(() => {});
+          }
+        } else if (health.connected && this.state.tunnelOutageAlerted) {
+          this.state.tunnelOutageAlerted = false;
+          this.saveState();
+          this.activityBus?.push({
+            kind: "system",
+            summary: "[隧道恢复] Cloudflare Quick Tunnel 边缘连接已恢复正常",
+          });
         }
       } catch {
         // ignore transient file lock
