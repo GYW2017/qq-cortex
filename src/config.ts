@@ -130,7 +130,7 @@ const ConfigSchema = z.object({
     enabled: z.boolean(),
     feed_json_path: z.string(),
     tunnel_log_path: z.string(),
-    bridge_health_url: z.string().url(),
+    bridge_health_url: z.union([z.literal(""), z.string().url()]).default(""),
     primary_news_group: z.string(),
     fallback_news_group: z.string(),
     auto_brief_groups: z.array(z.string()).default([]),

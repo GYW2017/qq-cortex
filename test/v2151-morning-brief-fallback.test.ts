@@ -213,12 +213,10 @@ test("GrokFeedSync sends tunnel outage alert and runs local morning brief fallba
     const exampleToml = fs
       .readFileSync(path.resolve("config/config.example.toml"), "utf8")
       .replace("outbound_enabled = false", "outbound_enabled = true")
-      .replace("enabled = false\nfeed_json_path = \"\"", [
-        "enabled = true",
-        `feed_json_path = "${feedPath.replace(/\\/g, "/")}"`,
-      ].join("\n"))
+      .replace(/\[grok_sync\]\r?\nenabled = false/, "[grok_sync]\nenabled = true")
+      .replace('feed_json_path = ""', `feed_json_path = "${feedPath.replace(/\\/g, "/")}"`)
       .replace(
-        "tunnel_log_path = \"\"",
+        'tunnel_log_path = ""',
         `tunnel_log_path = "${tunnelLogPath.replace(/\\/g, "/")}"`,
       );
     fs.writeFileSync(path.join(tmpRoot, "config", "config.example.toml"), exampleToml, "utf8");
@@ -305,6 +303,87 @@ test("GrokFeedSync sends tunnel outage alert and runs local morning brief fallba
     // 验证长私聊分段工具
     const longChunks = splitLongDmChunks("段落一\n\n" + "甲".repeat(2000) + "\n\n" + "乙".repeat(2000), 2800);
     assert.equal(longChunks.length, 2);
+
+    db.close();
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("GrokFeedSync supports pure-local Grok CLI morning brief mode with empty bridge_health_url and tunnel_log_path", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qq-cortex-pure-local-"));
+  try {
+    fs.mkdirSync(path.join(tmpRoot, "config", "persona"), { recursive: true });
+    fs.copyFileSync(
+      path.resolve("config/persona/agent.example.md"),
+      path.join(tmpRoot, "config", "persona", "agent.example.md"),
+    );
+    fs.copyFileSync(
+      path.resolve("config/persona/attention_rules.example.md"),
+      path.join(tmpRoot, "config", "persona", "attention_rules.example.md"),
+    );
+
+    const exampleToml = fs
+      .readFileSync(path.resolve("config/config.example.toml"), "utf8")
+      .replace("outbound_enabled = false", "outbound_enabled = true")
+      .replace(/\[grok_sync\]\r?\nenabled = false/, "[grok_sync]\nenabled = true");
+    fs.writeFileSync(path.join(tmpRoot, "config", "config.example.toml"), exampleToml, "utf8");
+
+    const configMgr = new ConfigManager(tmpRoot, { preferExample: true, skipAgentMirrorSync: true });
+    assert.equal(configMgr.snapshot.config.grok_sync.bridge_health_url, "");
+    assert.equal(configMgr.snapshot.config.grok_sync.tunnel_log_path, "");
+    assert.equal(configMgr.snapshot.config.grok_sync.feed_json_path, "");
+    assert.equal(configMgr.snapshot.config.grok_sync.local_brief_fallback_time, "08:00");
+
+    const db = new RuntimeDB(path.join(tmpRoot, "runtime.sqlite"));
+    const privateSent: string[] = [];
+    const groupSent: string[] = [];
+    const sync = new GrokFeedSync({
+      configMgr,
+      db,
+      onebot: {
+        async sendPrivateSegments(_uid: string, segs: Array<{ type: string; data: { text?: string } }>) {
+          privateSent.push(segs.map((s) => s.data.text ?? "").join(""));
+          return { ok: true, messageId: "dm_pure" };
+        },
+        async sendGroupSegments(gid: string) {
+          groupSent.push(gid);
+          return { ok: true, messageId: "grp_pure" };
+        },
+        async fetchGroupHistory() {
+          return [];
+        },
+      } as never,
+      driver: {
+        backend: "agy" as const,
+        activeChatModel: "test-model",
+        targetChatModel: "test-model",
+        getQuotaSnapshot: () => null,
+        pollQuota: async () => null,
+        runTurn: async () => ({ replied: false, contextTokens: 0 }),
+        runOneShotJson: async () => null,
+        onConfigOrPersonaUpdated: () => {},
+        shutdown: async () => {},
+      } as never,
+      memoryRoot: path.join(tmpRoot, "memory"),
+      stateDir: path.join(tmpRoot, "state"),
+      nowFn: () => Date.parse("2026-12-28T00:05:00Z"), // 08:05 北京时间
+      generateMorningDigest: async () => ({
+        digestMarkdown: SAMPLE_MORNING_DIGEST,
+        searchCount: 2,
+        verifiedUrlCount: 3,
+      }),
+    });
+
+    const ran = await sync.maybeRunLocalMorningBriefFallback();
+    assert.equal(ran, true);
+    assert.equal(privateSent.length, 1);
+    assert.deepEqual(groupSent, ["200000001", "200000002"]);
+    assert.ok(
+      fs
+        .readFileSync(path.join(tmpRoot, "memory", "public", "surfing", "today_index.md"), "utf8")
+        .includes("2026-12-28 动态索引"),
+    );
 
     db.close();
   } finally {

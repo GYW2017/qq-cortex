@@ -31,11 +31,20 @@ if (-not (Test-LocalPort 7897)) {
     Write-Warning "Local proxy 127.0.0.1:7897 is NOT listening. If your agent CLI requires a proxy, make sure it is up."
 }
 
-# 1. 若本机注册了配套 OneBot / 桥接计划任务，按需确保在线
-foreach ($infra in @(
-    @{ Task = "MaiBot_SnowLuma";   Port = 3003; Timeout = 25 },
-    @{ Task = "MaiBot_GrokBridge"; Port = 8766; Timeout = 15 }
-)) {
+# 1. 若本机注册了配套 OneBot / 可选桥接计划任务，按配置按需确保在线（纯本机早报模式不再自动拉起旧版 :8766 桥接与公网隧道）
+$cfgTomlPath = Join-Path $RootDir "config\config.toml"
+$cfgRaw = if (Test-Path $cfgTomlPath) { Get-Content -Path $cfgTomlPath -Raw -ErrorAction SilentlyContinue } else { "" }
+$useLegacyBridge = $cfgRaw -match '(?m)^\s*bridge_health_url\s*=\s*"https?://[^"]*:8766'
+$useLegacyTunnel = (-not $SkipTunnel) -and ($cfgRaw -match '(?m)^\s*tunnel_log_path\s*=\s*"[^"]+"')
+
+$infraList = @(
+    @{ Task = "MaiBot_SnowLuma"; Port = 3003; Timeout = 25 }
+)
+if ($useLegacyBridge) {
+    $infraList += @{ Task = "MaiBot_GrokBridge"; Port = 8766; Timeout = 15 }
+}
+
+foreach ($infra in $infraList) {
     if (-not (Test-LocalPort $infra.Port)) {
         $t = Get-ScheduledTask -TaskName $infra.Task -ErrorAction SilentlyContinue
         if ($t) {
@@ -55,7 +64,7 @@ foreach ($infra in @(
     }
 }
 
-if (-not $SkipTunnel) {
+if ($useLegacyTunnel) {
     $tunTask = Get-ScheduledTask -TaskName "MaiBot_GrokTunnel" -ErrorAction SilentlyContinue
     if ($tunTask -and $tunTask.State -ne "Running") {
         $cfProc = Get-Process -Name "cloudflared" -ErrorAction SilentlyContinue

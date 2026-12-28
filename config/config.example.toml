@@ -117,17 +117,18 @@ media_cache_ttl_days = 7
 
 [grok_sync]
 enabled = false
+# 纯本机 Grok CLI 直出早报模式（推荐）：下方三项保持留空即可，无需暴露公网隧道或启动 :8766 桥接服务
 feed_json_path = ""
 tunnel_log_path = ""
-bridge_health_url = "http://127.0.0.1:8766/health"
+bridge_health_url = ""
 primary_news_group = ""
 fallback_news_group = ""
 auto_brief_groups = [ "200000001", "200000002" ]
-poll_interval_sec = 30
-# 云端早报未按时送达（如公网隧道阻断）时，由本机 Grok CLI 走本地代理自动接管生成并推送当日早报
+poll_interval_sec = 60
+# 由本机 Grok CLI 走本地代理定时生成并推送当日早报（若同时配置了外部桥接，则作为超时自动兜底）
 local_brief_fallback_enabled = true
-local_brief_fallback_time = "08:15"
-# tunnel.log 连续断连超时达到该分钟数时向管理员私聊发送隧道假死告警
+local_brief_fallback_time = "08:00"
+# 若配置了外部 tunnel.log，连续断连超时达到该分钟数时向管理员私聊发送隧道假死告警
 tunnel_stale_alert_min = 15
 
 [drawing]

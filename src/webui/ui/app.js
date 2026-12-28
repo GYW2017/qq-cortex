@@ -320,7 +320,13 @@ async function loadOverview() {
       : "";
   setPill("pillSnowluma", `SnowLuma WS: ${d.services.snowlumaWs ? "在线" : "断开"}`, d.services.snowlumaWs);
   setPill("pillGate4b", `4B 三态门控: ${d.services.gate4b ? "在线" : "离线"}${gateExtra}`, d.services.gate4b);
-  setPill("pillGrok", `Grok 桥接: ${d.services.grokBridge ? "在线" : "离线"}`, d.services.grokBridge);
+  if (d.services.grokMode === "local_cli") {
+    setPill("pillGrok", `Grok 早报: 本机 CLI (${d.services.grokBriefTime || "08:00"})`, true);
+  } else if (d.services.grokMode === "disabled") {
+    setPill("pillGrok", "Grok 早报: 未启用", true);
+  } else {
+    setPill("pillGrok", `Grok 桥接: ${d.services.grokBridge ? "在线" : "离线"}`, d.services.grokBridge);
+  }
 
   const chk = document.getElementById("chkGlobalOutbound");
   chk.checked = Boolean(d.outboundEnabled);
@@ -2891,7 +2897,9 @@ async function loadDrawings() {
 async function loadOps() {
   const d = await api("/api/webui/ops");
   document.getElementById("inpTunnelMcpUrl").value =
-    d.grok.mcpUrl || "隧道未在线或固定域名模式";
+    d.grok.mode === "local_cli"
+      ? `纯本机 Grok CLI 直出模式（每天 ${d.grok.localBriefTime || "08:00"} 自动播报，已停用公网隧道）`
+      : d.grok.mcpUrl || "隧道未在线或固定域名模式";
   document.getElementById("preTodayDigest").textContent =
     d.grok.todayDigest || d.grok.todayIndex || "今日暂无热讯记录";
   document.getElementById("preDaemonLog").textContent = d.logTail || "暂无日志";

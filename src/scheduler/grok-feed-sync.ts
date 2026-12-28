@@ -1529,6 +1529,14 @@ export class GrokFeedSync {
           `# 每日热讯与冲浪见闻 (${todayStr})\n> completeness: full\n\n## 早八点《每日热讯》完整正文\n\n${digest}\n`,
           "utf8",
         );
+        const idxFile = path.join(surfingDir, "today_index.md");
+        const idxTmp = `${idxFile}.${process.pid}.tmp`;
+        fs.writeFileSync(
+          idxTmp,
+          `${todayStr} 动态索引（详情可调 memory_read 读取 public/surfing/${todayStr}.md）：[今日热讯] 每日热讯播报\n`,
+          "utf8",
+        );
+        fs.renameSync(idxTmp, idxFile);
         const compactText = buildCompactMorningNews(digest);
         this.persistSanitizedGroupBrief(todayStr, compactText);
         this.db.insertMessage({
@@ -1593,7 +1601,11 @@ export class GrokFeedSync {
     if (!cfg.grok_sync.enabled) return;
 
     // 1. 监控 tunnel.log 新 URL 与边缘连接假死（若旧版 MaiBot_TunnelSync 已同步过相同 URL 则自动去重不重发）
-    const tunnelLog = cfg.grok_sync.tunnel_log_path;
+    const tunnelLog = cfg.grok_sync.tunnel_log_path.trim();
+    if (!tunnelLog && this.state.tunnelOutageAlerted) {
+      this.state.tunnelOutageAlerted = false;
+      this.saveState();
+    }
     if (tunnelLog && fs.existsSync(tunnelLog)) {
       try {
         const content = fs.readFileSync(tunnelLog, "utf8");
@@ -1661,20 +1673,23 @@ export class GrokFeedSync {
       }
     }
 
-    // 2. 监控 GrokBridge :8766/health 存活（故障告警至少间隔 1 小时，不刷屏）
-    try {
-      const resp = await fetch(cfg.grok_sync.bridge_health_url, {
-        signal: AbortSignal.timeout(4000),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    } catch (err) {
-      const now = Date.now();
-      if (now - this.state.lastBridgeAlertMs > 3600_000) {
-        this.state.lastBridgeAlertMs = now;
-        this.saveState();
-        await this.notifyOwnerDm(
-          `【桥接健康告警】本地 GrokBridge (:8766) 健康检查无响应（${err instanceof Error ? err.message : String(err)}），每日热讯和额度盯梢可能受影响。`,
-        );
+    // 2. 监控 GrokBridge :8766/health 存活（纯本机模式 bridge_health_url 为空时跳过；故障告警至少间隔 1 小时）
+    const bridgeHealthUrl = cfg.grok_sync.bridge_health_url.trim();
+    if (bridgeHealthUrl) {
+      try {
+        const resp = await fetch(bridgeHealthUrl, {
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      } catch (err) {
+        const now = Date.now();
+        if (now - this.state.lastBridgeAlertMs > 3600_000) {
+          this.state.lastBridgeAlertMs = now;
+          this.saveState();
+          await this.notifyOwnerDm(
+            `【桥接健康告警】本地 GrokBridge (:8766) 健康检查无响应（${err instanceof Error ? err.message : String(err)}），每日热讯和额度盯梢可能受影响。`,
+          );
+        }
       }
     }
   }

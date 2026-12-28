@@ -763,10 +763,18 @@ export class WebUiController {
     // 1. 总览大盘 & 快捷开关
     // -----------------------------------------------------------------------
     if (method === "GET" && pathname === "/api/webui/overview") {
+      const bridgeUrl = cfg.grok_sync.bridge_health_url.trim();
+      const grokMode = !cfg.grok_sync.enabled
+        ? "disabled"
+        : bridgeUrl
+          ? "bridge"
+          : cfg.grok_sync.local_brief_fallback_enabled
+            ? "local_cli"
+            : "disabled";
       const [gateHealth, grokHealth] = await Promise.all([
         this.checkExternalHealth(`${cfg.gate.llama_url}/health`),
-        cfg.grok_sync.enabled
-          ? this.checkExternalHealth(cfg.grok_sync.bridge_health_url)
+        cfg.grok_sync.enabled && bridgeUrl
+          ? this.checkExternalHealth(bridgeUrl)
           : Promise.resolve({ ok: false, detail: undefined }),
       ]);
 
@@ -817,7 +825,9 @@ export class WebUiController {
           daemon: true,
           snowlumaWs: this.onebot.isConnected,
           gate4b: gateHealth.ok,
-          grokBridge: grokHealth.ok,
+          grokMode,
+          grokBriefTime: cfg.grok_sync.local_brief_fallback_time,
+          grokBridge: grokMode === "local_cli" ? true : grokHealth.ok,
           grokPublicUrl: grokHealth.detail?.public_url
             ? `${String(grokHealth.detail.public_url)}/mcp`
             : "",
@@ -1929,9 +1939,18 @@ export class WebUiController {
     // 7. Grok 隧道热讯、定时闹钟与系统日志
     // -----------------------------------------------------------------------
     if (method === "GET" && pathname === "/api/webui/ops") {
-      const grokHealth = cfg.grok_sync.enabled
-        ? await this.checkExternalHealth(cfg.grok_sync.bridge_health_url)
-        : { ok: false, detail: undefined };
+      const bridgeUrl = cfg.grok_sync.bridge_health_url.trim();
+      const grokMode = !cfg.grok_sync.enabled
+        ? "disabled"
+        : bridgeUrl
+          ? "bridge"
+          : cfg.grok_sync.local_brief_fallback_enabled
+            ? "local_cli"
+            : "disabled";
+      const grokHealth =
+        cfg.grok_sync.enabled && bridgeUrl
+          ? await this.checkExternalHealth(bridgeUrl)
+          : { ok: false, detail: undefined };
 
       const todayStr = new Date().toLocaleDateString("sv-SE");
       const todayNewsPath = path.join(this.memoryRoot, "public", "surfing", `${todayStr}.md`);
@@ -1948,12 +1967,14 @@ export class WebUiController {
         ok: true,
         grok: {
           enabled: cfg.grok_sync.enabled,
-          healthy: grokHealth.ok,
+          mode: grokMode,
+          localBriefTime: cfg.grok_sync.local_brief_fallback_time,
+          healthy: grokMode === "local_cli" ? true : grokHealth.ok,
           detail: grokHealth.detail ?? null,
           mcpUrl: grokHealth.detail?.public_url
             ? `${String(grokHealth.detail.public_url)}/mcp`
             : "",
-          dashboardEditUrl: "https://grok.com/dashboard/plugins/mcp?mcp=17313359&from=plugins",
+          dashboardEditUrl: "https://grok.com/dashboard/plugins",
           todayIndex: fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8") : "",
           todayDigest: fs.existsSync(todayNewsPath) ? fs.readFileSync(todayNewsPath, "utf8") : "",
         },
