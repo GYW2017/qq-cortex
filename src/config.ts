@@ -140,6 +140,16 @@ const ConfigSchema = z.object({
       .string()
       .regex(/^([01]\d|2[0-3]):([0-5]\d)$/)
       .default("08:15"),
+    quota_reset_watch_enabled: z.boolean().default(true),
+    quota_reset_watch_interval_min: z.number().int().min(5).max(360).default(20),
+    quota_reset_peak_enabled: z.boolean().default(true),
+    quota_reset_peak_window: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/)
+      .default("05:00-09:30"),
+    quota_reset_peak_interval_min: z.number().int().min(5).max(180).default(10),
+    quota_reset_dm_owner: z.boolean().default(true),
+    quota_reset_broadcast_groups: z.array(z.string()).default([]),
     tunnel_stale_alert_min: z.number().int().min(5).max(1440).default(15),
   }),
   drawing: z

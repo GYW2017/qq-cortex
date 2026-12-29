@@ -328,6 +328,25 @@ async function loadOverview() {
     setPill("pillGrok", `Grok 桥接: ${d.services.grokBridge ? "在线" : "离线"}`, d.services.grokBridge);
   }
 
+  const qw = d.services.quotaWatch || {
+    enabled: Boolean(d.quotaResetWatchEnabled),
+    intervalMin: d.quotaResetWatchIntervalMin || 20,
+    broadcastGroups: [],
+  };
+  if (document.getElementById("pillQuotaWatch")) {
+    const grpCount = Array.isArray(qw.broadcastGroups) ? qw.broadcastGroups.length : 0;
+    const targetDesc = grpCount > 0 ? `${grpCount}群` : qw.dmOwner !== false ? "仅私聊" : "未选目标";
+    const schedLabel =
+      qw.peakEnabled !== false
+        ? `${qw.peakIntervalMin || 10}m/${qw.offPeakIntervalMin || 20}m${qw.inPeakWindow ? "·高峰" : ""}`
+        : `每${qw.intervalMin || 20}m`;
+    setPill(
+      "pillQuotaWatch",
+      qw.enabled ? `重置盯梢: ${schedLabel} (${targetDesc})` : "重置盯梢: 已关闭",
+      Boolean(qw.enabled),
+    );
+  }
+
   const chk = document.getElementById("chkGlobalOutbound");
   chk.checked = Boolean(d.outboundEnabled);
   document.getElementById("lblGlobalOutbound").textContent = d.outboundEnabled
@@ -1578,6 +1597,55 @@ function populateVisualConfigForm() {
   document.getElementById("cfColdEnabled").checked = c.gate.cold_group_enabled !== false;
   document.getElementById("cfLoneStickerFast").checked = c.gate.ignore_idle_lone_sticker !== false;
 
+  c.grok_sync = c.grok_sync || {
+    enabled: true,
+    feed_json_path: "",
+    tunnel_log_path: "",
+    bridge_health_url: "",
+    primary_news_group: "",
+    fallback_news_group: "",
+    auto_brief_groups: [],
+    poll_interval_sec: 60,
+    local_brief_fallback_enabled: true,
+    local_brief_fallback_time: "08:00",
+    quota_reset_watch_enabled: true,
+    quota_reset_watch_interval_min: 20,
+    quota_reset_peak_enabled: true,
+    quota_reset_peak_window: "05:00-09:30",
+    quota_reset_peak_interval_min: 10,
+    quota_reset_dm_owner: true,
+    quota_reset_broadcast_groups: [],
+    tunnel_stale_alert_min: 15,
+  };
+  c.grok_sync.quota_reset_broadcast_groups = Array.isArray(
+    c.grok_sync.quota_reset_broadcast_groups,
+  )
+    ? c.grok_sync.quota_reset_broadcast_groups
+    : [];
+  if (document.getElementById("cfQuotaWatchEnabled")) {
+    document.getElementById("cfQuotaWatchEnabled").checked =
+      c.grok_sync.quota_reset_watch_enabled !== false;
+    document.getElementById("cfQuotaWatchPeakEnabled").checked =
+      c.grok_sync.quota_reset_peak_enabled !== false;
+    document.getElementById("cfQuotaWatchPeakWindow").value =
+      c.grok_sync.quota_reset_peak_window || "05:00-09:30";
+    document.getElementById("cfQuotaWatchPeakInterval").value =
+      c.grok_sync.quota_reset_peak_interval_min ?? 10;
+    document.getElementById("cfQuotaWatchInterval").value =
+      c.grok_sync.quota_reset_watch_interval_min ?? 20;
+    document.getElementById("cfQuotaWatchDmOwner").checked =
+      c.grok_sync.quota_reset_dm_owner !== false;
+    document.getElementById("cfLocalBriefEnabled").checked =
+      c.grok_sync.local_brief_fallback_enabled !== false;
+    document.getElementById("cfLocalBriefTime").value =
+      c.grok_sync.local_brief_fallback_time || "08:00";
+    document.getElementById("cfAutoBriefGroups").value = Array.isArray(
+      c.grok_sync.auto_brief_groups,
+    )
+      ? c.grok_sync.auto_brief_groups.join(", ")
+      : "";
+  }
+
   if (c.drawing) {
     document.getElementById("cfDrawEnabled").checked = Boolean(c.drawing.enabled);
     document.getElementById("cfDrawProvider").value = c.drawing.provider || "grok_first";
@@ -1718,17 +1786,73 @@ function renderGlobalToolPolicyChecks() {
 
 function getAllConfiguredGroupIds() {
   const g = state.configDraft.gate;
+  const gs = state.configDraft.grok_sync || {};
   const set = new Set([
     ...Object.keys(g.group_thresholds || {}),
     ...(g.at_only_groups || []),
     ...(g.silent_groups || []),
     ...(g.blocked_groups || []),
     ...(g.nsfw_sticker_blocked_groups || []),
+    ...(gs.auto_brief_groups || []),
+    ...(gs.quota_reset_broadcast_groups || []),
     ...Object.keys((state.configDraft.tools_policy && state.configDraft.tools_policy.by_group) || {}),
     ...Object.keys(state.groupAttentionByGid || {}),
     ...Object.keys(state.groupNames || {}),
   ]);
   return [...set].filter(Boolean).sort();
+}
+
+function setGroupQuotaBroadcastDraft(gid, enabled) {
+  const gs =
+    state.configDraft.grok_sync ||
+    (state.configDraft.grok_sync = { quota_reset_broadcast_groups: [] });
+  const list = Array.isArray(gs.quota_reset_broadcast_groups)
+    ? gs.quota_reset_broadcast_groups
+    : [];
+  const next = list.filter((x) => x !== gid);
+  if (enabled) next.push(gid);
+  gs.quota_reset_broadcast_groups = next.sort();
+}
+
+function renderQuotaWatchGroupChecks() {
+  const wrap = document.getElementById("cfQuotaWatchGroupChecks");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  const gs = state.configDraft.grok_sync || {};
+  const activeSet = new Set(gs.quota_reset_broadcast_groups || []);
+  const g = state.configDraft.gate || { blocked_groups: [], silent_groups: [] };
+  const allGids = getAllConfiguredGroupIds().filter((id) => !(g.blocked_groups || []).includes(id));
+  if (allGids.length === 0) {
+    const empty = document.createElement("span");
+    empty.className = "text-xs text-muted";
+    empty.textContent = "暂无已发现的群聊（可在上方输入群号添加）";
+    wrap.appendChild(empty);
+    return;
+  }
+  for (const gid of allGids) {
+    const lbl = document.createElement("label");
+    lbl.className = "checkbox-row text-xs";
+    lbl.style.marginRight = "14px";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = activeSet.has(gid);
+    chk.dataset.quotaWatchGid = gid;
+    chk.addEventListener("change", () => {
+      setGroupQuotaBroadcastDraft(gid, chk.checked);
+      document
+        .querySelectorAll(`input[data-quota-table-gid="${gid}"]`)
+        .forEach((peer) => {
+          peer.checked = chk.checked;
+        });
+      markConfigDirty(true);
+    });
+    const sp = document.createElement("span");
+    const gName = state.groupNames && state.groupNames[gid] ? `${state.groupNames[gid]} (${gid})` : gid;
+    const isSilent = (g.silent_groups || []).includes(gid);
+    sp.textContent = isSilent ? `${gName} [当前静默模式不外发]` : gName;
+    lbl.append(chk, sp);
+    wrap.appendChild(lbl);
+  }
 }
 
 function renderGroupPolicyTable() {
@@ -1821,7 +1945,30 @@ function renderGroupPolicyTable() {
     });
     tdDraw.appendChild(chkDraw);
 
-    tr.append(tdName, tdMode, tdThr, tdNsfw, tdDraw);
+    const tdQuota = document.createElement("td");
+    const gsCfg =
+      state.configDraft.grok_sync ||
+      (state.configDraft.grok_sync = { quota_reset_broadcast_groups: [] });
+    gsCfg.quota_reset_broadcast_groups = Array.isArray(gsCfg.quota_reset_broadcast_groups)
+      ? gsCfg.quota_reset_broadcast_groups
+      : [];
+    const chkQuota = document.createElement("input");
+    chkQuota.type = "checkbox";
+    chkQuota.dataset.quotaTableGid = gid;
+    chkQuota.checked = gsCfg.quota_reset_broadcast_groups.includes(gid);
+    chkQuota.title = "勾选后，发现反重力 / GPT 额度重置动态时自动在本群播报；不勾选则本群不播";
+    chkQuota.addEventListener("change", () => {
+      setGroupQuotaBroadcastDraft(gid, chkQuota.checked);
+      document
+        .querySelectorAll(`input[data-quota-watch-gid="${gid}"]`)
+        .forEach((peer) => {
+          peer.checked = chkQuota.checked;
+        });
+      markConfigDirty(true);
+    });
+    tdQuota.appendChild(chkQuota);
+
+    tr.append(tdName, tdMode, tdThr, tdNsfw, tdDraw, tdQuota);
 
     const tdCaps = document.createElement("td");
     const capsWrap = document.createElement("div");
@@ -1889,6 +2036,7 @@ function renderGroupPolicyTable() {
 
     tbody.appendChild(tr);
   }
+  renderQuotaWatchGroupChecks();
 }
 
 document.getElementById("btnAddGroupRow").addEventListener("click", () => {
@@ -2043,6 +2191,54 @@ document.getElementById("btnCfgSave").addEventListener("click", async () => {
       c.gate.ignore_confidence = Number(document.getElementById("cfIgnoreConf").value) || 0.78;
       c.gate.cold_group_enabled = document.getElementById("cfColdEnabled").checked;
       c.gate.ignore_idle_lone_sticker = document.getElementById("cfLoneStickerFast").checked;
+
+      c.grok_sync = c.grok_sync || {};
+      if (document.getElementById("cfQuotaWatchEnabled")) {
+        c.grok_sync.quota_reset_watch_enabled =
+          document.getElementById("cfQuotaWatchEnabled").checked;
+        c.grok_sync.quota_reset_peak_enabled =
+          document.getElementById("cfQuotaWatchPeakEnabled").checked;
+        const rawPeakWin = document.getElementById("cfQuotaWatchPeakWindow").value.trim();
+        c.grok_sync.quota_reset_peak_window =
+          /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/.test(rawPeakWin)
+            ? rawPeakWin
+            : c.grok_sync.quota_reset_peak_window || "05:00-09:30";
+        c.grok_sync.quota_reset_peak_interval_min = Math.min(
+          180,
+          Math.max(
+            5,
+            Math.floor(Number(document.getElementById("cfQuotaWatchPeakInterval").value) || 10),
+          ),
+        );
+        c.grok_sync.quota_reset_watch_interval_min = Math.min(
+          360,
+          Math.max(
+            5,
+            Math.floor(Number(document.getElementById("cfQuotaWatchInterval").value) || 20),
+          ),
+        );
+        c.grok_sync.quota_reset_dm_owner =
+          document.getElementById("cfQuotaWatchDmOwner").checked;
+        c.grok_sync.quota_reset_broadcast_groups = Array.isArray(
+          c.grok_sync.quota_reset_broadcast_groups,
+        )
+          ? [...new Set(c.grok_sync.quota_reset_broadcast_groups)].filter((s) => /^\d{4,20}$/.test(s))
+          : [];
+        c.grok_sync.local_brief_fallback_enabled =
+          document.getElementById("cfLocalBriefEnabled").checked;
+        const rawTime = document.getElementById("cfLocalBriefTime").value.trim();
+        c.grok_sync.local_brief_fallback_time = /^([01]\d|2[0-3]):([0-5]\d)$/.test(rawTime)
+          ? rawTime
+          : c.grok_sync.local_brief_fallback_time || "08:00";
+        c.grok_sync.auto_brief_groups = document
+          .getElementById("cfAutoBriefGroups")
+          .value.split(/[,，\s]+/)
+          .map((s) => s.replace(/\D/g, ""))
+          .filter((s) => s.length >= 4);
+        if (c.grok_sync.local_brief_fallback_enabled) {
+          c.grok_sync.enabled = true;
+        }
+      }
 
       if (c.drawing) {
         c.drawing.enabled = document.getElementById("cfDrawEnabled").checked;
@@ -2899,8 +3095,97 @@ async function loadOps() {
   const d = await api("/api/webui/ops");
   document.getElementById("inpTunnelMcpUrl").value =
     d.grok.mode === "local_cli"
-      ? `纯本机 Grok CLI 直出模式（每天 ${d.grok.localBriefTime || "08:00"} 自动播报，已停用公网隧道）`
+      ? `纯本机 Grok CLI 直出模式（每天 ${d.grok.localBriefTime || "08:00"} 播报简略早报，已停用公网隧道）`
       : d.grok.mcpUrl || "隧道未在线或固定域名模式";
+  const qwEl = document.getElementById("lblOpsQuotaWatchStatus");
+  if (qwEl) {
+    const qw = d.grok.quotaWatch;
+    if (!qw) {
+      qwEl.textContent = "X 额度重置盯梢：未读取到状态";
+    } else {
+      const schedDesc =
+        qw.peakEnabled !== false
+          ? `${qw.peakWindow || "05:00-09:30"} 每 ${qw.peakIntervalMin || 10}m / 其余时段每 ${qw.offPeakIntervalMin || 20}m（当前生效: 每 ${qw.intervalMin}m${qw.inPeakWindow ? " · 早高峰加密中" : ""}）`
+          : `每 ${qw.intervalMin || 20} 分钟`;
+      const parts = [
+        qw.enabled
+          ? `🟢 X 额度重置分时盯梢已开启 [${schedDesc}]`
+          : "⚪ X 额度重置盯梢已关闭",
+        qw.lastCheckMs > 0 ? `最近巡检: ${fmtTime(qw.lastCheckMs)}` : "最近巡检: 待首次执行",
+        qw.lastHitMs > 0 ? `最近捕获: ${fmtTime(qw.lastHitMs)} (${qw.lastSummary})` : "",
+        qw.backoffUntilMs > 0 ? `限流退避至: ${fmtTime(qw.backoffUntilMs)}` : "",
+        qw.lastError ? `上次异常: ${qw.lastError}` : "",
+      ].filter(Boolean);
+      qwEl.textContent = parts.join(" · ");
+    }
+  }
+  const opsGrpBox = document.getElementById("opsQuotaWatchGroupSwitches");
+  if (opsGrpBox) {
+    opsGrpBox.replaceChildren();
+    const qw = d.grok.quotaWatch || { dmOwner: true, broadcastGroups: [] };
+    const dmLbl = document.createElement("label");
+    dmLbl.className = "checkbox-row text-xs";
+    dmLbl.style.marginRight = "14px";
+    const dmChk = document.createElement("input");
+    dmChk.type = "checkbox";
+    dmChk.checked = qw.dmOwner !== false;
+    dmChk.addEventListener("change", async () => {
+      try {
+        await api("/api/webui/actions/toggle-quota-reset-watch", {
+          method: "POST",
+          body: JSON.stringify({ dmOwner: dmChk.checked }),
+        });
+        toast(dmChk.checked ? "已开启私聊通知主人" : "已关闭私聊通知主人");
+        await loadOps();
+        void loadOverview();
+      } catch (err) {
+        dmChk.checked = !dmChk.checked;
+        toast(err.message, true);
+      }
+    });
+    const dmSpan = document.createElement("span");
+    dmSpan.textContent = "👤 私聊通知主人";
+    dmLbl.append(dmChk, dmSpan);
+    opsGrpBox.appendChild(dmLbl);
+
+    for (const grp of d.grok.groups || []) {
+      const lbl = document.createElement("label");
+      lbl.className = "checkbox-row text-xs";
+      lbl.style.marginRight = "14px";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = Boolean(grp.enabled);
+      chk.addEventListener("change", async () => {
+        const nextVal = chk.checked;
+        try {
+          await api("/api/webui/actions/toggle-quota-reset-watch", {
+            method: "POST",
+            body: JSON.stringify({ groupId: grp.groupId, groupEnabled: nextVal }),
+          });
+          if (state.configDraft && state.configDraft.grok_sync) {
+            setGroupQuotaBroadcastDraft(grp.groupId, nextVal);
+            renderGroupPolicyTable();
+          }
+          const labelName = grp.name ? `${grp.name} (${grp.groupId})` : grp.groupId;
+          toast(
+            nextVal
+              ? `已开启群 ${labelName} 的额度重置播报`
+              : `已关闭群 ${labelName} 的额度重置播报`,
+          );
+          await loadOps();
+          void loadOverview();
+        } catch (err) {
+          chk.checked = !nextVal;
+          toast(err.message, true);
+        }
+      });
+      const sp = document.createElement("span");
+      const title = grp.name ? `${grp.name} (${grp.groupId})` : grp.groupId;
+      sp.textContent = grp.silent ? `${title} [静默群]` : title;
+      lbl.append(chk, sp);
+      opsGrpBox.appendChild(lbl);
+    }
+  }
   document.getElementById("preTodayDigest").textContent =
     d.grok.todayDigest || d.grok.todayIndex || "今日暂无热讯记录";
   document.getElementById("preDaemonLog").textContent = d.logTail || "暂无日志";
@@ -3045,6 +3330,28 @@ document.getElementById("btnForceSyncGrok").addEventListener("click", async () =
     toast("已重新同步 feed.json 热讯");
   } catch (err) {
     toast(err.message, true);
+  }
+});
+
+document.getElementById("btnCheckQuotaResetNow")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "正在巡检 X…";
+  try {
+    const res = await api("/api/webui/ops/check-quota-reset", { method: "POST" });
+    await loadOps();
+    if (res.error) {
+      toast(`巡检异常：${res.error}`, true);
+    } else if (res.hitCount > 0) {
+      toast(`捕获 ${res.hitCount} 条新官方额度重置动态并已发送播报！`);
+    } else {
+      toast("巡检完成：暂无新的反重力 / GPT 额度重置推文");
+    }
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "立即巡检额度重置";
   }
 });
 

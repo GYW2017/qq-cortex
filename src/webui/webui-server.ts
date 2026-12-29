@@ -821,6 +821,8 @@ export class WebUiController {
         configVersion: snap.version,
         personaHash: snap.personaHash,
         outboundEnabled: cfg.network.outbound_enabled,
+        quotaResetWatchEnabled: cfg.grok_sync.quota_reset_watch_enabled,
+        quotaResetWatchIntervalMin: cfg.grok_sync.quota_reset_watch_interval_min,
         services: {
           daemon: true,
           snowlumaWs: this.onebot.isConnected,
@@ -831,6 +833,7 @@ export class WebUiController {
           grokPublicUrl: grokHealth.detail?.public_url
             ? `${String(grokHealth.detail.public_url)}/mcp`
             : "",
+          quotaWatch: this.grokSync.getQuotaWatchStatus(),
         },
         ...this.modelStatus(cfg),
         stats: {
@@ -873,6 +876,54 @@ export class WebUiController {
         return;
       }
       sendJson(res, 200, { ok: true, outboundEnabled: enabled, version: saved.version });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/actions/toggle-quota-reset-watch") {
+      const body = await readBodyJson(req);
+      const nextCfg: AppConfig = structuredClone(cfg);
+      if (typeof body.enabled === "boolean") {
+        nextCfg.grok_sync.quota_reset_watch_enabled = body.enabled;
+      }
+      if (typeof body.dmOwner === "boolean") {
+        nextCfg.grok_sync.quota_reset_dm_owner = body.dmOwner;
+      }
+      if (typeof body.groupId === "string") {
+        const gid = body.groupId.trim();
+        if (!/^[1-9]\d{4,19}$/.test(gid)) {
+          sendJson(res, 400, { ok: false, error: "无效的群号参数 groupId" });
+          return;
+        }
+        const cur = new Set(nextCfg.grok_sync.quota_reset_broadcast_groups ?? []);
+        if (body.groupEnabled) cur.add(gid);
+        else cur.delete(gid);
+        nextCfg.grok_sync.quota_reset_broadcast_groups = [...cur].sort();
+      }
+      const tomlStr = CONFIG_HEADER + stringifyToml(nextCfg);
+      const saved = this.saveConfigAtomically(tomlStr);
+      if (!saved.ok) {
+        sendJson(res, 400, { ok: false, error: saved.error });
+        return;
+      }
+      this.grokSync.ensureTimersRunning();
+      const summaryMsg =
+        typeof body.groupId === "string"
+          ? `WebUI 已${body.groupEnabled ? "开启" : "关闭"}群 ${body.groupId.trim()} 的额度重置播报`
+          : typeof body.dmOwner === "boolean" && body.enabled === undefined
+            ? `WebUI 已${body.dmOwner ? "开启" : "关闭"}额度重置私聊通知主人`
+            : nextCfg.grok_sync.quota_reset_watch_enabled
+              ? `WebUI 已开启反重力 / GPT 额度重置后台盯梢（每 ${nextCfg.grok_sync.quota_reset_watch_interval_min} 分钟巡检）`
+              : "WebUI 已暂停反重力 / GPT 额度重置后台盯梢";
+      this.activityBus.push({
+        kind: "config",
+        summary: summaryMsg,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        quotaResetWatchEnabled: nextCfg.grok_sync.quota_reset_watch_enabled,
+        quotaWatch: this.grokSync.getQuotaWatchStatus(),
+        version: saved.version,
+      });
       return;
     }
 
@@ -1272,6 +1323,10 @@ export class WebUiController {
       else if (nextConfig.codex && typeof nextConfig.codex === "object" && !Array.isArray(nextConfig.codex)) {
         nextConfig.codex = { ...cfg.codex, ...nextConfig.codex };
       }
+      if (nextConfig.grok_sync === undefined) nextConfig.grok_sync = cfg.grok_sync;
+      else if (nextConfig.grok_sync && typeof nextConfig.grok_sync === "object" && !Array.isArray(nextConfig.grok_sync)) {
+        nextConfig.grok_sync = { ...cfg.grok_sync, ...nextConfig.grok_sync };
+      }
       if (nextConfig.tools_policy === undefined) nextConfig.tools_policy = cfg.tools_policy;
       if (nextConfig.storage === undefined) nextConfig.storage = cfg.storage;
       if (nextConfig.search === undefined) nextConfig.search = cfg.search;
@@ -1311,6 +1366,7 @@ export class WebUiController {
         sendJson(res, 400, { ok: false, error: saved.error });
         return;
       }
+      this.grokSync.ensureTimersRunning();
       sendJson(res, 200, {
         ok: true,
         version: saved.version,
@@ -1332,6 +1388,7 @@ export class WebUiController {
         sendJson(res, 400, { ok: false, error: saved.error });
         return;
       }
+      this.grokSync.ensureTimersRunning();
       sendJson(res, 200, {
         ok: true,
         version: saved.version,
@@ -1963,6 +2020,35 @@ export class WebUiController {
         logTail = raw.split(/\r?\n/).slice(-80).join("\n");
       }
 
+      const liveGroupMap = await this.onebot.getGroupNameMap(false);
+      const groupNames: Record<string, string> = {};
+      const grpDir = path.join(this.memoryRoot, "public", "groups");
+      if (fs.existsSync(grpDir)) {
+        for (const f of fs.readdirSync(grpDir)) {
+          if (f.endsWith(".md") && !f.startsWith("jargons_")) {
+            const gid = f.slice(0, -3);
+            groupNames[gid] = readFirstMarkdownHeading(path.join(grpDir, f))
+              .replace(/^群聊近期记忆：?/, "")
+              .trim();
+          }
+        }
+      }
+      for (const [gid, gname] of liveGroupMap.entries()) {
+        groupNames[gid] = gname;
+      }
+      const allGroupIds = [
+        ...new Set([
+          ...Object.keys(cfg.gate.group_thresholds || {}),
+          ...(cfg.gate.at_only_groups || []),
+          ...(cfg.gate.silent_groups || []),
+          ...(cfg.grok_sync.auto_brief_groups || []),
+          ...(cfg.grok_sync.quota_reset_broadcast_groups || []),
+          ...Object.keys(groupNames),
+        ]),
+      ]
+        .filter((g) => /^\d{4,20}$/.test(g) && !cfg.gate.blocked_groups.includes(g))
+        .sort();
+
       sendJson(res, 200, {
         ok: true,
         grok: {
@@ -1977,6 +2063,13 @@ export class WebUiController {
           dashboardEditUrl: "https://grok.com/dashboard/plugins",
           todayIndex: fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8") : "",
           todayDigest: fs.existsSync(todayNewsPath) ? fs.readFileSync(todayNewsPath, "utf8") : "",
+          quotaWatch: this.grokSync.getQuotaWatchStatus(),
+          groups: allGroupIds.map((gid) => ({
+            groupId: gid,
+            name: groupNames[gid] || "",
+            silent: cfg.gate.silent_groups.includes(gid),
+            enabled: (cfg.grok_sync.quota_reset_broadcast_groups ?? []).includes(gid),
+          })),
         },
         alarms: this.db.listPendingAlarms(),
         socialRequests: this.db.listSocialRequests("pending", 30),
@@ -2023,6 +2116,16 @@ export class WebUiController {
     if (method === "POST" && pathname === "/api/webui/ops/sync-grok") {
       await this.grokSync.forceSyncNow();
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/webui/ops/check-quota-reset") {
+      const result = await this.grokSync.checkQuotaResetsNow({ manual: true });
+      sendJson(res, 200, {
+        ok: true,
+        ...result,
+        quotaWatch: this.grokSync.getQuotaWatchStatus(),
+      });
       return;
     }
 

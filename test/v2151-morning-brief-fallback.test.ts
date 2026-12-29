@@ -283,8 +283,8 @@ test("GrokFeedSync sends tunnel outage alert and runs local morning brief fallba
     assert.equal(ranFirst, true);
     assert.equal(generatorCalls, 1);
 
-    // 验证主人收到完整版早报私聊，且两个目标群各收到 1 次精简版早报
-    assert.ok(privateSent.some((m) => m.text.includes("本机自动兜底生成") && m.text.includes("今日要闻")));
+    // 验证主人收到单屏精简版早报私聊，且两个目标群各收到 1 次精简版早报
+    assert.ok(privateSent.some((m) => m.text.includes("【今日要闻】")));
     assert.equal(groupSent.length, 2);
     assert.deepEqual(
       groupSent.map((g) => g.groupId),

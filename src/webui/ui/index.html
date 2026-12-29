@@ -80,6 +80,7 @@
           <span class="status-pill" id="pillSnowluma">SnowLuma WS</span>
           <span class="status-pill" id="pillGate4b">4B 门控 :18791</span>
           <span class="status-pill" id="pillGrok">Grok 早报</span>
+          <span class="status-pill" id="pillQuotaWatch">重置盯梢</span>
         </div>
         <div class="topbar-actions wrap">
           <span class="model-badge" id="topActiveModel">正在读取模型…</span>
@@ -385,6 +386,7 @@
                   <th>4B 唤醒阈值</th>
                   <th>禁发限制级表情</th>
                   <th>允许 AI 绘画</th>
+                  <th>额度重置播报</th>
                   <th>本群工具能力开关（取消勾选即禁用）</th>
                   <th>专属暗号 / 注意力规则</th>
                 </tr>
@@ -411,6 +413,52 @@
                 <button type="button" class="btn btn-primary btn-sm" id="btnSaveGroupAttn">立即热保存本群规则</button>
                 <button type="button" class="btn btn-ghost btn-sm" id="btnClearGroupAttn">清空回退全局默认</button>
               </div>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head">
+              <span class="card-title">每日简略早报与 X 额度重置监控播报 (本机 Grok CLI 零主脑配额)</span>
+            </div>
+            <div class="text-muted text-xs mb-8">
+              由本机已登录 Grok CLI 独立执行，无新动态时后台静默不刷屏、不消耗 Antigravity / Codex 对话额度；可在上方「群聊精细策略表」的<strong>「额度重置播报」</strong>列或下方群开关直接勾选需要播报的群（未勾选的群绝不播报）。
+            </div>
+            <div class="form-grid-4">
+              <label class="checkbox-row" style="margin-top:20px">
+                <input type="checkbox" id="cfQuotaWatchEnabled" />
+                <span>开启后台 X 额度重置巡检</span>
+              </label>
+              <label class="checkbox-row" style="margin-top:20px">
+                <input type="checkbox" id="cfQuotaWatchPeakEnabled" />
+                <span>开启早高峰自动加密巡检</span>
+              </label>
+              <label>早高峰时段 (北京时间)
+                <input type="text" id="cfQuotaWatchPeakWindow" class="input" placeholder="05:00-09:30" />
+              </label>
+              <label>早高峰间隔 (分钟, 5~180)
+                <input type="number" id="cfQuotaWatchPeakInterval" min="5" max="180" class="input" />
+              </label>
+              <label>其余常规时段间隔 (分钟, 5~360)
+                <input type="number" id="cfQuotaWatchInterval" min="5" max="360" class="input" />
+              </label>
+              <label class="checkbox-row" style="margin-top:20px">
+                <input type="checkbox" id="cfQuotaWatchDmOwner" />
+                <span>发现重置时私聊通知主人</span>
+              </label>
+              <label class="checkbox-row" style="margin-top:20px">
+                <input type="checkbox" id="cfLocalBriefEnabled" />
+                <span>开启每日简略早报</span>
+              </label>
+              <label>每日早报生成时间 (北京时间 HH:mm)
+                <input type="text" id="cfLocalBriefTime" class="input" placeholder="08:00" />
+              </label>
+              <label style="grid-column: span 4">每日早报自动推送群号（逗号分隔）
+                <input type="text" id="cfAutoBriefGroups" class="input" placeholder="例如：10001, 10002" />
+              </label>
+            </div>
+            <div class="mt-12">
+              <div class="text-xs text-muted mb-8">各群「反重力 / GPT 额度重置播报」开关（与上方群聊策略表实时联动，勾选后点击右上角「保存配置」生效）：</div>
+              <div class="row-gap-8 wrap" id="cfQuotaWatchGroupChecks"></div>
             </div>
           </div>
 
@@ -821,11 +869,19 @@
       <section class="tab-panel" id="tab-ops">
         <div class="grid-2">
           <div class="card">
-            <div class="card-head">
-              <span class="card-title">每日热讯与 Grok 同步状态</span>
-              <button class="btn btn-ghost btn-xs" id="btnForceSyncGrok">立即同步 feed.json</button>
+            <div class="card-head wrap">
+              <span class="card-title">每日热讯、X 额度重置盯梢与 Grok 状态</span>
+              <div class="row-gap-8">
+                <button class="btn btn-ghost btn-xs" id="btnCheckQuotaResetNow">立即巡检额度重置</button>
+                <button class="btn btn-ghost btn-xs" id="btnForceSyncGrok">立即同步 feed.json</button>
+              </div>
             </div>
-            <div class="text-sm mb-8">当前活动 MCP 隧道地址（重启隧道变化时复制到 Grok 面板保存）：</div>
+            <div class="text-xs text-muted mb-8" id="lblOpsQuotaWatchStatus">X 额度重置盯梢状态读取中...</div>
+            <div class="mb-12">
+              <div class="text-xs text-muted mb-8">各群额度重置播报快捷开关（点击立即热保存生效，勾选的群播报、未勾选的群不播）：</div>
+              <div class="row-gap-8 wrap" id="opsQuotaWatchGroupSwitches"></div>
+            </div>
+            <div class="text-sm mb-8">当前热讯运行通道（纯本机 CLI 无需隧道；若用外部桥接可复制地址）：</div>
             <div class="row-gap-8">
               <input type="text" id="inpTunnelMcpUrl" class="input" readonly value="读取中..." />
               <button class="btn btn-primary btn-sm" id="btnCopyTunnelUrl">复制地址</button>

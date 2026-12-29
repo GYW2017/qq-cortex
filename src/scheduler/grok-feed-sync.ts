@@ -1,12 +1,16 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { ConfigManager } from "../config.ts";
+import type { AppConfig, ConfigManager } from "../config.ts";
 import type { RuntimeDB } from "../db.ts";
 import {
+  grokCheckQuotaResets,
   grokGenerateMorningDigest,
   type GrokMorningDigestOutput,
   type GrokMorningDigestRequest,
+  type GrokQuotaResetWatchOutput,
+  type GrokQuotaResetWatchRequest,
+  type QuotaResetTweetItem,
 } from "../drivers/grok-search.ts";
 import { schedulingMode, type AgentDriver } from "../drivers/types.ts";
 import type { OneBotClient, OneBotSegment } from "../qq/onebot-client.ts";
@@ -41,6 +45,36 @@ interface SyncState {
   localBriefAttemptDate?: string;
   localBriefAttempts?: number;
   lastLocalBriefAttemptMs?: number;
+  /** X 官号额度重置盯梢持久化状态（推文 Snowflake ID 去重、巡检水位与 429 静默退避） */
+  quotaWatchInitializedAtMs?: number;
+  lastQuotaResetCheckMs?: number;
+  lastQuotaResetHitMs?: number;
+  lastQuotaResetSummary?: string;
+  lastQuotaResetError?: string;
+  quotaResetBackoffUntilMs?: number;
+  seenQuotaResetStatusIds?: string[];
+}
+
+const BASELINE_KNOWN_QUOTA_STATUS_IDS = [
+  "2137657618319728735",
+  "2137685978311720999",
+  "2137714741552595054",
+];
+
+export function formatQuotaResetBroadcast(items: QuotaResetTweetItem[]): string {
+  if (!items || items.length === 0) return "";
+  const blocks = items.map((it) => {
+    const platName =
+      it.platform === "antigravity" ? "反重力 (Antigravity)" : "GPT / Codex";
+    const badge = it.kind === "reset_announce" ? "📢 重置预告" : "⚡ 额度已重置";
+    return [
+      `${badge}｜${platName}`,
+      `官号：@${it.handle} · ${it.postedAtBj} (北京时间)`,
+      `详情：${it.summaryZh}`,
+      `原帖：${it.url}`,
+    ].join("\n");
+  });
+  return `【AI 额度重置实时播报】\n\n${blocks.join("\n\n")}`;
 }
 
 const BEIJING_OFFSET_MS = 8 * 3600_000;
@@ -58,6 +92,48 @@ export function parseClockToMinutes(clock: string, fallback = 8 * 60 + 15): numb
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(clock ?? "").trim());
   if (!m) return fallback;
   return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export function resolveQuotaWatchActiveInterval(
+  grokCfg: Pick<
+    AppConfig["grok_sync"],
+    | "quota_reset_watch_interval_min"
+    | "quota_reset_peak_enabled"
+    | "quota_reset_peak_window"
+    | "quota_reset_peak_interval_min"
+  >,
+  nowMs = Date.now(),
+): {
+  activeIntervalMin: number;
+  offPeakIntervalMin: number;
+  peakIntervalMin: number;
+  peakEnabled: boolean;
+  peakWindow: string;
+  inPeakWindow: boolean;
+} {
+  const offPeakIntervalMin = Math.max(5, Number(grokCfg.quota_reset_watch_interval_min) || 20);
+  const peakIntervalMin = Math.max(5, Number(grokCfg.quota_reset_peak_interval_min) || 10);
+  const peakEnabled = grokCfg.quota_reset_peak_enabled !== false;
+  const peakWindow = String(grokCfg.quota_reset_peak_window || "05:00-09:30").trim();
+  let inPeakWindow = false;
+  if (peakEnabled) {
+    const m = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/.exec(peakWindow);
+    const startMins = m ? Number(m[1]) * 60 + Number(m[2]) : 5 * 60;
+    const endMins = m ? Number(m[3]) * 60 + Number(m[4]) : 9 * 60 + 30;
+    const curMins = getBeijingMinutesOfDay(nowMs);
+    inPeakWindow =
+      startMins <= endMins
+        ? curMins >= startMins && curMins <= endMins
+        : curMins >= startMins || curMins <= endMins;
+  }
+  return {
+    activeIntervalMin: inPeakWindow ? peakIntervalMin : offPeakIntervalMin,
+    offPeakIntervalMin,
+    peakIntervalMin,
+    peakEnabled,
+    peakWindow,
+    inPeakWindow,
+  };
 }
 
 export interface TunnelLogHealth {
@@ -643,15 +719,20 @@ export class GrokFeedSync {
   private readonly generateMorningDigest: (
     req: GrokMorningDigestRequest,
   ) => Promise<GrokMorningDigestOutput>;
+  private readonly checkQuotaResets: (
+    req: GrokQuotaResetWatchRequest,
+  ) => Promise<GrokQuotaResetWatchOutput>;
   private readonly nowFn: () => number;
   private pollTimer: NodeJS.Timeout | null = null;
   private startupFallbackTimer: NodeJS.Timeout | null = null;
+  private startupQuotaWatchTimer: NodeJS.Timeout | null = null;
   private quotaTimer: NodeJS.Timeout | null = null;
   private feedWatcher: fs.FSWatcher | null = null;
   private feedWatchDebounce: NodeJS.Timeout | null = null;
   private syncing = false;
   private pendingResync = false;
   private generatingLocalBrief = false;
+  private checkingQuotaResets = false;
   private state: SyncState;
 
   constructor(opts: {
@@ -663,6 +744,7 @@ export class GrokFeedSync {
     stateDir: string;
     activityBus?: ActivityBus;
     generateMorningDigest?: (req: GrokMorningDigestRequest) => Promise<GrokMorningDigestOutput>;
+    checkQuotaResets?: (req: GrokQuotaResetWatchRequest) => Promise<GrokQuotaResetWatchOutput>;
     nowFn?: () => number;
   }) {
     this.configMgr = opts.configMgr;
@@ -673,8 +755,30 @@ export class GrokFeedSync {
     this.statePath = path.join(path.resolve(opts.stateDir), "grok_sync_state.json");
     this.activityBus = opts.activityBus;
     this.generateMorningDigest = opts.generateMorningDigest ?? grokGenerateMorningDigest;
+    this.checkQuotaResets = opts.checkQuotaResets ?? grokCheckQuotaResets;
     this.nowFn = opts.nowFn ?? Date.now;
     this.state = this.loadState();
+    this.ensureQuotaWatchInitialized();
+  }
+
+  private ensureQuotaWatchInitialized(): void {
+    const seen = new Set<string>(this.state.seenQuotaResetStatusIds ?? []);
+    let changed = false;
+    for (const id of BASELINE_KNOWN_QUOTA_STATUS_IDS) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        changed = true;
+      }
+    }
+    if (!this.state.quotaWatchInitializedAtMs) {
+      // 首次启用水位设为当前时刻前 2 小时，既避免把历史旧推文当成新重置刷屏，又能兜住刚发不久的动态
+      this.state.quotaWatchInitializedAtMs = this.nowFn() - 2 * 3600_000;
+      changed = true;
+    }
+    if (changed) {
+      this.state.seenQuotaResetStatusIds = [...seen].slice(-200);
+      this.saveState();
+    }
   }
 
   private loadState(): SyncState {
@@ -708,18 +812,8 @@ export class GrokFeedSync {
     void this.syncFeedOnce();
     void this.pollQuotaAndAlertOnce();
 
-    if (cfg.grok_sync.enabled) {
-      this.startupFallbackTimer = setTimeout(() => {
-        this.startupFallbackTimer = null;
-        void this.checkBridgeAndTunnelOnce();
-        void this.maybeRunLocalMorningBriefFallback();
-      }, 3000);
-
-      this.pollTimer = setInterval(() => {
-        void this.syncFeedOnce();
-        void this.checkBridgeAndTunnelOnce();
-        void this.maybeRunLocalMorningBriefFallback();
-      }, cfg.grok_sync.poll_interval_sec * 1000);
+    if (cfg.grok_sync.enabled || cfg.grok_sync.quota_reset_watch_enabled) {
+      this.ensureTimersRunning();
 
       // 实时监听 feed.json 目录变更：Grok 私发给主人的同一秒即刻触发群聊早报同步推送
       const feedPath = cfg.grok_sync.feed_json_path;
@@ -748,10 +842,47 @@ export class GrokFeedSync {
     }, cfg.models.quota_poll_interval_sec * 1000);
   }
 
+  ensureTimersRunning(): void {
+    const cfg = this.configMgr.snapshot.config;
+    if (!cfg.grok_sync.enabled && !cfg.grok_sync.quota_reset_watch_enabled) {
+      return;
+    }
+    if (!this.startupFallbackTimer && cfg.grok_sync.enabled) {
+      this.startupFallbackTimer = setTimeout(() => {
+        this.startupFallbackTimer = null;
+        void this.checkBridgeAndTunnelOnce();
+        void this.maybeRunLocalMorningBriefFallback();
+      }, 3000);
+    }
+    if (!this.startupQuotaWatchTimer && cfg.grok_sync.quota_reset_watch_enabled) {
+      this.startupQuotaWatchTimer = setTimeout(() => {
+        this.startupQuotaWatchTimer = null;
+        void this.maybeRunQuotaResetWatch();
+      }, 8000);
+    }
+    if (!this.pollTimer) {
+      this.pollTimer = setInterval(() => {
+        const live = this.configMgr.snapshot.config;
+        if (live.grok_sync.enabled) {
+          void this.syncFeedOnce();
+          void this.checkBridgeAndTunnelOnce();
+          void this.maybeRunLocalMorningBriefFallback();
+        }
+        if (live.grok_sync.quota_reset_watch_enabled) {
+          void this.maybeRunQuotaResetWatch();
+        }
+      }, cfg.grok_sync.poll_interval_sec * 1000);
+    }
+  }
+
   stop(): void {
     if (this.startupFallbackTimer) {
       clearTimeout(this.startupFallbackTimer);
       this.startupFallbackTimer = null;
+    }
+    if (this.startupQuotaWatchTimer) {
+      clearTimeout(this.startupQuotaWatchTimer);
+      this.startupQuotaWatchTimer = null;
     }
     if (this.feedWatchDebounce) {
       clearTimeout(this.feedWatchDebounce);
@@ -1469,17 +1600,22 @@ export class GrokFeedSync {
       });
 
       const digest = generated.digestMarkdown.trim();
+      const compactText = buildCompactMorningNews(digest);
       const completeMs = this.nowFn();
       const completeSec = completeMs / 1000;
 
       this.state.lastLocalBriefDate = todayStr;
       this.saveState();
 
-      // 1. 私发主人完整版早报
-      const dmHeader = `【每日热讯 · ${todayStr}（本机自动兜底生成）】\n\n`;
-      await this.notifyOwnerDm(dmHeader + digest).catch((err) => {
+      // 1. 私发主人简略版早报（单屏凝练快讯；完整详细正文仍落盘至 surfing 记忆库供随时追问详情）
+      const dmBrief = compactText
+        ? compactText.includes(todayStr)
+          ? compactText
+          : `【每日热讯 · ${todayStr}】\n\n${compactText}`
+        : `【每日热讯 · ${todayStr}】\n\n${digest}`;
+      await this.notifyOwnerDm(dmBrief).catch((err) => {
         console.warn(
-          "[GrokFeedSync] Failed to send local fallback full digest DM:",
+          "[GrokFeedSync] Failed to send local morning brief DM:",
           err instanceof Error ? err.message : String(err),
         );
       });
@@ -1537,7 +1673,6 @@ export class GrokFeedSync {
           "utf8",
         );
         fs.renameSync(idxTmp, idxFile);
-        const compactText = buildCompactMorningNews(digest);
         this.persistSanitizedGroupBrief(todayStr, compactText);
         this.db.insertMessage({
           scope_key: `private:${cfg.bot.owner_qq}`,
@@ -1546,8 +1681,8 @@ export class GrokFeedSync {
           sender_name: cfg.bot.primary_name,
           is_bot: 1,
           is_self: 1,
-          raw_text: digest,
-          rendered_text: digest,
+          raw_text: dmBrief,
+          rendered_text: dmBrief,
           media_json: "[]",
           ts_ms: Math.floor(completeMs),
         });
@@ -1691,6 +1826,197 @@ export class GrokFeedSync {
           );
         }
       }
+    }
+  }
+
+  getQuotaWatchStatus() {
+    const cfg = this.configMgr.snapshot.config;
+    const nowMs = this.nowFn();
+    const sched = resolveQuotaWatchActiveInterval(cfg.grok_sync, nowMs);
+    return {
+      enabled: Boolean(cfg.grok_sync.quota_reset_watch_enabled),
+      intervalMin: sched.activeIntervalMin,
+      offPeakIntervalMin: sched.offPeakIntervalMin,
+      peakEnabled: sched.peakEnabled,
+      peakWindow: sched.peakWindow,
+      peakIntervalMin: sched.peakIntervalMin,
+      inPeakWindow: sched.inPeakWindow,
+      backoffUntilMs:
+        (this.state.quotaResetBackoffUntilMs ?? 0) > nowMs
+          ? (this.state.quotaResetBackoffUntilMs ?? 0)
+          : 0,
+      dmOwner: cfg.grok_sync.quota_reset_dm_owner !== false,
+      broadcastGroups: cfg.grok_sync.quota_reset_broadcast_groups ?? [],
+      checking: this.checkingQuotaResets,
+      lastCheckMs: this.state.lastQuotaResetCheckMs ?? 0,
+      lastHitMs: this.state.lastQuotaResetHitMs ?? 0,
+      lastSummary: this.state.lastQuotaResetSummary ?? "",
+      lastError: this.state.lastQuotaResetError ?? "",
+      seenCount: (this.state.seenQuotaResetStatusIds ?? []).length,
+    };
+  }
+
+  async maybeRunQuotaResetWatch(): Promise<boolean> {
+    // 早 08:00 正在生成每日热讯期间自动错峰顺延下一分钟，避免与早报并发抢占 Grok WebSearch 通道
+    if (this.checkingQuotaResets || this.generatingLocalBrief) return false;
+    const cfg = this.configMgr.snapshot.config;
+    const hasAnyTarget =
+      cfg.grok_sync.quota_reset_dm_owner !== false ||
+      (cfg.grok_sync.quota_reset_broadcast_groups?.length ?? 0) > 0;
+    if (!cfg.grok_sync.quota_reset_watch_enabled || !cfg.network.outbound_enabled || !hasAnyTarget) {
+      return false;
+    }
+    const nowMs = this.nowFn();
+    if (nowMs < (this.state.quotaResetBackoffUntilMs ?? 0)) {
+      return false;
+    }
+    const { activeIntervalMin } = resolveQuotaWatchActiveInterval(cfg.grok_sync, nowMs);
+    const intervalMs = activeIntervalMin * 60_000;
+    if (nowMs - (this.state.lastQuotaResetCheckMs ?? 0) < intervalMs) {
+      return false;
+    }
+    const res = await this.checkQuotaResetsNow({ manual: false });
+    return res.hitCount > 0;
+  }
+
+  async checkQuotaResetsNow(opts?: {
+    manual?: boolean;
+  }): Promise<{ checked: boolean; hitCount: number; items: QuotaResetTweetItem[]; error?: string }> {
+    if (this.checkingQuotaResets) {
+      return { checked: false, hitCount: 0, items: [], error: "巡检正在进行中，请稍候" };
+    }
+    const cfg = this.configMgr.snapshot.config;
+    this.ensureQuotaWatchInitialized();
+    this.checkingQuotaResets = true;
+    const startMs = this.nowFn();
+    try {
+      const minTs = Math.max(
+        this.state.quotaWatchInitializedAtMs ?? startMs - 2 * 3600_000,
+        startMs - 18 * 3600_000,
+      );
+      const out = await this.checkQuotaResets({
+        rootDir: this.configMgr.rootDir,
+        network: cfg.network,
+        seenStatusIds: this.state.seenQuotaResetStatusIds ?? [],
+        minTimestampMs: minTs,
+        now: new Date(startMs),
+      });
+
+      const doneMs = this.nowFn();
+      this.state.lastQuotaResetCheckMs = doneMs;
+      this.state.lastQuotaResetError = "";
+      this.state.quotaResetBackoffUntilMs = 0;
+
+      if (out.items.length === 0) {
+        this.saveState();
+        if (opts?.manual) {
+          this.activityBus?.push({
+            kind: "system",
+            summary: `[额度重置手动巡检] 未发现新的反重力 / GPT 额度重置推文（核验来源 ${out.verifiedStatusCount} 条）`,
+          });
+        }
+        return { checked: true, hitCount: 0, items: [] };
+      }
+
+      // 宁漏勿重：外发前先持久化新 status_id，绝不重复刷屏
+      const seenSet = new Set<string>(this.state.seenQuotaResetStatusIds ?? []);
+      const freshItems = out.items.filter((it) => !seenSet.has(it.statusId));
+      if (freshItems.length === 0) {
+        this.saveState();
+        return { checked: true, hitCount: 0, items: [] };
+      }
+      for (const it of freshItems) seenSet.add(it.statusId);
+      this.state.seenQuotaResetStatusIds = [...seenSet].slice(-200);
+      this.state.lastQuotaResetHitMs = doneMs;
+      this.state.lastQuotaResetSummary = freshItems
+        .map((it) => `@${it.handle} (${it.postedAtBj}): ${it.summaryZh}`)
+        .join(" | ")
+        .slice(0, 320);
+      this.saveState();
+
+      const broadcastText = formatQuotaResetBroadcast(freshItems);
+      if (broadcastText && cfg.network.outbound_enabled) {
+        if (cfg.grok_sync.quota_reset_dm_owner !== false) {
+          await this.notifyOwnerDm(broadcastText).catch((err) => {
+            console.warn(
+              "[GrokFeedSync] Failed to send quota reset DM:",
+              err instanceof Error ? err.message : String(err),
+            );
+          });
+          this.db.insertMessage({
+            scope_key: `private:${cfg.bot.owner_qq}`,
+            platform_msg_id: `quotawatch_dm_${freshItems[freshItems.length - 1]!.statusId}`,
+            sender_id: cfg.bot.self_qq,
+            sender_name: cfg.bot.primary_name,
+            is_bot: 1,
+            is_self: 1,
+            raw_text: broadcastText,
+            rendered_text: broadcastText,
+            media_json: "[]",
+            ts_ms: Math.floor(doneMs),
+          });
+        }
+
+        const blockedSet = new Set(cfg.gate.blocked_groups);
+        const silentSet = new Set(cfg.gate.silent_groups);
+        const targetGroups = [
+          ...new Set((cfg.grok_sync.quota_reset_broadcast_groups ?? []).map((g) => String(g ?? "").trim())),
+        ].filter((g) => /^\d{4,20}$/.test(g) && !blockedSet.has(g) && !silentSet.has(g));
+
+        for (let i = 0; i < targetGroups.length; i++) {
+          const gid = targetGroups[i]!;
+          if (i > 0) await sleep(1000);
+          const sendRes = await this.onebot.sendGroupSegments(gid, [
+            { type: "text", data: { text: broadcastText } },
+          ]);
+          if (sendRes.ok) {
+            this.db.insertMessage({
+              scope_key: `group:${gid}`,
+              platform_msg_id:
+                sendRes.messageId ||
+                `quotawatch_${gid}_${freshItems[freshItems.length - 1]!.statusId}`,
+              sender_id: cfg.bot.self_qq,
+              sender_name: cfg.bot.primary_name,
+              is_bot: 1,
+              is_self: 1,
+              raw_text: broadcastText,
+              rendered_text: broadcastText,
+              media_json: "[]",
+              ts_ms: Math.floor(doneMs),
+            });
+          }
+        }
+      }
+
+      if (freshItems.some((it) => it.platform === "antigravity" && it.kind === "reset_now")) {
+        void this.pollQuotaAndAlertOnce();
+      }
+
+      this.activityBus?.push({
+        kind: "system",
+        summary: `[额度重置盯梢播报] 捕获 ${freshItems.length} 条新官方重置动态：${this.state.lastQuotaResetSummary}`,
+      });
+      return { checked: true, hitCount: freshItems.length, items: freshItems };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errNow = this.nowFn();
+      this.state.lastQuotaResetCheckMs = errNow;
+      if (/\b429\b|限流|rate[_\s-]?limit/i.test(errMsg)) {
+        // 遇到偶发 429 自动静默退避 30 分钟保护画图与早报配额
+        this.state.quotaResetBackoffUntilMs = errNow + 30 * 60_000;
+      }
+      this.state.lastQuotaResetError = errMsg.slice(0, 200);
+      this.saveState();
+      console.warn(`[GrokFeedSync] Quota reset watch check failed: ${errMsg}`);
+      if (opts?.manual) {
+        this.activityBus?.push({
+          kind: "system",
+          summary: `[额度重置手动巡检失败] ${errMsg}`,
+        });
+      }
+      return { checked: false, hitCount: 0, items: [], error: errMsg };
+    } finally {
+      this.checkingQuotaResets = false;
     }
   }
 }

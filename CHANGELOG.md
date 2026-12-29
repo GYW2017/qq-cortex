@@ -2,6 +2,19 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.16.1] - 2026-12-29
+
+### Added & Improved
+- **Zero-Quota Adaptive X Official Quota-Reset Sentinel & Per-Group Broadcast Switches (`src/drivers/grok-search.ts` / `src/scheduler/grok-feed-sync.ts` / `src/config.ts` / WebUI)**:
+  - Added `grokCheckQuotaResets` (`grokQuotaResetWatchCommand` + `parseGrokQuotaResetWatchResult` + `decodeXSnowflakeTimestampMs`): runs combined boolean X queries via local Grok CLI (`grok-4.7-build-fast`) for primary official handles (`@_mohansolo`, `@antigravity`, `@thsottiaux`, `@OpenAIDevs`, `@OpenAI`) without consuming any main-chat `agy` / `codex` quota.
+  - Enforces strict anti-hallucination verification across backend `WebSearch` `search.sources` and `open_page.url` events, authoritative handle allowlists, 64-bit X Snowflake timestamp decoding, and persistent `status_id` deduplication; automatically triggers a local quota poll when an immediate Antigravity reset is detected.
+  - Added adaptive peak/off-peak scheduling (`resolveQuotaWatchActiveInterval`: defaults to every `10` minutes during `05:00-09:30` Beijing Time and every `20` minutes otherwise), automatic collision avoidance while generating the `08:00` morning brief, and quiet 30-minute backoff on transient HTTP `429` rate limits.
+  - Added per-group `额度重置播报` toggle checkboxes in both the WebUI group policy matrix (`tblGroupPolicies`) and the `热讯、隧道与闹钟` live operations panel (`POST /api/webui/actions/toggle-quota-reset-watch`), alongside an owner DM toggle (`quota_reset_dm_owner`) and manual 1-click check button (`POST /api/webui/ops/check-quota-reset`).
+- **Compact Single-Screen Daily Morning Brief for Owner DM (`src/scheduler/grok-feed-sync.ts`)**:
+  - Switched `GrokFeedSync.triggerLocalMorningBriefNow` owner private-message delivery from the multi-chunk full digest to the concise single-screen `buildCompactMorningNews` summary while continuing to archive the full verified Markdown digest under `memory/public/surfing/` for follow-up queries.
+- **Core Tools & WebUI Capability Reference Matrix (`README.md`)**:
+  - Added a structured `v2.16.1` Core Tools & WebUI Capability Reference overview to `README.md` covering outbound cards (`qq_send_forward`, `qq_send_music` iTunes 30s VIP preview fallback, optional `qq_send_voice`), multi-modal/QA pipelines, sealed 24-hour background task report recovery (`qq_list_tasks(claim_task_id=...)`), zero-tunnel local Grok CLI morning briefs, adaptive X quota-reset monitoring, and owner-private remote MCP probing (`qq_probe_mcp`).
+
 ## [2.16.0] - 2026-12-28
 
 ### Added & Hardened
