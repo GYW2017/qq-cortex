@@ -29,13 +29,13 @@
 
 ---
 
-## 核心工具与 WebUI 能力速查 (`v2.16.2`)
+## 核心工具与 WebUI 能力速查 (`v2.16.3`)
 
 | 模块 | 代表工具 / 配置项 | 说明与安全机制 |
 | :--- | :--- | :--- |
 | **出站表达与防刷屏卡片** | `qq_send_message` / `qq_send_forward` / `qq_send_voice` / `qq_send_sticker` / `qq_delete_sticker` / `qq_poke` | 单气泡自然口语回复；超长代码/多章节考据报告可用 `qq_send_forward` 折叠为合并转发卡片（强制锁定自身节点防伪造并过全套凭据护栏）；可选 `[tts]` 原生语音条离线自动降级文字；表情包支持按会话动态透出可用情绪词、图库原图 `stk_<md5>` 亲眼自查及问题表情包删除+顺手撤回气泡（内置收藏保护、视觉门禁与防骗删限流） |
 | **点歌与 VIP 试听兜底** | `qq_prepare_music_card` / `qq_send_music` / `[music].itunes_preview_fallback` | 发送聊天窗内可播的原生音乐卡片（支持群友头像自定义封面）；遇 QQ 音乐全版本 VIP 锁死无免费流曲目时，自动匹配 Apple iTunes 官方 30 秒 `.m4a` 正版试听流（严格校验官方 HTTPS 音频域名白名单） |
-| **多模态看图听音与外链解析** | `qq_prepare_media` / `qq_read_forward` / `qq_inspect_card` | 支持静态图、多帧 GIF `2×2` 动作拼图、本机离线 `Paraformer` 语音转写、MP4 短视频、套娃合并转发，以及 X (Twitter) 视频多图 / B 站 / 可选 `yt-dlp` 短视频免登录单次公网 DNS 强绑定解析 |
+| **多模态看图听音与外链解析** | `qq_prepare_media` (`crop_region`) / `qq_read_forward` / `qq_inspect_card` | 支持静态图（可选 `crop_region="x,y,w,h"` 高清局部放大并拦截 APNG/动态 WebP 误裁单帧）、中性灰底多帧 GIF `2×2` 动作拼图（黑白透明字均清晰）、本机离线 `Paraformer` 语音转写、MP4 短视频、套娃合并转发，以及 X (Twitter) 视频多图 / B 站 / 可选 `yt-dlp` 短视频单次公网 DNS 强绑定解析 |
 | **AI 画师质检闭环与沙箱工坊** | `qq_draw_fallback` / `generate_image` / `qq_inspect_draft_image` / `sandbox_run_script` / `qq_resend_pending_image` | 简单图走 Grok 套餐省额度，多图融合/左右不对称/带字/返工自动升档内置 `generate_image`，配合 `2.5x` 局部放大并排质检板与尾魔数防残图校验；零外网 Python/Node 沙箱支持 `PyAV` 视频按秒抠帧画圈与 GIF 合成；OneBot 超时未发出的成品图支持 1 小时内零算力秒补发 |
 | **后台分身与密封成果补领** | `qq_dispatch_task` / `qq_list_tasks(claim_task_id=...)` / `qq_browser_game` | 重活与无头浏览器实机评测后台异步排队不卡主聊；未确认送达的分身报告以本机 AES-256-GCM 密封暂存 24 小时（确认送达即焚、级联撤回即毁），原发起人可零算力一键补领 |
 | **零隧道每日早报与额度重置盯梢** | `[grok_sync]` (`local_brief_fallback_*` / `quota_reset_*`) | 纯本机 Grok CLI 定时编译每日单屏简略早报（完整版归档 `memory/public/surfing/`）；早高峰 `05:00-09:30` `10m` / 常规 `20m` 分时变频盯梢 X 上反重力与 Codex 官号额度重置（Snowflake 时间戳 + `WebSearch` 来源硬核验），WebUI 支持按群独立开关播报 |

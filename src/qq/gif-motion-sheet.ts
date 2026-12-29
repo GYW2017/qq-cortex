@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -174,8 +175,8 @@ export async function buildGifMotionContactSheet(
     const vf = [
       `select=${selectExpr}`,
       "scale=320:320:force_original_aspect_ratio=decrease",
-      "pad=320:320:(ow-iw)/2:(oh-ih)/2:color=0x202020",
-      `tile=${tileLayout}:padding=4:margin=4:color=0x202020`,
+      "pad=320:320:(ow-iw)/2:(oh-ih)/2:color=0x7a828e",
+      `tile=${tileLayout}:padding=4:margin=4:color=0x7a828e`,
     ].join(",");
 
     const pngBuf = await runFfmpegPipe(
@@ -339,4 +340,224 @@ export async function fitImageBufferForQqUpload(
   }
 
   return image;
+}
+
+/**
+ * 扫描 PNG 块头判断是否为多帧 APNG 动画（在首个 IDAT 前包含 acTL 控制块）：
+ * 不扫描压缩像素区，严格校验 chunk 长度边界。
+ */
+export function isAnimatedPngBuffer(bytes: Buffer): boolean {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 24) return false;
+  if (bytes.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") return false;
+  for (let at = 8; at + 12 <= bytes.length; ) {
+    const size = bytes.readUInt32BE(at);
+    if (size > bytes.length - at - 12) return false;
+    const tag = bytes.toString("latin1", at + 4, at + 8);
+    if (tag === "acTL") return true;
+    if (tag === "IDAT" || tag === "IEND") return false;
+    at += size + 12;
+  }
+  return false;
+}
+
+/**
+ * 扫描 RIFF/WEBP chunk 判断是否为多帧动态 WebP（含 VP8X 动画标志位 0x02 或 ANIM / ANMF 帧块）。
+ */
+export function isAnimatedWebpBuffer(bytes: Buffer): boolean {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 20) return false;
+  if (bytes.toString("latin1", 0, 4) !== "RIFF" || bytes.toString("latin1", 8, 12) !== "WEBP") {
+    return false;
+  }
+  for (let at = 12; at + 8 <= bytes.length; ) {
+    const size = bytes.readUInt32LE(at + 4);
+    const next = at + 8 + size + (size & 1);
+    if (next > bytes.length) break;
+    const tag = bytes.toString("latin1", at, at + 4);
+    if (tag === "VP8X" && size >= 10 && (bytes[at + 8]! & 0x02) !== 0) return true;
+    if (tag === "ANIM" || tag === "ANMF") return true;
+    at = next;
+  }
+  return false;
+}
+
+export interface NormalizedCropRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * 解析并校验归一化局部裁剪区域 `crop_region`（支持 `"x,y,width,height"` 字符串或 `{x,y,width,height}` 对象）：
+ * - 兼容 0~1 比例（以及 0~100 百分比）；
+ * - 严格拒绝越界、非正宽高或全图无意义裁剪。
+ */
+export function parseNormalizedCropRegion(
+  raw: unknown,
+): { ok: true; region: NormalizedCropRegion } | { ok: false; error: string } {
+  let nums: number[] | null = null;
+  if (typeof raw === "string") {
+    const clean = raw.trim().replace(/^\[|\]$/g, "");
+    const parts = clean.split(/[\s,]+/).filter(Boolean);
+    if (parts.length === 4) {
+      nums = parts.map((p) => Number(p));
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if ("x" in obj && "y" in obj && "width" in obj && "height" in obj) {
+      nums = [Number(obj.x), Number(obj.y), Number(obj.width), Number(obj.height)];
+    }
+  }
+
+  if (!nums || nums.length !== 4 || nums.some((n) => !Number.isFinite(n))) {
+    return {
+      ok: false,
+      error: "无效的 crop_region 格式：请传入 'x,y,width,height' 归一化比例字符串（取值 0~1，例如 '0.5,0.75,0.5,0.25'）",
+    };
+  }
+
+  let [x, y, width, height] = nums as [number, number, number, number];
+  if (Math.max(x, y, width, height) > 1.0001 && Math.max(x, y, width, height) <= 100) {
+    x /= 100;
+    y /= 100;
+    width /= 100;
+    height /= 100;
+  }
+
+  if (x < 0 || y < 0 || x >= 1 || y >= 1 || width <= 0 || height <= 0) {
+    return {
+      ok: false,
+      error: "crop_region 越界：x、y 须在 [0, 1) 内，且 width、height 必须大于 0",
+    };
+  }
+  if (x + width > 1.0001 || y + height > 1.0001) {
+    return {
+      ok: false,
+      error: "crop_region 越界：x + width 与 y + height 均不得超过 1",
+    };
+  }
+
+  const clampedW = Math.min(1 - x, width);
+  const clampedH = Math.min(1 - y, height);
+  if (clampedW <= 0 || clampedH <= 0) {
+    return {
+      ok: false,
+      error: "crop_region 有效裁剪宽高必须大于 0",
+    };
+  }
+
+  return {
+    ok: true,
+    region: {
+      x: Number(x.toFixed(6)),
+      y: Number(y.toFixed(6)),
+      width: Number(clampedW.toFixed(6)),
+      height: Number(clampedH.toFixed(6)),
+    },
+  };
+}
+
+/**
+ * 纯内存管道裁剪单张静态原图的指定归一化区域并输出高清无损 PNG（零临时中间文件、自动遵循 EXIF 正向旋转）：
+ * - 显式拦截多帧 GIF、APNG (`acTL`) 与动态 WebP（防止隐式只裁第一帧导致误判动图）；
+ * - 保证裁剪像素宽高 `>= 1px` 且永不越界（消除贴边极小比例算出 `0` 宽高的崩溃边界）。
+ */
+export async function cropStaticImageRegion(
+  imagePath: string,
+  outDir: string,
+  mediaId: string,
+  region: NormalizedCropRegion,
+  opts?: { ffmpegBin?: string | null; frameCountHint?: number },
+): Promise<{ ok: true; croppedPath: string } | { ok: false; error: string }> {
+  if (!fs.existsSync(imagePath)) {
+    return { ok: false, error: "待裁剪原图不存在" };
+  }
+  const bytes = fs.readFileSync(imagePath);
+  if (bytes.length < 16 || bytes.length > 24 * 1024 * 1024) {
+    return { ok: false, error: "待裁剪原图体积无效或超过 24MB 上限" };
+  }
+  const ext = detectValidImageBufferExt(bytes);
+  if (!ext) {
+    return { ok: false, error: "待裁剪文件不是受支持的图片格式" };
+  }
+  if (
+    (ext === "gif" && (opts?.frameCountHint ?? 1) > 1) ||
+    (ext === "png" && isAnimatedPngBuffer(bytes)) ||
+    (ext === "webp" && isAnimatedWebpBuffer(bytes))
+  ) {
+    return {
+      ok: false,
+      error: "crop_region 仅支持静态单帧图片（多帧 GIF / APNG / 动态 WebP 动图不支持单区域静态裁剪，以免漏看帧间变化）",
+    };
+  }
+
+  const ffmpegBin = resolveFfmpegBinary(opts?.ffmpegBin);
+  if (!ffmpegBin) {
+    return { ok: false, error: "宿主机未检测到可用 ffmpeg 组件，无法执行局部裁剪，请直接查看原图" };
+  }
+
+  const tagHash = crypto
+    .createHash("sha1")
+    .update(`${region.x},${region.y},${region.width},${region.height}`)
+    .digest("hex")
+    .slice(0, 8);
+  const outPath = path.join(outDir, `${mediaId}_crop_${tagHash}.png`);
+  if (fs.existsSync(outPath) && fs.statSync(outPath).size > 32) {
+    return { ok: true, croppedPath: outPath };
+  }
+
+  const rx = region.x;
+  const ry = region.y;
+  const rw = region.width;
+  const rh = region.height;
+  // ffmpeg 解码默认自动应用 EXIF 旋转，iw/ih 即正向图像宽高；强制保底 >= 1px 防 0 尺寸异常
+  const cropFilter = `crop=w='max(1,min(iw-min(iw-1,floor(iw*${rx})),ceil(iw*${rw})))':h='max(1,min(ih-min(ih-1,floor(ih*${ry})),ceil(ih*${rh})))':x='min(iw-1,floor(iw*${rx}))':y='min(ih-1,floor(ih*${ry}))'`;
+  const inCodec = ext === "png" ? "png" : ext === "webp" ? "webp" : ext === "gif" ? "gif" : "mjpeg";
+
+  const pngBuf = await runFfmpegPipe(
+    ffmpegBin,
+    bytes,
+    [
+      "-v",
+      "error",
+      "-nostdin",
+      "-threads",
+      "1",
+      "-max_alloc",
+      "268435456",
+      "-protocol_whitelist",
+      "pipe,fd",
+      "-f",
+      "image2pipe",
+      "-c:v",
+      inCodec,
+      "-i",
+      "pipe:0",
+      "-an",
+      "-sn",
+      "-dn",
+      "-vf",
+      cropFilter,
+      "-threads",
+      "1",
+      "-frames:v",
+      "1",
+      "-c:v",
+      "png",
+      "-f",
+      "image2pipe",
+      "pipe:1",
+    ],
+    { timeoutMs: 8000, maxBufferBytes: 10 * 1024 * 1024 },
+  );
+
+  if (!pngBuf || detectValidImageBufferExt(pngBuf) !== "png") {
+    return { ok: false, error: "局部区域裁剪执行失败，请直接查看完整原图" };
+  }
+
+  fs.mkdirSync(outDir, { recursive: true });
+  const tmp = `${outPath}.tmp_${process.pid}_${Date.now()}`;
+  fs.writeFileSync(tmp, pngBuf);
+  fs.renameSync(tmp, outPath);
+  return { ok: true, croppedPath: outPath };
 }

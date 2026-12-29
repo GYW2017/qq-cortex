@@ -18,9 +18,9 @@ const ALLOWED = new Set([
 const DESCRIPTIONS: Record<string, string> = {
   qq_draw_fallback: "派分身优先通过 Grok CLI 套餐生图或改图，失败时顺延已启用的备用生图通道。参考图只传当前会话的媒体 ID。",
   qq_draw_local: "当已配置本机绘图引擎时，派分身生图或改图。参考图只传当前会话的媒体 ID。",
-  qq_prepare_media: "传入当前会话的图片、表情 ID 或图库表情 stk_<32位md5>，直接返回图片。无法直接观看视频或收听语音，不要猜测内容。",
+  qq_prepare_media: "传入当前会话的图片、表情 ID 或图库表情 stk_<32位md5> 直接返回图片；静态大图需放大局部小字时可传 crop_region='x,y,width,height'（0~1 比例）。无法直接观看视频或收听语音，不要猜测内容。",
   qq_prepare_avatar: "获取当前会话有权查看的用户或群头像，直接返回图片。可用其媒体 ID 改图或作为音乐封面。",
-  qq_collect_sticker: "将当前会话已实际查看的图片收入表情包库。",
+  qq_collect_sticker: "将当前会话已实际看清原图细节与全部配文的通用表情包收入本群图库（需具体写明主体动作与配文含义，看不清或涉隐私/引流/低俗陷阱严禁收藏）。",
   qq_delete_sticker: "从表情包库彻底删除指定问题表情包（可传 md5、msg_id、media_id 或 last_sent=true）并顺手尝试撤回刚发出的原气泡；主人下令直删，非主人需先调 qq_prepare_media 看清确认确属不雅陷阱、隐私截图或严重误标后再填 reason 自主清理。",
   qq_read_forward: "按当前会话的 msg_id 展开合并转发。用 qq_prepare_media 查看其中的图片。",
   qq_inspect_card: "按 URL、BV 号或当前会话的 msg_id 解析分享卡片。视频仅提供实际取得的简介、字幕、评论和封面，不得声称看过原片或听过音轨。",

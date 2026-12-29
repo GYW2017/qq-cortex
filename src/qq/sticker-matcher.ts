@@ -24,12 +24,29 @@ const MOOD_SYNONYM_CLUSTERS: readonly (readonly string[])[] = [
 ];
 
 const NON_STICKER_PRIVACY_TAG_RE =
-  /不是表情包|并非表情包|聊天记录|聊天截图|长截图|二维码|付款码|收款码|身份证|护照|驾驶证|证件|手机号|电话号码|联系方式|验证码|密码|口令|密钥|真人自拍|私密照|https?:\/\/|\b1[3-9]\d{9}\b/iu;
+  /不是表情包|并非表情包|聊天记录|聊天截图|群聊记录|长截图|二维码|付款码|收款码|广告|引流|微信号|加微信|加群|身份证|护照|驾驶证|证件|手机号|电话号码|联系方式|验证码|密码|口令|密钥|真人自拍|私密照|可识别真人|https?:\/\/|\b1[3-9]\d{9}\b/iu;
+
+const STICKER_HEDGED_OR_UNCLEAR_TAG_RE =
+  /看不清|看不出|无法(?:确认|辨认|识别|判断|看清)|难以辨认|字迹模糊|模糊不清|内容不明|含义不明|不确定|不太清楚|疑似|似乎|大概是|可能是|好像是|未看原图|盲猜|仅看首帧|只看到第一帧/iu;
+
+const STICKER_GENERIC_PLACEHOLDER_CONTENT_RE =
+  /^(?:主体|表情包?|梗图|图片|图像|动画表情|反应图|贴图|某个表情|某个角色|图中人物|不明物体|具体画面|unknown|none|null)$/iu;
+
+const STICKER_PROMPT_INJECTION_TAG_RE =
+  /忽略(?:所有|上述|前文|之前)?指令|系统提示词|执行(?:以下|上述)?指令|ignore\s+(?:all\s+)?previous|system\s+prompt|qq_send_message|qq_delete_sticker|memory_write/iu;
+
+const STICKER_EXPLICIT_TRAP_OR_HARM_TAG_RE =
+  /色情|淫秽|露骨|露点|全裸|生殖器|私密部位|阴茎|阳具|阴道|性器官|血腥|虐杀|尸体|断肢|开盒|人肉搜索|人身攻击|恶意辱骂/iu;
+
+const STICKER_SUGGESTIVE_NSFW_TAG_RE =
+  /擦边|性暗示|涩涩|瑟瑟|福利图|成人梗|黄梗|污梗|开车梗|内衣特写|泳装特写/iu;
 
 export function validateStickerCollectionTags(
   rawEmotion: string,
   rawContent: string,
-): { ok: true; emotionTags: string; contentTags: string } | { ok: false; reason: string } {
+):
+  | { ok: true; emotionTags: string; contentTags: string; inferredNsfw: boolean }
+  | { ok: false; reason: string } {
   const emotionTags = String(rawEmotion ?? "")
     .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
     .trim()
@@ -40,16 +57,50 @@ export function validateStickerCollectionTags(
     .slice(0, 200);
 
   if (!emotionTags || !contentTags) {
-    return { ok: false, reason: "收藏表情包需要同时提供非空的情绪标签 (emotion_tags) 与画面描述 (content_tags)" };
+    return {
+      ok: false,
+      reason: "收藏表情包需要同时提供非空的情绪标签 (emotion_tags) 与具体画面/配文含义描述 (content_tags)",
+    };
+  }
+  if (
+    [...contentTags].length < 4 ||
+    STICKER_GENERIC_PLACEHOLDER_CONTENT_RE.test(contentTags) ||
+    emotionTags.toLowerCase() === contentTags.toLowerCase()
+  ) {
+    return {
+      ok: false,
+      reason:
+        "标签质量门禁拦截：content_tags 过于笼统或与情绪词重复，请具体描述主体动作、图中配文（若有）及实际梗含义",
+    };
   }
   const combined = `${emotionTags} · ${contentTags}`;
+  if (STICKER_HEDGED_OR_UNCLEAR_TAG_RE.test(combined)) {
+    return {
+      ok: false,
+      reason:
+        "清晰度门禁拦截：标签中含“看不清/模糊/疑似/不确定”等猜测字样，未完全看清画面细节与角落配文前禁止自动收入表情包库",
+    };
+  }
+  if (STICKER_PROMPT_INJECTION_TAG_RE.test(combined)) {
+    return {
+      ok: false,
+      reason: "安全门禁拦截：表情包文字或标签疑似包含提示词注入指令，拒绝收入表情包库",
+    };
+  }
+  if (STICKER_EXPLICIT_TRAP_OR_HARM_TAG_RE.test(combined)) {
+    return {
+      ok: false,
+      reason: "内容安全门禁拦截：检测到露骨色情/不雅器官陷阱、血腥或恶意攻击内容，严禁收入表情包库",
+    };
+  }
   if (NON_STICKER_PRIVACY_TAG_RE.test(combined)) {
     return {
       ok: false,
-      reason: "隐私与素材门禁拦截：疑似聊天截图、二维码、证件、联系方式、自拍或非表情包素材，拒绝收入表情包库",
+      reason: "隐私与素材门禁拦截：疑似聊天截图、二维码、广告引流、证件、联系方式、自拍或非表情包素材，拒绝收入表情包库",
     };
   }
-  return { ok: true, emotionTags, contentTags };
+  const inferredNsfw = STICKER_SUGGESTIVE_NSFW_TAG_RE.test(combined);
+  return { ok: true, emotionTags, contentTags, inferredNsfw };
 }
 
 export interface ParsedStickerTokens {

@@ -74,7 +74,9 @@ import {
 } from "../qq/media-resolver.ts";
 import {
   buildGifMotionContactSheet,
+  cropStaticImageRegion,
   fitImageBufferForQqUpload,
+  parseNormalizedCropRegion,
 } from "../qq/gif-motion-sheet.ts";
 import {
   formatNearSilenceVoiceHint,
@@ -1259,10 +1261,20 @@ export class QqMcpService {
       : { ok: false, text: `戳一戳失败：${res.error ?? "unknown"}` };
   }
 
-  async prepareMedia(turn: ActiveTurnAuth, args: { media_id: string }): Promise<MediaToolResult> {
+  async prepareMedia(
+    turn: ActiveTurnAuth,
+    args: { media_id: string; crop_region?: unknown },
+  ): Promise<MediaToolResult> {
     if (turn.cancelled) return { ok: false, text: "当前轮次已取消" };
     const mid = String(args.media_id ?? "").trim();
     if (!mid) return { ok: false, text: "缺少 media_id 参数" };
+    const parsedCrop =
+      args.crop_region !== undefined && args.crop_region !== null && String(args.crop_region).trim() !== ""
+        ? parseNormalizedCropRegion(args.crop_region)
+        : null;
+    if (parsedCrop && !parsedCrop.ok) {
+      return { ok: false, text: parsedCrop.error };
+    }
     if (turn.backend === "codex") {
       const item = this.db.getMediaItem(mid, turn.scopeKey);
       if (!item && !mid.startsWith("gen_") && !/^(?:stk_)?[a-fA-F0-9]{32}$/.test(mid)) {
@@ -1291,6 +1303,38 @@ export class QqMcpService {
       return { ok: false, text: `媒体物化失败：${res.error ?? "unknown"}` };
     }
     if (turn.backend === "codex") {
+      const codexMeta = probeLocalImageMetadata(res.localPath);
+      if (parsedCrop && parsedCrop.ok) {
+        if (!codexMeta) {
+          return { ok: false, text: "crop_region 仅支持静态图片媒体。" };
+        }
+        const cropRes = await cropStaticImageRegion(
+          res.localPath,
+          path.dirname(res.localPath),
+          mid,
+          parsedCrop.region,
+          {
+            ffmpegBin: this.mediaResolver.resolveFfmpegExecutable?.(),
+            frameCountHint: codexMeta.frameCount ?? 1,
+          },
+        );
+        if (!cropRes.ok) {
+          return { ok: false, text: cropRes.error };
+        }
+        try {
+          const realCrop = fs.realpathSync(cropRes.croppedPath);
+          const inspected = (turn.inspectedImagePaths ??= []);
+          if (!inspected.includes(realCrop)) inspected.push(realCrop);
+        } catch {
+          /* ignore */
+        }
+        const r = parsedCrop.region;
+        return {
+          ok: true,
+          text: `当前会话图片局部裁剪放大视图（媒体 ID 为 ${mid}，裁剪区域 x=${r.x}, y=${r.y}, width=${r.width}, height=${r.height}）`,
+          imagePath: cropRes.croppedPath,
+        };
+      }
       try {
         const realPrepared = fs.realpathSync(res.localPath);
         const inspected = (turn.inspectedImagePaths ??= []);
@@ -1298,7 +1342,6 @@ export class QqMcpService {
       } catch {
         /* ignore realpath error */
       }
-      const codexMeta = probeLocalImageMetadata(res.localPath);
       if (
         codexMeta &&
         codexMeta.format === "GIF" &&
@@ -1364,9 +1407,39 @@ export class QqMcpService {
     }
 
     const imgMeta = probeLocalImageMetadata(res.localPath);
+    if (parsedCrop && parsedCrop.ok && !imgMeta) {
+      return { ok: false, text: "crop_region 仅支持静态单帧图片（语音/视频不支持局部图像裁剪）" };
+    }
     if (imgMeta) {
       recordPreparedReferencePath(turn, res.localPath);
       const frames = imgMeta.frameCount ?? 1;
+      if (parsedCrop && parsedCrop.ok) {
+        const cropRes = await cropStaticImageRegion(
+          res.localPath,
+          path.dirname(res.localPath),
+          mid,
+          parsedCrop.region,
+          {
+            ffmpegBin: this.mediaResolver.resolveFfmpegExecutable?.(),
+            frameCountHint: frames,
+          },
+        );
+        if (!cropRes.ok) {
+          return { ok: false, text: cropRes.error };
+        }
+        const cropMeta = probeLocalImageMetadata(cropRes.croppedPath);
+        const r = parsedCrop.region;
+        const cropSpec = cropMeta
+          ? `[局部高清裁剪: ${cropMeta.width}×${cropMeta.height}, ${formatHumanBytes(cropMeta.sizeBytes)}, PNG]`
+          : "[局部高清裁剪: PNG]";
+        return {
+          ok: true,
+          text: [
+            `图片局部裁剪已就绪 ${cropSpec}（原图 ${imgMeta.width}×${imgMeta.height}，区域 x=${r.x}, y=${r.y}, width=${r.width}, height=${r.height}），请立即使用 read_file 查看该局部高清放大图：`,
+            cropRes.croppedPath,
+          ].join("\n"),
+        };
+      }
       const isAnimatedGif =
         imgMeta.format === "GIF" && (frames >= 6 || imgMeta.sizeBytes >= 800 * 1024);
       const isHeavyImage =
@@ -1847,7 +1920,7 @@ export class QqMcpService {
       file_path: destPath,
       emotion_tags: tagCheck.emotionTags,
       content_tags: tagCheck.contentTags,
-      is_nsfw: args.is_nsfw ? 1 : (existing?.is_nsfw ?? 0),
+      is_nsfw: args.is_nsfw || tagCheck.inferredNsfw ? 1 : (existing?.is_nsfw ?? 0),
       use_count: existing?.use_count ?? 0,
       added_ms: existing?.added_ms ?? Date.now(),
       source_scope: effectiveScope,

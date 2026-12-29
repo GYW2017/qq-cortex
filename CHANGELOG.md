@@ -2,6 +2,16 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.16.3] - 2026-12-29
+
+### Added & Hardened
+- **Anti-Trap, Anti-Hedging & Anti-Injection Sticker Collection Guards (`src/qq/sticker-matcher.ts` / `src/mcp/qq-mcp.ts` / `src/mcp/router.ts`)**:
+  - Hardened `validateStickerCollectionTags` to reject hedged/uncertain descriptions (`看不清`/`模糊`/`疑似`/`不确定`/`仅看首帧`), vague generic placeholders, prompt-injection text inside captions, and explicit pornographic/anatomical trap or gore tags before auto-collection.
+  - Added automatic `is_nsfw = 1` promotion (`inferredNsfw`) when tags describe borderline suggestive/adult-innuendo humor so suggestive stickers never leak into `nsfw_sticker_blocked_groups`.
+- **Static Image High-Res `crop_region` Zoom & Mid-Gray Animated Contact Sheets (`src/qq/gif-motion-sheet.ts` / `src/mcp/qq-mcp.ts` / `src/mcp/codex-tools.ts`)**:
+  - Added optional `crop_region` (`"x,y,width,height"` in `0..1` normalized coordinates, EXIF-autorotated with `>= 1px` safe edge clamping) to `qq_prepare_media` across both `agy` and `Codex` backends for inspecting tiny error logs or corner captions on high-resolution screenshots.
+  - Added zero-dependency chunk scanners `isAnimatedPngBuffer` (`acTL` before `IDAT`) and `isAnimatedWebpBuffer` (`VP8X` animation flag / `ANIM`) so `crop_region` refuses to silently crop frame 0 of multi-frame GIF / APNG / animated WebP animations, and switched GIF `2×2` contact-sheet padding to mid-luminance neutral gray (`0x7a828e`) so both pure-white and pure-black unoutlined transparent sticker captions stay readable.
+
 ## [2.16.2] - 2026-12-29
 
 ### Added & Improved
