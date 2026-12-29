@@ -84,7 +84,8 @@ function setup(t: TestContext) {
 test("Codex exposes reviewed tools only, enforces arguments and active turn, preserves agy schemas", async t => {
   const { router, turn, call, state } = setup(t);
   const tools = getCodexTools(router);
-  assert.equal(tools.length, 29);
+  assert.equal(tools.length, 30);
+  assert.equal(tools.filter(t => t.name === "qq_delete_sticker").length, 1);
   assert.equal(tools.filter(t => t.name === "qq_send_forward").length, 1);
   assert.equal(tools.filter(t => t.name === "qq_list_tasks").length, 1);
   assert.equal(tools.filter(t => t.name === "qq_resend_pending_image").length, 1);

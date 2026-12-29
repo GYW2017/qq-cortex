@@ -2,6 +2,14 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.16.2] - 2026-12-29
+
+### Added & Improved
+- **Autonomous & Owner-Directed Sticker Cleanup, Library Self-Inspection, and Auto Bubble Recall (`qq_delete_sticker` / `src/mcp/qq-mcp.ts` / `src/qq/media-resolver.ts` / `src/qq/onebot-client.ts`)**:
+  - Added `qq_delete_sticker` across both `agy` MCP and `Codex` action schemas (governed by `ToolPolicy` `sticker` capability group): resolves target stickers flexibly via `md5`, quoted/referenced `msg_id`, `media_id`, or `last_sent=true`, removes the SQLite row and local file, invalidates cached mood hints, and best-effort recalls any recently sent bubble of that sticker in the current chat via OneBot `/delete_msg` (compatible with signed 32-bit `message_id`s).
+  - Extended `MediaResolver.materializeMedia` / `qq_prepare_media` (`hydrateScopedLibrarySticker`) to materialize current-scope library stickers (`stk_<32-hex-md5>` or `<32-hex-md5>`) into the session's `media_cache` while strictly blocking cross-group access to other groups' private stickers, enabling the assistant to inspect stickers it sent when tags are suspected to be mislabeled.
+  - Enforced multi-layer anti-griefing guardrails on non-owner turns: protects `⭐收藏` (`is_favorite=1`) stickers, blocks cross-scope deletions, requires prior visual inspection (`inspectedImagePaths`) and explicit `reason` before autonomous trap-sticker cleanup, and caps non-owner deletions at `1` per turn / `2` per hour while allowing zero-friction deletion on owner (`owner_qq`) commands in any group or private chat.
+
 ## [2.16.1] - 2026-12-29
 
 ### Added & Improved

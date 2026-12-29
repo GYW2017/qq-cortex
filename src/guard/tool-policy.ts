@@ -10,7 +10,7 @@ export const TOOL_CAPABILITY_GROUPS: Record<string, readonly string[]> = {
     "qq_resend_pending_image",
     "generate_image",
   ],
-  sticker: ["qq_send_sticker", "qq_collect_sticker"],
+  sticker: ["qq_send_sticker", "qq_collect_sticker", "qq_delete_sticker"],
   music: ["qq_search_music", "qq_prepare_music_card", "qq_send_music"],
   browser_game: ["qq_browser_game", "browser_subagent"],
   voice: ["qq_send_voice"],
@@ -23,7 +23,7 @@ export const TOOL_CAPABILITY_GROUPS: Record<string, readonly string[]> = {
 
 export const TOOL_CAPABILITY_LABELS: Record<string, string> = {
   draw: "AI 绘画与改图",
-  sticker: "表情包发送与收录",
+  sticker: "表情包发送、收录与清理",
   music: "QQ 音乐点歌发卡",
   browser_game: "网页互动小游戏",
   voice: "原生语音气泡回复",

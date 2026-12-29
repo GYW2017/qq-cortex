@@ -464,6 +464,34 @@ export class OneBotClient extends EventEmitter {
     };
   }
 
+  /**
+   * 撤回机器人自身已发出的消息（OneBot v11 `/delete_msg`）：
+   * 兼容正负 32 位整型 `message_id`（NTQQ / SnowLuma / NapCat 常见有符号消息 ID）。
+   */
+  async deleteMsg(
+    messageId: string | number,
+  ): Promise<{ ok: boolean; error?: string; definitiveReject?: boolean }> {
+    const cleanId = String(messageId ?? "").trim();
+    if (!/^-?\d+$/.test(cleanId)) {
+      return { ok: false, error: `无效的 OneBot message_id: ${cleanId}`, definitiveReject: true };
+    }
+    const numericId = Number(cleanId);
+    if (!Number.isSafeInteger(numericId)) {
+      return { ok: false, error: `超出安全整数范围的 message_id: ${cleanId}`, definitiveReject: true };
+    }
+    const res = await this.callApi<Record<string, unknown>>(
+      "/delete_msg",
+      { message_id: numericId },
+      true,
+      8_000,
+    );
+    return {
+      ok: res.ok,
+      error: res.error,
+      definitiveReject: res.definitiveReject,
+    };
+  }
+
   async sendGroupForwardNodes(
     groupId: string,
     nodes: OneBotForwardNode[],

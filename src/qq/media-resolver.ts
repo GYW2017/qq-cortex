@@ -11,6 +11,7 @@ import {
   transcribeLocalVoiceBytes,
   validateAndExtractPcm16Wav,
 } from "./voice-transcriber.ts";
+import { isStickerAllowedInScope } from "./sticker-matcher.ts";
 import { SingleFlight } from "./single-flight.ts";
 
 export interface InboundMediaDescriptor {
@@ -536,6 +537,80 @@ export class MediaResolver {
     }
   }
 
+  /**
+   * 按当前会话权限边界物化本地表情包图库原图 (`stk_<32位md5>` 或直接 `<32位md5>`)：
+   * 使机器人发觉刚发出的表情包气氛不对或被群友质疑标签货不对板时，可调用 `qq_prepare_media` 亲眼核验图库原图；
+   * 严格校验 `source_scope`（非主人私聊绝不可跨群查看其他群专属收集的表情包）。
+   */
+  private hydrateScopedLibrarySticker(
+    mediaIdOrMd5: string,
+    scopeKey: string,
+    cacheDir: string,
+    maxBytes: number,
+  ): MediaItemRow | undefined {
+    const m = String(mediaIdOrMd5 ?? "").trim().match(/^(?:stk_)?([a-fA-F0-9]{32})$/);
+    if (!m) return undefined;
+    const md5 = m[1]!.toLowerCase();
+    const sticker = this.db.getStickerByMd5(md5);
+    if (!sticker || !sticker.file_path) return undefined;
+
+    const ownerQq = this.configMgr.snapshot.config.bot.owner_qq;
+    const isOwnerPrivate = Boolean(ownerQq && scopeKey === `private:${ownerQq}`);
+    const srcScope = (sticker.source_scope || "global").trim();
+    if (!isOwnerPrivate) {
+      if (srcScope === "global") {
+        // allowed in any chat for inspection (even if disabled, only if allowed in scope)
+        if (!isStickerAllowedInScope({ ...sticker, enabled: 1 }, scopeKey)) return undefined;
+      } else if (srcScope !== scopeKey) {
+        return undefined;
+      }
+    }
+
+    try {
+      if (!fs.existsSync(sticker.file_path) || fs.lstatSync(sticker.file_path).isSymbolicLink()) {
+        return undefined;
+      }
+      const st = fs.statSync(sticker.file_path);
+      if (!st.isFile() || st.size <= 16 || st.size > maxBytes) {
+        return undefined;
+      }
+      const buf = fs.readFileSync(sticker.file_path);
+      const ext = detectImageExt(buf);
+      if (!ext) return undefined;
+
+      fs.mkdirSync(cacheDir, { recursive: true });
+      const canonicalMediaId = `stk_${md5}`;
+      const fileName = `${canonicalMediaId}.${ext}`;
+      const cachedPath = path.join(cacheDir, fileName);
+      if (!fs.existsSync(cachedPath) || fs.statSync(cachedPath).size !== buf.length) {
+        fs.writeFileSync(cachedPath, buf);
+      }
+      const row: MediaItemRow = {
+        media_id: canonicalMediaId,
+        scope_key: scopeKey,
+        kind: "sticker",
+        md5,
+        file_ref: "",
+        file_name: fileName,
+        file_hash: "",
+        url: "",
+        package_id: "",
+        emoji_id: "",
+        sub_type: 1,
+        size_bytes: buf.length,
+        duration_sec: 0,
+        local_path: cachedPath,
+        source_msg_id: sticker.source_msg_id || "",
+        source_forward_id: "",
+        created_ms: sticker.added_ms || Date.now(),
+      };
+      this.db.upsertMediaItem(row);
+      return row;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Stage 1: 按需物化媒体到当前会话专属 media_cache/<safeScope>/ 并校验真实魔数与体积上限（并发请求经 SingleFlight 合并且支持独立取消） */
   async materializeMedia(
     mediaId: string,
@@ -560,6 +635,9 @@ export class MediaResolver {
     let item = this.db.getMediaItem(mediaId, scopeKey);
     if (!item && mediaId.startsWith("gen_")) {
       item = this.hydrateScopedGeneratedImage(mediaId, scopeKey, cacheDir, maxBytes);
+    }
+    if (!item && /^(?:stk_)?[a-fA-F0-9]{32}$/.test(mediaId)) {
+      item = this.hydrateScopedLibrarySticker(mediaId, scopeKey, cacheDir, maxBytes);
     }
     if (!item) {
       return { ok: false, error: `未找到当前会话下的媒体编号 "${mediaId}"（或跨会话访问被拒绝）` };

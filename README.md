@@ -10,7 +10,7 @@
 ## 核心特性 (Highlights)
 
 1. **内心思考与开口动作彻底解耦（拥有沉默自由）**
-   - 主模型直接输出的文本仅作为本地内心独白（可在本地 WebUI 实时旁观，群友完全不可见），唯有显式调用 `qq_send_message`、`qq_send_forward`（受控折叠合并转发长文/代码卡片，强制锁定自身节点防伪造并过全套凭据护栏）、`qq_send_music`（支持自定义音乐卡片及 VIP 锁死曲目的 Apple iTunes 官方 30 秒正版试听流自动兜底）、`qq_send_voice`（可选开启 TTS 原生语音条，离线自动无缝降级文字）、`qq_send_image`、`qq_send_sticker`（支持按群作用域隐私隔离、动态透出当前群可用高频情绪词、16 组同义词召回与近 3 次防连发重复选图）或 `qq_poke` 时才会向 QQ 发出消息。
+   - 主模型直接输出的文本仅作为本地内心独白（可在本地 WebUI 实时旁观，群友完全不可见），唯有显式调用 `qq_send_message`、`qq_send_forward`（受控折叠合并转发长文/代码卡片，强制锁定自身节点防伪造并过全套凭据护栏）、`qq_send_music`（支持自定义音乐卡片及 VIP 锁死曲目的 Apple iTunes 官方 30 秒正版试听流自动兜底）、`qq_send_voice`（可选开启 TTS 原生语音条，离线自动无缝降级文字）、`qq_send_image`、`qq_send_sticker`（支持按群作用域隐私隔离、动态透出当前群可用高频情绪词、16 组同义词召回、近 3 次防连发重复选图，以及图库原图亲眼自查与问题表情包自主排雷删除/顺手撤回 `qq_delete_sticker`）或 `qq_poke` 时才会向 QQ 发出消息。
 2. **三级注意力漏斗 + 本地 4B 小模型前置守门员（KV Cache 前缀稳定窗口 + 按群热更暗号与三段式未读蓄水池）**
    - **L1 确定性硬门控与本人发言来源隔离 (`HardGuard` + `authorText`)**：$O(1)$ 反抢话铁律（群友 `@` 他人或同群友商 Bot 时绝不插嘴）、**本人正文 `authorText` 与引用/合并转发/分享卡片文本严格剥离**（防卡片标题或转发记录夹带名字/暗号误触发抢话）、同群 Bot `300s` 防乒乓冷却、非主人高频刷屏熔断、按群分级参与策略与按群精细工具能力开关 (`ToolPolicy`)。
    - **P1 / P2 / P3 三档调度、三段式未读蓄水池与滑窗外被引用原消息回捞 (`TurnQueue`)**：P1 直呼快响应（`1.2s` 合并）、P2 发言后 `240s` 热聊跟进窗口（支持 `defer` 顺延等待群友把半截话或截图发完，及单话题引用链衰减自然收尾）、P3 冷群 `15s` 聚合观察；门控判静默期间的群聊消息存入基于单调游标 `last_seen_msg_id` 的未读蓄水池，下次唤醒时自动按「已读历史背景（含**滑窗外 1~2 跳被引用远古原消息及 `img_xxx` 附件预算锚定回捞**）→ 静默期暂存未读前情（弹性扩容至 24 条 + 超长零模型溢出摘录）→ 本轮触发消息」三段式打包投递（轮次超时失败绝不误推进游标），省开销且上下文零断层。
@@ -29,11 +29,11 @@
 
 ---
 
-## 核心工具与 WebUI 能力速查 (`v2.16.1`)
+## 核心工具与 WebUI 能力速查 (`v2.16.2`)
 
 | 模块 | 代表工具 / 配置项 | 说明与安全机制 |
 | :--- | :--- | :--- |
-| **出站表达与防刷屏卡片** | `qq_send_message` / `qq_send_forward` / `qq_send_voice` / `qq_send_sticker` / `qq_poke` | 单气泡自然口语回复；超长代码/多章节考据报告可用 `qq_send_forward` 折叠为合并转发卡片（强制锁定自身节点防伪造并过全套凭据护栏）；可选 `[tts]` 原生语音条离线自动降级文字；表情包按会话动态透出 Top 12 可用情绪词 |
+| **出站表达与防刷屏卡片** | `qq_send_message` / `qq_send_forward` / `qq_send_voice` / `qq_send_sticker` / `qq_delete_sticker` / `qq_poke` | 单气泡自然口语回复；超长代码/多章节考据报告可用 `qq_send_forward` 折叠为合并转发卡片（强制锁定自身节点防伪造并过全套凭据护栏）；可选 `[tts]` 原生语音条离线自动降级文字；表情包支持按会话动态透出可用情绪词、图库原图 `stk_<md5>` 亲眼自查及问题表情包删除+顺手撤回气泡（内置收藏保护、视觉门禁与防骗删限流） |
 | **点歌与 VIP 试听兜底** | `qq_prepare_music_card` / `qq_send_music` / `[music].itunes_preview_fallback` | 发送聊天窗内可播的原生音乐卡片（支持群友头像自定义封面）；遇 QQ 音乐全版本 VIP 锁死无免费流曲目时，自动匹配 Apple iTunes 官方 30 秒 `.m4a` 正版试听流（严格校验官方 HTTPS 音频域名白名单） |
 | **多模态看图听音与外链解析** | `qq_prepare_media` / `qq_read_forward` / `qq_inspect_card` | 支持静态图、多帧 GIF `2×2` 动作拼图、本机离线 `Paraformer` 语音转写、MP4 短视频、套娃合并转发，以及 X (Twitter) 视频多图 / B 站 / 可选 `yt-dlp` 短视频免登录单次公网 DNS 强绑定解析 |
 | **AI 画师质检闭环与沙箱工坊** | `qq_draw_fallback` / `generate_image` / `qq_inspect_draft_image` / `sandbox_run_script` / `qq_resend_pending_image` | 简单图走 Grok 套餐省额度，多图融合/左右不对称/带字/返工自动升档内置 `generate_image`，配合 `2.5x` 局部放大并排质检板与尾魔数防残图校验；零外网 Python/Node 沙箱支持 `PyAV` 视频按秒抠帧画圈与 GIF 合成；OneBot 超时未发出的成品图支持 1 小时内零算力秒补发 |

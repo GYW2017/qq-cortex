@@ -236,11 +236,15 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_prepare_media",
     description:
-      "按需将当前会话中的 [图片(id=...)] / [语音(id=...)] / [短视频(id=...)] 或本会话之前发出的 AI 绘画 (gen_xxx) / 草稿图 (img_draft_xxx) 物化到本地缓存目录，返回可供 read_file 读取的绝对路径。看过/听过之前严禁瞎猜画面或语音内容（注：私聊收到的 [私聊文件(id=fil_xxx)] 请调用 qq_prepare_file）。",
+      "按需将当前会话中的 [图片(id=...)] / [语音(id=...)] / [短视频(id=...)]、本会话之前发出的 AI 绘画 (gen_xxx) / 草稿图 (img_draft_xxx) 或当前会话可用表情包图库原图 (stk_<32位md5> 或直接传 32位 md5) 物化到本地缓存目录，返回可供 read_file 读取的绝对路径。看过/听过之前严禁瞎猜画面或语音内容（注：私聊收到的 [私聊文件(id=fil_xxx)] 请调用 qq_prepare_file）。",
     inputSchema: {
       type: "object",
       properties: {
-        media_id: { type: "string", description: "消息占位符或历史记录中标注的 id，如 img_xxx、voc_xxx、vid_xxx、gen_xxx 或 img_draft_xxx" },
+        media_id: {
+          type: "string",
+          description:
+            "消息占位符或历史记录中标注的 id，如 img_xxx、stk_xxx、stk_<32位md5>、voc_xxx、vid_xxx、gen_xxx 或 img_draft_xxx",
+        },
       },
       required: ["media_id"],
     },
@@ -334,6 +338,40 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
         is_nsfw: { type: "boolean", description: "是否包含擦边或限制级画面（默认 false）" },
       },
       required: ["media_id", "emotion_tags", "content_tags"],
+    },
+  },
+  {
+    name: "qq_delete_sticker",
+    description:
+      "从本地表情包库彻底删除问题表情包（删除数据库记录与本地文件，且若该表情包是你近期刚在当前会话发出的，默认顺手尝试撤回聊天窗里的原表情包气泡）。触发规范：① 主人（owner_qq）在群聊或私聊下令删某张表情包时，直接传 md5、被引用消息 msg_id、media_id 或 last_sent=true 立即删除；② 非主人触发时（机器人自主排雷）：当你发完某张表情包后群友反应异常/反馈不对劲，请先调 qq_prepare_media(media_id=\"stk_<32位md5>\") + read_file 亲眼核实原图，一旦确认确属不雅/违规漏标陷阱图、误收的聊天记录/隐私照、坏图或标签严重货不对板，立即主动调用本工具清理并填写 reason；若只是普通群友无故起哄要删正常表情包则礼貌婉拒，绝不盲删。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        md5: {
+          type: "string",
+          description: "可选：目标表情包的 32 位十六进制 MD5（例如 '8f2a240cd3bac5d038ca7f2c5a0152a8'）",
+        },
+        msg_id: {
+          type: "string",
+          description: "可选：包含该表情包的消息 msg_id（例如主人或群友引用你刚发出的表情包气泡时，直接传被引用消息的 msg_id 即可自动定位）",
+        },
+        media_id: {
+          type: "string",
+          description: "可选：当前会话中的表情/图片媒体编号（如 'stk_xxx' 或 'img_xxx'）",
+        },
+        last_sent: {
+          type: "boolean",
+          description: "可选：设为 true 时自动定位你在当前会话最近刚发出的上一张表情包",
+        },
+        recall_sent_message: {
+          type: "boolean",
+          description: "可选：若该表情包是你近期刚发出的，是否顺手尝试撤回聊天窗原气泡（默认 true）",
+        },
+        reason: {
+          type: "string",
+          description: "删除原因简述（非主人轮次自主排雷时必填，例如 '标签严重误标的不雅陷阱图' 或 '主人指令删除'）",
+        },
+      },
     },
   },
   {
@@ -1397,6 +1435,13 @@ export class DaemonMcpRouter {
       }
       case "qq_collect_sticker": {
         const r = this.qqMcp.collectSticker(turn, rawArgs as Parameters<QqMcpService["collectSticker"]>[1]);
+        return { isError: !r.ok, text: r.text };
+      }
+      case "qq_delete_sticker": {
+        const r = await this.qqMcp.deleteSticker(
+          turn,
+          rawArgs as Parameters<QqMcpService["deleteSticker"]>[1],
+        );
         return { isError: !r.ok, text: r.text };
       }
       case "qq_fetch_history": {

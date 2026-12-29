@@ -490,6 +490,8 @@ export class QqMcpService {
   private readonly xSearchGroupLastRunMs = new Map<string, number>();
   private readonly historySyncGroupLastRunMs = new Map<string, number>();
   private readonly recentSentStickersByScope = new Map<string, string[]>();
+  /** 非主人触发轮次自主排雷删表情包的小时级滑动限流账本（防恶意诱导批量删库） */
+  private readonly nonOwnerStickerDeletesByScope = new Map<string, number[]>();
   private readonly pendingDrawings = new Map<string, PendingDrawing>();
   readonly pendingDrawDeliveries = new PendingDrawDeliveryStore();
   private activityBus?: ActivityBus;
@@ -1188,7 +1190,7 @@ export class QqMcpService {
       is_bot: 1,
       is_self: 1,
       raw_text: "[动画表情]",
-      rendered_text: `[发出表情包(${chosen.emotion_tags}; ${chosen.content_tags})]`,
+      rendered_text: `[发出表情包(md5=${chosen.md5}; ${chosen.emotion_tags}; ${chosen.content_tags})]`,
       media_json: JSON.stringify([chosen.md5]),
       ts_ms: Date.now(),
     });
@@ -1263,7 +1265,9 @@ export class QqMcpService {
     if (!mid) return { ok: false, text: "缺少 media_id 参数" };
     if (turn.backend === "codex") {
       const item = this.db.getMediaItem(mid, turn.scopeKey);
-      if (!item && !mid.startsWith("gen_")) return { ok: false, text: "当前会话中没有此媒体。" };
+      if (!item && !mid.startsWith("gen_") && !/^(?:stk_)?[a-fA-F0-9]{32}$/.test(mid)) {
+        return { ok: false, text: "当前会话中没有此媒体。" };
+      }
       if (item && item.kind === "video") {
         return { ok: false, text: "当前模型无法直接收听语音或观看视频，请如实说明，不能猜测内容。" };
       }
@@ -1287,6 +1291,13 @@ export class QqMcpService {
       return { ok: false, text: `媒体物化失败：${res.error ?? "unknown"}` };
     }
     if (turn.backend === "codex") {
+      try {
+        const realPrepared = fs.realpathSync(res.localPath);
+        const inspected = (turn.inspectedImagePaths ??= []);
+        if (!inspected.includes(realPrepared)) inspected.push(realPrepared);
+      } catch {
+        /* ignore realpath error */
+      }
       const codexMeta = probeLocalImageMetadata(res.localPath);
       if (
         codexMeta &&
@@ -1847,6 +1858,369 @@ export class QqMcpService {
     return {
       ok: true,
       text: `已收入本群表情包库 md5=${md5}（作用域: ${effectiveScope === "global" ? "全局通用" : "仅本群可用"}）`,
+    };
+  }
+
+  private resolveStickerMd5FromMediaId(scopeKey: string, rawMediaId: string): string {
+    const cleanId = String(rawMediaId ?? "").trim();
+    if (!cleanId) return "";
+    const directHex = cleanId.match(/^(?:stk_)?([a-fA-F0-9]{32})$/);
+    if (directHex && this.db.getStickerByMd5(directHex[1]!.toLowerCase())) {
+      return directHex[1]!.toLowerCase();
+    }
+    const item = this.db.getMediaItem(cleanId, scopeKey);
+    if (!item) return "";
+    if (item.md5 && /^[a-fA-F0-9]{32}$/.test(item.md5)) {
+      const lower = item.md5.toLowerCase();
+      if (this.db.getStickerByMd5(lower)) return lower;
+    }
+    if (item.local_path && fs.existsSync(item.local_path)) {
+      try {
+        const st = fs.statSync(item.local_path);
+        if (st.isFile() && st.size >= 16 && st.size <= 16 * 1024 * 1024) {
+          const hash = crypto.createHash("md5").update(fs.readFileSync(item.local_path)).digest("hex");
+          if (this.db.getStickerByMd5(hash)) return hash;
+        }
+      } catch {
+        /* ignore read error */
+      }
+    }
+    return "";
+  }
+
+  private resolveStickerMd5FromMsgId(scopeKey: string, rawMsgId: string): string {
+    const cleanMsgId = String(rawMsgId ?? "").trim();
+    if (!cleanMsgId) return "";
+    const row = this.db.db
+      .prepare(
+        `SELECT rendered_text, media_json FROM messages
+         WHERE scope_key = ? AND platform_msg_id = ?
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(scopeKey, cleanMsgId) as { rendered_text?: string; media_json?: string } | undefined;
+    if (!row) return "";
+
+    try {
+      const parsed = JSON.parse(row.media_json || "[]") as unknown;
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          const token = String(entry ?? "").trim();
+          if (/^[a-fA-F0-9]{32}$/.test(token)) {
+            const lower = token.toLowerCase();
+            if (this.db.getStickerByMd5(lower)) return lower;
+          }
+          const byMedia = this.resolveStickerMd5FromMediaId(scopeKey, token);
+          if (byMedia) return byMedia;
+        }
+      }
+    } catch {
+      /* ignore malformed media_json */
+    }
+
+    const inlineMatch = String(row.rendered_text ?? "").match(/\bmd5=([a-fA-F0-9]{32})\b/i);
+    if (inlineMatch) {
+      const lower = inlineMatch[1]!.toLowerCase();
+      if (this.db.getStickerByMd5(lower)) return lower;
+    }
+    return "";
+  }
+
+  /**
+   * 从本地表情包库彻底删除指定问题表情包 (`qq_delete_sticker`)，并可选顺手撤回刚发出的该表情包气泡：
+   * - 主人 (`owner_qq`) 在群聊或私聊下令时：零门槛直接删除（支持 `md5` / 被引用 `msg_id` / `media_id` / `last_sent=true`）；
+   * - 非主人触发轮次（机器人自主排雷）：
+   *   1. 禁止删除 `is_favorite=1` 的 ⭐收藏表情包与跨群专属素材；
+   *   2. 必须在本轮已通过 `qq_prepare_media` (+ `read_file`) 亲眼核实过画面（防盲猜误删）；
+   *   3. 目标全局表情包必须是当前会话近期刚由机器人发出的表情包、或本轮已直接打开 `stk_<md5>` 原图核验过的问题图；
+   *   4. 单轮限删 1 张、每小时限删 2 张，彻底免疫群友恶意诱导“清空表情包库”攻击。
+   */
+  async deleteSticker(
+    turn: ActiveTurnAuth,
+    args: {
+      md5?: string;
+      msg_id?: string;
+      media_id?: string;
+      last_sent?: boolean;
+      recall_sent_message?: boolean;
+      reason?: string;
+    },
+  ): Promise<{ ok: boolean; text: string }> {
+    if (turn.cancelled) {
+      return { ok: false, text: "当前轮次已结束或已取消" };
+    }
+    const cfg = this.configMgr.snapshot.config;
+    const ownerQq = String(cfg.bot.owner_qq ?? "").trim();
+    const isOwnerPrivate =
+      !turn.isGroup &&
+      Boolean(ownerQq) &&
+      turn.scopeKey === `private:${ownerQq}` &&
+      (!turn.triggerSenderId || turn.triggerSenderId === ownerQq);
+    const isOwnerTrigger = Boolean(ownerQq && turn.triggerSenderId === ownerQq);
+    const isOwnerAuthorized = isOwnerPrivate || isOwnerTrigger;
+
+    // 1. 按优先级解析目标表情包 md5（md5 -> msg_id -> media_id -> last_sent）
+    let resolvedMd5 = "";
+    const rawMd5 = String(args.md5 ?? "").trim().toLowerCase();
+    if (rawMd5) {
+      const m = rawMd5.match(/^(?:stk_)?([a-f0-9]{32})$/);
+      if (!m) {
+        return {
+          ok: false,
+          text: `无效的 md5 格式 "${rawMd5.slice(0, 40)}"（需传 32 位十六进制 MD5，或改传 msg_id / media_id / last_sent=true）`,
+        };
+      }
+      resolvedMd5 = m[1]!;
+    }
+    if (!resolvedMd5 && args.msg_id) {
+      resolvedMd5 = this.resolveStickerMd5FromMsgId(turn.scopeKey, String(args.msg_id));
+    }
+    if (!resolvedMd5 && args.media_id) {
+      resolvedMd5 = this.resolveStickerMd5FromMediaId(turn.scopeKey, String(args.media_id));
+    }
+    if (!resolvedMd5 && args.last_sent) {
+      const recentInMem = this.recentSentStickersByScope.get(turn.scopeKey) ?? [];
+      const hitMem = recentInMem.find((m) => Boolean(this.db.getStickerByMd5(m)));
+      if (hitMem) {
+        resolvedMd5 = hitMem.toLowerCase();
+      } else {
+        const recentRows = this.db.db
+          .prepare(
+            `SELECT platform_msg_id FROM messages
+             WHERE scope_key = ? AND is_self = 1 AND is_recalled = 0
+               AND rendered_text LIKE '[发出表情包%'
+             ORDER BY id DESC LIMIT 5`,
+          )
+          .all(turn.scopeKey) as Array<{ platform_msg_id: string }>;
+        for (const r of recentRows) {
+          const hit = this.resolveStickerMd5FromMsgId(turn.scopeKey, r.platform_msg_id);
+          if (hit) {
+            resolvedMd5 = hit;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!resolvedMd5) {
+      return {
+        ok: false,
+        text: "未能定位到待删除的表情包：请传入 32 位 md5、包含该表情包的消息 msg_id、媒体 media_id，或传 last_sent=true 指向你刚发出的上一张表情包",
+      };
+    }
+
+    const existing = this.db.getStickerByMd5(resolvedMd5);
+    if (!existing) {
+      return {
+        ok: false,
+        text: `表情包库中未找到 md5=${resolvedMd5}（可能已被删除或该图尚未收录入图库）`,
+      };
+    }
+
+    // 2. 会话作用域边界与非主人防骗删护栏
+    const srcScope = (existing.source_scope || "global").trim();
+    if (!isOwnerPrivate && srcScope !== "global" && srcScope !== turn.scopeKey) {
+      return {
+        ok: false,
+        text: "权限隔离拦截：该表情包属于其他群聊专属收集素材，当前会话无权跨群删除",
+      };
+    }
+
+    const cleanReason = String(args.reason ?? "").replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim().slice(0, 140);
+    const turnCounters = turn as ActiveTurnAuth & { stickerDeletesInTurn?: number };
+    const deletedThisTurn = turnCounters.stickerDeletesInTurn ?? 0;
+
+    if (!isOwnerAuthorized) {
+      if (existing.is_favorite === 1) {
+        return {
+          ok: false,
+          text: "保护拦截：该表情包已被标记为 ⭐收藏，非主人指令禁止删除（如确有异常请转告主人处理）",
+        };
+      }
+      if (cleanReason.length < 2) {
+        return {
+          ok: false,
+          text: "自主清理问题表情包时必须填写明确的 reason（如 '标签严重误标的不雅陷阱图' 或 '误收聊天隐私截图'）",
+        };
+      }
+      if (deletedThisTurn >= 1) {
+        return {
+          ok: false,
+          text: "安全限流保护：非主人触发轮次单轮最多自主清理 1 张问题表情包",
+        };
+      }
+      const now = Date.now();
+      const recentWindow = (this.nonOwnerStickerDeletesByScope.get(turn.scopeKey) ?? []).filter(
+        (ts) => now - ts < 60 * 60_000,
+      );
+      if (recentWindow.length >= 2) {
+        return {
+          ok: false,
+          text: "安全限流保护：当前会话非主人轮次 1 小时内已自主清理 2 张表情包，后续批量整理请由主人下令或在 WebUI 图库操作",
+        };
+      }
+
+      const enforceVisionGate = Boolean(turn.procGen || turn.backend === "codex");
+      const inspectedPaths = Array.isArray(turn.inspectedImagePaths) ? turn.inspectedImagePaths : [];
+      if (enforceVisionGate && inspectedPaths.length === 0) {
+        return {
+          ok: false,
+          text: `视觉核实门禁：非主人下令删图时严禁盲删！请先调用 qq_prepare_media(media_id="stk_${resolvedMd5}")${
+            turn.backend === "codex" ? "" : " 并用 read_file"
+          } 亲眼看清该表情包真实画面，确认确属违规/不雅陷阱图、隐私截图、坏图或标签严重货不对板后再删除`,
+        };
+      }
+
+      const inspectedExactSticker = inspectedPaths.some((p) =>
+        path.basename(p).toLowerCase().startsWith(`stk_${resolvedMd5}.`),
+      );
+      const recentMemHit = (this.recentSentStickersByScope.get(turn.scopeKey) ?? []).includes(resolvedMd5);
+      const recentDbSentHit = Boolean(
+        this.db.db
+          .prepare(
+            `SELECT 1 AS hit FROM messages
+             WHERE scope_key = ? AND is_self = 1 AND ts_ms >= ? AND media_json LIKE ?
+             LIMIT 1`,
+          )
+          .get(turn.scopeKey, now - 6 * 3600_000, `%${resolvedMd5}%`),
+      );
+      if (!inspectedExactSticker && !recentMemHit && !recentDbSentHit && srcScope !== turn.scopeKey) {
+        return {
+          ok: false,
+          text: `防误删保护：该全局表情包并非当前会话近期刚发出的图片，请先调用 qq_prepare_media(media_id="stk_${resolvedMd5}")${
+            turn.backend === "codex" ? "" : " + read_file"
+          } 亲眼核验该原图确有问题后再执行删除`,
+        };
+      }
+
+      recentWindow.push(now);
+      this.nonOwnerStickerDeletesByScope.set(turn.scopeKey, recentWindow);
+    } else if (deletedThisTurn >= 5) {
+      return {
+        ok: false,
+        text: "单轮最多连续删除 5 张表情包，如需大批量清理建议直接在本地 WebUI 表情包图库操作",
+      };
+    }
+
+    turnCounters.stickerDeletesInTurn = deletedThisTurn + 1;
+
+    // 3. 从 SQLite 图库移除 + 刷新情绪词缓存 + 清理近期已发记忆与本地图片文件
+    this.db.deleteSticker(resolvedMd5);
+    for (const [sk, list] of this.recentSentStickersByScope.entries()) {
+      if (list.includes(resolvedMd5)) {
+        this.recentSentStickersByScope.set(
+          sk,
+          list.filter((m) => m !== resolvedMd5),
+        );
+      }
+    }
+
+    if (existing.file_path) {
+      const fp = path.resolve(existing.file_path);
+      const rel = path.relative(this.stickersDir, fp);
+      const stillReferenced = this.db.db
+        .prepare(`SELECT 1 AS hit FROM stickers WHERE file_path = ? LIMIT 1`)
+        .get(existing.file_path) as { hit?: number } | undefined;
+      if (
+        !stillReferenced?.hit &&
+        rel !== "" &&
+        !rel.startsWith("..") &&
+        !path.isAbsolute(rel) &&
+        fs.existsSync(fp)
+      ) {
+        try {
+          fs.rmSync(fp, { force: true });
+        } catch {
+          /* ignore unlink error */
+        }
+      }
+    }
+
+    // 同步清理当前会话 media_cache 中可能刚物化自查的 stk_<md5>.* 副本
+    try {
+      const scopeCacheDir = path.join(
+        this.configMgr.rootDir,
+        "agent-home",
+        "media_cache",
+        scopeToSafeDir(turn.scopeKey),
+      );
+      if (fs.existsSync(scopeCacheDir)) {
+        for (const f of fs.readdirSync(scopeCacheDir)) {
+          if (f.toLowerCase().startsWith(`stk_${resolvedMd5}.`)) {
+            fs.rmSync(path.join(scopeCacheDir, f), { force: true });
+          }
+        }
+      }
+      this.db.db
+        .prepare(`DELETE FROM media_items WHERE scope_key = ? AND media_id = ?`)
+        .run(turn.scopeKey, `stk_${resolvedMd5}`);
+    } catch {
+      /* ignore cache cleanup error */
+    }
+
+    // 4. 若该表情包近期由机器人在当前会话发出，默认顺手尝试调用 OneBot /delete_msg 撤回原表情包气泡
+    let recallNote = "";
+    if (args.recall_sent_message !== false && typeof this.onebot.deleteMsg === "function") {
+      const candidateSelfRows = this.db.db
+        .prepare(
+          `SELECT platform_msg_id, media_json FROM messages
+           WHERE scope_key = ? AND is_self = 1 AND is_recalled = 0 AND ts_ms >= ?
+           ORDER BY id DESC LIMIT 8`,
+        )
+        .all(turn.scopeKey, Date.now() - 30 * 60_000) as Array<{
+        platform_msg_id: string;
+        media_json: string;
+      }>;
+
+      const targetMsgIds: string[] = [];
+      const explicitMsgId = String(args.msg_id ?? "").trim();
+      for (const r of candidateSelfRows) {
+        const pid = String(r.platform_msg_id ?? "").trim();
+        if (!/^-?\d+$/.test(pid)) continue;
+        if (explicitMsgId && pid === explicitMsgId) {
+          targetMsgIds.unshift(pid);
+          continue;
+        }
+        try {
+          const arr = JSON.parse(r.media_json || "[]") as unknown;
+          if (
+            Array.isArray(arr) &&
+            arr.some((x) => String(x ?? "").trim().toLowerCase() === resolvedMd5)
+          ) {
+            targetMsgIds.push(pid);
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      const uniqueIds = [...new Set(targetMsgIds)].slice(0, 2);
+      if (uniqueIds.length > 0) {
+        let recalledCount = 0;
+        for (const pid of uniqueIds) {
+          const delRes = await this.onebot.deleteMsg(pid).catch(() => ({ ok: false }));
+          if (delRes.ok) {
+            recalledCount += 1;
+            this.db.markMessageRecalled(turn.scopeKey, pid);
+          }
+        }
+        recallNote =
+          recalledCount > 0
+            ? `，并已顺手撤回当前会话刚发出的 ${recalledCount} 条该表情包气泡`
+            : "（当前会话先前发出的该表情包气泡已超 QQ 撤回时限或无管理员撤回权限，原气泡未能撤回）";
+      }
+    }
+
+    const reasonLabel = cleanReason || (isOwnerAuthorized ? "主人指令删除" : "自主排雷清理");
+    this.activityBus?.push({
+      kind: "system",
+      scopeKey: turn.scopeKey,
+      summary: `[表情包清理] 已删除 md5=${resolvedMd5} (${existing.emotion_tags}) · 原因=${reasonLabel}`,
+    });
+
+    const favNotice = existing.is_favorite === 1 ? "（注：该图原带有 ⭐收藏 标记，已按主人指令一并移除）" : "";
+    return {
+      ok: true,
+      text: `已从表情包库彻底删除 md5=${resolvedMd5}（原标签: ${existing.emotion_tags} | ${existing.content_tags}）${favNotice}${recallNote}`,
     };
   }
 
