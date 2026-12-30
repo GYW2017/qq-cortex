@@ -29,7 +29,7 @@
 
 ---
 
-## 核心工具与 WebUI 能力速查 (`v2.16.4`)
+## 核心工具与 WebUI 能力速查 (`v2.16.5`)
 
 | 模块 | 代表工具 / 配置项 | 说明与安全机制 |
 | :--- | :--- | :--- |
@@ -38,7 +38,7 @@
 | **多模态看图听音与外链解析** | `qq_prepare_media` (`crop_region`) / `qq_read_forward` / `qq_inspect_card` | 支持静态图（可选 `crop_region="x,y,w,h"` 高清局部放大并拦截 APNG/动态 WebP 误裁单帧）、中性灰底多帧 GIF `2×2` 动作拼图（黑白透明字均清晰）、本机离线 `Paraformer` 语音转写、MP4 短视频、套娃合并转发，以及 X (Twitter) 视频多图 / B 站 / 可选 `yt-dlp` 短视频单次公网 DNS 强绑定解析 |
 | **AI 画师质检闭环与沙箱工坊** | `qq_draw_fallback` / `generate_image` / `qq_inspect_draft_image` / `sandbox_run_script` / `qq_resend_pending_image` | 简单图走 Grok 套餐省额度，多图融合/左右不对称/带字/返工自动升档内置 `generate_image`，配合 `2.5x` 局部放大并排质检板与尾魔数防残图校验；零外网 Python/Node 沙箱支持 `PyAV` 视频按秒抠帧画圈与 GIF 合成；OneBot 超时未发出的成品图支持 1 小时内零算力秒补发 |
 | **后台分身与密封成果补领** | `qq_dispatch_task` / `qq_list_tasks(claim_task_id=...)` / `qq_browser_game` | 重活与无头浏览器实机评测后台异步排队不卡主聊；未确认送达的分身报告以本机 AES-256-GCM 密封暂存 24 小时（确认送达即焚、级联撤回即毁），原发起人可零算力一键补领 |
-| **零隧道每日早报与额度重置盯梢** | `[grok_sync]` (`local_brief_fallback_*` / `quota_reset_*`) | 纯本机 Grok CLI 定时编译每日单屏简略早报（完整版归档 `memory/public/surfing/`）；早高峰 `05:00-09:30` `10m` / 常规 `20m` 分时变频盯梢 X 上反重力与 Codex 官号额度重置（Snowflake 时间戳 + `WebSearch` 来源硬核验），WebUI 支持按群独立开关播报 |
+| **零隧道每日早报与额度重置盯梢** | `[grok_sync]` (`local_brief_fallback_*` / `quota_reset_*`) | 纯本机 Grok CLI 定时编译每日单气泡通顺简略早报（每条 `45~70` 字原生简讯、整篇约 `850~1,150` 字，完整长文归档 `memory/public/surfing/`）；早高峰 `05:00-09:30` `10m` / 常规 `20m` 分时变频盯梢 X 上反重力与 Codex 官号额度重置（Snowflake 时间戳 + `WebSearch` 来源硬核验），WebUI 支持按群独立开关播报 |
 | **主人私聊运维与记忆闹钟** | `qq_probe_mcp` / `qq_cross_group_digest` / `memory_*` / `life_*` | `qq_probe_mcp`（仅限主人私聊）支持 Streamable HTTP / SSE 远程 MCP 在线握手体检且临时 Bearer Token 自动落库掩码；支持 `once/daily/weekly/interval` 零漂移闹钟与按群物理隔离的 Markdown 记忆抽屉 |
 
 ---

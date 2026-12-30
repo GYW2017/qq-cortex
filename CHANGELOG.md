@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.16.5] - 2026-12-30
+
+### Improved
+- **Fluent Native Morning Brief Summaries & Expanded Single-Bubble Readability (`src/drivers/grok-search.ts` / `src/scheduler/grok-feed-sync.ts` / `src/mcp/qq-mcp.ts`)**:
+  - Upgraded `buildMorningDigestInstructions` so Grok CLI directly authors a fluent, self-contained `45–68` char `- 简讯：` summary line (1–2 complete sentences using Arabic numerals and natural clause punctuation) alongside the full archived entry across all three sections (`今日要闻` / `AI 专题` / `值得继续看`), expanding the single-bubble morning brief budget from the over-compressed `500–650` chars to a comfortable `850–1,150` chars (`<= 1,450` cache cap).
+  - Replaced the legacy comma-fragment stitcher in `condenseHeadlineAndDetail` with native `- 简讯：` extraction plus whole-opening-clause fallback so fallback rendering never glues headless tail fragments onto headlines.
+
 ## [2.16.4] - 2026-12-30
 
 ### Fixed & Hardened

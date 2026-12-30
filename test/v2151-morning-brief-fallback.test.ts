@@ -11,6 +11,7 @@ import {
   parseGrokMorningDigestResult,
 } from "../src/drivers/grok-search.ts";
 import {
+  buildCompactMorningNews,
   GrokFeedSync,
   inspectTunnelLogHealth,
   splitLongDmChunks,
@@ -117,6 +118,8 @@ test("parseGrokMorningDigestResult enforces backend WebSearch verification and s
   assert.match(userQueryArg, /## 今日要闻/);
   assert.match(userQueryArg, /## AI 专题/);
   assert.match(userQueryArg, /## 值得继续看/);
+  assert.match(userQueryArg, /简讯：45~68字/);
+  assert.match(userQueryArg, /Arabic numerals/);
 
   const streamStdout = [
     JSON.stringify({
@@ -442,6 +445,44 @@ test("GrokFeedSync supports pure-local Grok CLI morning brief mode with empty br
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("buildCompactMorningNews prefers Grok native - 简讯 lines (45-70 chars) and never glues orphan tail comma-fragments in fallback mode", () => {
+  const nativeDigest = [
+    "## 今日要闻",
+    "- **乌兰巴托寺庙为 11 岁蒙古男童举行坐床仪式，中方敦促反对外部干涉**：乌兰巴托甘丹寺为一名在美国出生的 11 岁蒙古男童举行第十世哲布尊丹巴坐床仪式，中国外交部敦促蒙方恪守立场。",
+    "  - 简讯：乌兰巴托甘丹寺为达赖认定的 11 岁美籍蒙古男童举行哲布尊丹巴坐床仪式（蒙政府官员未出席）；中方敦促蒙方认真对待中方立场，坚决反对外部干涉。",
+    "  - 为什么重要：宗教仪式牵动地缘政治关系。",
+    "  - 来源：路透社 https://www.reuters.com/world/china/sample",
+    "",
+    "## AI 专题",
+    "- **谷歌披露两款 Gemini 4 模型代码在独立云测试环境被窃**：攻击者圣诞期间利用员工凭证漏洞侵入独立测试环境复制代码，未波及客户数据。",
+    "  - 简讯：谷歌向美证监会披露：攻击者圣诞期间利用员工凭证漏洞侵入独立云测试环境，复制了 Gemini 4 Hydrogen 与 Carbon 代码，未波及用户或训练数据。",
+    "  - 来源：路透社 https://www.reuters.com/technology/sample",
+    "",
+    "## 值得继续看",
+    "- **也门穆哈空袭伤亡与曼德海峡航运**（不确定度：高）：胡塞方面称红海港口穆哈遇袭死亡人数已升至至少 28 人且仍在搜寻，各方说法尚未获独立核实。",
+    "  - 简讯：胡塞方面称红海港口穆哈遇袭已致至少 28 人死亡，联军否认针对平民且伤亡尚未获独立核实，后续是否波及曼德海峡商船航运仍待观察。",
+  ].join("\n");
+
+  const compactNative = buildCompactMorningNews(nativeDigest);
+  assert.match(compactNative, /1\. 乌兰巴托甘丹寺为达赖认定的 11 岁美籍蒙古男童举行哲布尊丹巴坐床仪式/);
+  assert.match(compactNative, /1\. 谷歌向美证监会披露：攻击者圣诞期间利用员工凭证漏洞侵入独立云测试环境/);
+  assert.match(compactNative, /1\. 胡塞方面称红海港口穆哈遇袭已致至少 28 人死亡/);
+  assert.doesNotMatch(compactNative, /https?:\/\//);
+
+  // Legacy/fallback digest without `- 简讯：` must NOT glue orphan tail fragments like "坚决反对外部势力干涉" or "未能独立核实"
+  const legacyDigest = [
+    "## 今日要闻",
+    "- **蒙古坐床十一岁佛教领袖中方敦促反对外部干涉**：乌兰巴托甘丹寺为一在美国出生的11岁蒙古男童举行第十世哲布尊丹巴坐床仪式，该男童2023年获达赖喇嘛认定为转世。中国外交部29日敦促蒙古认真对待中方在达赖喇嘛问题上的立场，坚决反对外部势力干涉。",
+    "## 值得继续看",
+    "- **也门穆哈空袭伤亡与曼德海峡航运**（不确定度：高）：胡塞方面称红海港口穆哈遇袭死亡人数已升至至少28人且仍在搜寻，沙特支持的官员称打击对象是武装人员并否认针对平民，路透社表示未能独立核实，死亡数字与航运影响仍会变化。",
+  ].join("\n");
+
+  const compactLegacy = buildCompactMorningNews(legacyDigest);
+  assert.doesNotMatch(compactLegacy, /反对外部干涉，坚决反对外部势力干涉/);
+  assert.doesNotMatch(compactLegacy, /曼德海峡航运[，：]未能独立核实/);
+  assert.match(compactLegacy, /也门穆哈空袭伤亡与曼德海峡航运：胡塞方面称红海港口穆哈遇袭死亡人数已升至至少28人/);
 });
 
 test("WebUI classic script src/webui/ui/app.js parses cleanly without top-level/sync await SyntaxError", () => {

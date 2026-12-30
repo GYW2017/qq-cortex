@@ -2960,7 +2960,7 @@ test("16. buildCompactMorningNews strips sources/importance while keeping 值得
     assert.ok(!compact.includes("确信度"));
     assert.ok(!compact.includes("https://"));
     assert.ok(!compact.includes("**"));
-    assert.ok([...compact].length <= 650, `Expected <=650 chars ultra-compact brief, got ${[...compact].length}`);
+    assert.ok([...compact].length <= 1350, `Expected <=1350 chars single-bubble brief, got ${[...compact].length}`);
 
     fs.mkdirSync(path.join(tmp, "config", "persona"), { recursive: true });
     const origToml = fs.readFileSync(path.join(PROJECT_ROOT, "config", "config.example.toml"), "utf8");

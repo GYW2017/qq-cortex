@@ -2716,8 +2716,8 @@ export class QqMcpService {
     let compactBody = "";
     if (fs.existsSync(briefPath)) {
       const cached = fs.readFileSync(briefPath, "utf8").trim();
-      // 若磁盘残留旧版 >720 字长摘要，自动丢弃并按新版 500~650 字极简规则重新生成
-      if (cached && [...cached].length <= 720) {
+      // 若磁盘缓存摘要在单气泡简略早报预算 (<=1450字) 内则直接复用，超长旧版自动实时重建
+      if (cached && [...cached].length <= 1450) {
         compactBody = cached;
       }
     }

@@ -275,6 +275,9 @@ function extractPlainTextFromSegments(message: unknown, rawFallback = ""): strin
   return String(rawFallback ?? "").trim();
 }
 
+const BRIEF_SUBBULLET_RE =
+  /^\s*[-*•]\s*(?:\*\*)?(?:简讯|快讯|单行简讯)(?:\*\*)?\s*[：:]\s*(.+)$/;
+
 const META_SUBBULLET_RE =
   /^\s*[-*•]\s*(?:\*\*)?(?:为什么重要|重要性|意义|影响|来源|参考来源|信息来源|时间|发布时间|确信度|可信度)(?:\*\*)?\s*[：:]/;
 
@@ -303,7 +306,7 @@ function cleanInlineNewsItemText(text: string): string {
 
 export interface ParsedMorningSection {
   title: string;
-  items: Array<{ headline: string; detail: string; fullClean: string }>;
+  items: Array<{ headline: string; detail: string; fullClean: string; brief?: string }>;
 }
 
 const BRIEF_DISTILL_SCHEMA: Record<string, unknown> = {
@@ -535,53 +538,71 @@ function splitRawBulletHeadlineAndDetail(rawBulletBody: string): { headline: str
   return { headline: cleaned, detail: "" };
 }
 
-function condenseHeadlineAndDetail(headline: string, detail: string, maxChars = 35): string {
+function finalizeBriefSentence(text: string, maxChars = 92): string {
+  let clean = cleanInlineNewsItemText(text).replace(/[；;，,\s]+$/, "").trim();
+  if (!clean) return "";
+  if ([...clean].length > maxChars) {
+    clean = `${[...clean].slice(0, maxChars - 1).join("").replace(/[；;，,、\s]+$/, "")}…`;
+  }
+  return /[。！？!?…]$/.test(clean) ? clean : `${clean}。`;
+}
+
+function condenseHeadlineAndDetail(headline: string, detail: string, maxChars = 68): string {
   const h = headline.replace(/[。；;，,\s]+$/, "").trim();
   const hLen = [...h].length;
-  // Grok 原生加粗标题本身就是完整凝练的一句话（通常 15~46 字），绝不在标题半截硬切省略号
-  if (!detail || hLen >= 23) {
-    return hLen > 56 ? `${[...h].slice(0, 55).join("")}…` : `${h}。`;
+  // 当无原生 `- 简讯：` 走历史兜底且标题本身已是完整长句 (>=21字) 时，直接保留原完整标题句，不拼尾句
+  if (!detail || hLen >= 21) {
+    return finalizeBriefSentence(h, Math.max(maxChars, 76));
   }
 
-  // 仅当标题较短（<=22字，如“OpenAI 数学证明的同行复核”）时，从 detail 挑选一条高信息量短分句补足看点
+  // 仅从正文首句开头提取完整语义（绝不跳过首句主语去后面按逗号乱抠孤立残句）
+  const firstSentence = (detail.split(/[。！？!?]+/)[0] ?? "")
+    .replace(/[；;，,\s]+$/, "")
+    .trim();
+  if (!firstSentence) {
+    return finalizeBriefSentence(h, Math.max(maxChars, 76));
+  }
+
   const hNorm = h.toLowerCase().replace(/[\s\p{P}]+/gu, "");
-  const clauses = detail
-    .split(/[。！？；;]+/)
-    .flatMap((sent) => sent.split(/[，,]/))
-    .map((c) =>
-      c
-        .replace(/^(?:据报道|官方称|据称|指出|表示|此外|同时|其中|目前|此前已对|此前|截至[^，。]*)/, "")
-        .replace(/^(?:(?:[A-Za-z]+\s*|[\u4e00-\u9fa5]{2,8})(?:另报|报道称|报道|发现|表示|指出|宣布)\s*)/, "")
-        .trim(),
-    )
-    .filter((c) => {
-      const len = [...c].length;
-      if (len < 5) return false;
-      // 跳过纯日期时间分句与悬空引述残句（如“12月13日晚（当地时间）”“14日夜间至15日...”“伊朗革命卫队称”）
-      if (/^(?:\d{4}年)?\d{1,2}月\d{1,2}日/.test(c) || /^\d{1,2}日(?:夜间|凌晨|早晨|上午|下午|晚)/.test(c)) {
-        return false;
-      }
-      if (/(?:称|表示|指出|认为|透露|宣布)$/.test(c)) return false;
-      return true;
-    });
-
-  for (const cl of clauses) {
-    const clNorm = cl.toLowerCase().replace(/[\s\p{P}]+/gu, "");
-    if (!clNorm || hNorm.includes(clNorm)) continue;
-    let overlap = 0;
-    for (const ch of clNorm) {
-      if (hNorm.includes(ch)) overlap += 1;
+  const computeOverlap = (cand: string): number => {
+    const cNorm = cand.toLowerCase().replace(/[\s\p{P}]+/gu, "");
+    if (!cNorm) return 1;
+    if (hNorm.includes(cNorm)) return 1;
+    let hit = 0;
+    for (const ch of cNorm) {
+      if (hNorm.includes(ch)) hit += 1;
     }
-    if (overlap / clNorm.length > 0.6) continue;
+    return hit / cNorm.length;
+  };
 
-    const clClean = cl.startsWith(h.slice(0, 3)) && h.length >= 6 ? cl.slice(3).trim() : cl;
-    const candidate = `${h}，${clClean || cl}`;
-    if ([...candidate].length <= Math.max(maxChars + 4, 38)) {
-      return `${candidate.replace(/[。；;，,\s]+$/, "")}。`;
+  // 1. 首选：若「标题：首句完整句」总长在预算内且首句不是标题同义复读，整句保留不截碎
+  const fullCombined = `${h}：${firstSentence}`;
+  if ([...fullCombined].length <= maxChars && computeOverlap(firstSentence) <= 0.65) {
+    return finalizeBriefSentence(fullCombined, maxChars + 6);
+  }
+
+  // 2. 次选：当标题本身只是短议题名（<=20字，如「值得继续看」议题短语）但首句较长时，仅从首句开头顺序取前 1~2 个主谓完整的分句
+  if (hLen <= 20) {
+    const clauses = firstSentence
+      .split(/[；;，,]+/)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    let prefix = "";
+    for (const cl of clauses) {
+      const next = prefix ? `${prefix}，${cl}` : cl;
+      const candidate = `${h}：${next}`;
+      if ([...candidate].length > maxChars) break;
+      prefix = next;
+    }
+    if (prefix && [...prefix].length >= 8 && !/(?:称|表示|指出|认为|透露|宣布)$/.test(prefix)) {
+      const candidate = `${h}：${prefix}`;
+      if (computeOverlap(prefix) <= 0.65) {
+        return finalizeBriefSentence(candidate, maxChars + 6);
+      }
     }
   }
 
-  return `${h}。`;
+  return finalizeBriefSentence(h, Math.max(maxChars, 76));
 }
 
 export function parseMorningNewsSections(rawDigest: string): {
@@ -594,7 +615,7 @@ export function parseMorningNewsSections(rawDigest: string): {
   const lines = src.split(/\r?\n/);
   let headerTitle = "";
   let currentTitle = "";
-  let currentItems: Array<{ headline: string; detail: string; fullClean: string }> = [];
+  let currentItems: Array<{ headline: string; detail: string; fullClean: string; brief?: string }> = [];
   const sections: ParsedMorningSection[] = [];
 
   const flush = () => {
@@ -616,6 +637,17 @@ export function parseMorningNewsSections(rawDigest: string): {
       trimmed.startsWith("## 早八点《每日热讯》") ||
       /^说明\s*[：:]/.test(trimmed)
     ) {
+      continue;
+    }
+
+    const briefSubMatch = BRIEF_SUBBULLET_RE.exec(rawLine);
+    if (briefSubMatch) {
+      if (currentItems.length > 0) {
+        const cleanBrief = finalizeBriefSentence(briefSubMatch[1]!, 96);
+        if (cleanBrief) {
+          currentItems[currentItems.length - 1]!.brief = cleanBrief;
+        }
+      }
       continue;
     }
 
@@ -685,9 +717,9 @@ export function renderMorningBriefSections(
 }
 
 /**
- * 将 Grok 早 8 点完整《每日热讯》确定性浓缩为 500～650 字的群聊单屏极简版（零漏条兜底）：
- * - 去掉「说明：」「为什么重要」「来源」「时间」「确信度」及裸 URL；
- * - 保留「今日要闻」「AI 专题」「值得继续看」全部条目，每条浓缩为 ~30 字单行一句话快讯。
+ * 将 Grok 早 8 点完整《每日热讯》提取/浓缩为 850～1,150 字左右的单气泡简略版（零漏条）：
+ * - 优先直接采用 Grok 原生撰写的每条 `- 简讯：`（45～70 字自然通顺成品短讯，零二次切句语病）；
+ * - 若历史归档或外部源未带 `- 简讯：`，回退为无损首句提取（绝不按逗号乱拼残句），并剥离「为什么重要」「来源」「时间」「确信度」及裸 URL。
  */
 export function buildCompactMorningNews(rawDigest: string): string {
   const { headerTitle, sections } = parseMorningNewsSections(rawDigest);
@@ -696,23 +728,27 @@ export function buildCompactMorningNews(rawDigest: string): string {
     if (!src) return "";
     return src
       .split(/\r?\n/)
-      .filter((l) => !META_SUBBULLET_RE.test(l) && !/^说明\s*[：:]/.test(l.trim()))
+      .filter((l) => !META_SUBBULLET_RE.test(l) && !BRIEF_SUBBULLET_RE.test(l) && !/^说明\s*[：:]/.test(l.trim()))
       .map((l) => cleanInlineNewsItemText(l))
       .filter(Boolean)
       .join("\n")
-      .slice(0, 650)
+      .slice(0, 1200)
       .trim();
   }
 
   const totalItems = sections.reduce((acc, s) => acc + s.items.length, 0);
-  // 根据当日总条数动态分配每条字数预算，确保整篇稳定落在 ~500~650 字内
-  const perItemBudget = Math.max(24, Math.min(38, Math.floor(540 / Math.max(1, totalItems))));
+  // 无原生 `- 简讯：` 时的兜底单条字数预算（整篇单气泡约 850~1,150 字）
+  const perItemBudget = Math.max(48, Math.min(72, Math.floor(1020 / Math.max(1, totalItems))));
 
   return renderMorningBriefSections(
     headerTitle,
     sections.map((sec) => ({
       title: sec.title,
-      bullets: sec.items.map((it) => condenseHeadlineAndDetail(it.headline, it.detail, perItemBudget)),
+      bullets: sec.items.map((it) =>
+        it.brief && [...it.brief].length >= 16
+          ? it.brief
+          : condenseHeadlineAndDetail(it.headline, it.detail, perItemBudget),
+      ),
     })),
   );
 }
@@ -1016,7 +1052,7 @@ export class GrokFeedSync {
     const inTotalItems = sections.reduce((acc, s) => acc + s.items.length, 0);
     if (inTotalItems === 0) return null;
 
-    const perItemTarget = Math.max(20, Math.min(30, Math.floor(460 / inTotalItems)));
+    const perItemTarget = Math.max(45, Math.min(68, Math.floor(960 / inTotalItems)));
     const sourceText = sections
       .map(
         (sec) =>
@@ -1026,12 +1062,12 @@ export class GrokFeedSync {
       .join("\n\n");
 
     const prompt = [
-      "你是早报极简浓缩器。请把下方早报的每一个板块、每一条新闻逐一浓缩成单行一句话快讯。",
+      "你是早报简讯浓缩器。请把下方早报的每一个板块、每一条新闻逐一浓缩成单条通顺简讯。",
       "硬性要求：",
       `1. 必须保留所有板块（如 今日要闻、AI 专题、值得继续看）及板块内的全部 ${inTotalItems} 条新闻，按原顺序一一对应，严禁遗漏或合并任何一条。`,
-      `2. 每条浓缩为 1 句干净通顺、高信息密度的大白话陈述句（不要写“标题：正文”双段冒号结构，直接融合成一句话，每条严格控制在 ${perItemTarget - 3}～${perItemTarget + 3} 字左右，以句号结尾）。`,
+      `2. 每条浓缩为 1~2 句干净通顺、主谓完整的大白话陈述句（统一用阿拉伯数字，每条控制在 ${perItemTarget - 8}～${perItemTarget + 8} 字左右，以句号结尾）。`,
       "3. 保留最核心的主体、关键动作与核心数字，不带网址、不带“据某某媒体报道”、不带确信度或重要性点评，绝不编造原稿没有的事实。",
-      "4. 整篇最终总字数须严格控制在 500～650 字之间。",
+      "4. 整篇最终总字数控制在 850～1150 字之间。",
       "",
       "【待浓缩早报原稿】",
       sourceText,
@@ -1064,7 +1100,7 @@ export class GrokFeedSync {
 
       const rendered = renderMorningBriefSections(headerTitle, normalized);
       const charLen = [...rendered].length;
-      if (!rendered || charLen > 780 || /https?:\/\//i.test(rendered)) {
+      if (!rendered || charLen > 1450 || /https?:\/\//i.test(rendered)) {
         return null;
       }
       return rendered;
@@ -1301,7 +1337,7 @@ export class GrokFeedSync {
     if (!briefNeedsRefresh) {
       try {
         const existingLen = [...fs.readFileSync(todayBriefPath, "utf8").trim()].length;
-        if (existingLen === 0 || existingLen > 720) {
+        if (existingLen === 0 || existingLen > 1450) {
           briefNeedsRefresh = true;
         }
       } catch {
@@ -1450,7 +1486,7 @@ export class GrokFeedSync {
       const alreadyDistilledSameHash =
         this.state.lastBriefDigestHash === digestHash &&
         fs.existsSync(targetDayBrief) &&
-        [...fs.readFileSync(targetDayBrief, "utf8").trim()].length <= 720;
+        [...fs.readFileSync(targetDayBrief, "utf8").trim()].length <= 1450;
 
       if (!alreadyDistilledSameHash) {
         writeBriefPair(compactText);
