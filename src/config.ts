@@ -70,6 +70,8 @@ export const ConfigSchema = z.object({
     recover_5h_threshold: z.number().min(0).max(1),
     emergency_5h_threshold: z.number().min(0).max(1),
     session_pool_max_warm: z.number().int().min(1).max(8),
+    warm_worker_idle_ttl_sec: z.number().int().min(0).max(3600).default(240),
+    warm_reuse_first_step_timeout_ms: z.number().int().min(0).max(120000).default(25000),
     turn_timeout_ms: z.number().int().min(10000),
     browser_turn_timeout_ms: z.number().int().min(15000),
     quota_poll_interval_sec: z.number().int().min(60),

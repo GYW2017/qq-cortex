@@ -16,6 +16,7 @@ interface PendingTurnResolver {
   turnAuth: ActiveTurnAuth;
   startedMs: number;
   lastActivityMs: number;
+  firstActivityReceived: boolean;
   monologueChunks: string[];
   lastStepContextTokens: number;
   observedConversationId: string;
@@ -33,6 +34,7 @@ interface WarmWorker {
   rl: BoundedJsonlHandle;
   busy: boolean;
   lastUsedMs: number;
+  turnsCompleted: number;
   initDone: boolean;
   pendingTurn: PendingTurnResolver | null;
   recycleAfterTurn: boolean;
@@ -177,6 +179,8 @@ export class AgySessionPool implements AgentDriver {
   private readonly workers = new Map<string, WarmWorker>();
   private readonly activeTurnsByProcGen = new Map<string, ActiveTurnAuth>();
   private readonly scopeLocks = new Map<string, Promise<void>>();
+  private readonly idleReaperTimer: NodeJS.Timeout;
+  private readonly spawnFn: typeof spawn;
   private quotaStatus: QuotaStatus | null = null;
   private activeModelMode: "normal" | "stepdown" | "emergency" = "normal";
   private closed = false;
@@ -189,6 +193,8 @@ export class AgySessionPool implements AgentDriver {
     ipcPort: number;
     ipcSecret: string;
     ipcSecretRegistry?: IpcProcessSecretRegistry;
+    idleReaperIntervalMs?: number;
+    spawnFn?: typeof spawn;
   }) {
     this.configMgr = opts.configMgr;
     this.db = opts.db;
@@ -196,9 +202,15 @@ export class AgySessionPool implements AgentDriver {
     this.ipcPort = opts.ipcPort;
     this.ipcSecret = opts.ipcSecret;
     this.ipcSecretRegistry = opts.ipcSecretRegistry;
+    this.spawnFn = opts.spawnFn ?? spawn;
     this.quotaStatePath = path.join(path.resolve(opts.stateDir), "quota_state.json");
     fs.mkdirSync(path.dirname(this.quotaStatePath), { recursive: true });
     this.ensureSleepDistillerAgentProfile();
+    const reaperMs = Math.max(25, opts.idleReaperIntervalMs ?? 30_000);
+    this.idleReaperTimer = setInterval(() => {
+      this.reapExpiredIdleWorkers();
+    }, reaperMs);
+    this.idleReaperTimer.unref();
   }
 
   private ensureSleepDistillerAgentProfile(): void {
@@ -234,10 +246,31 @@ export class AgySessionPool implements AgentDriver {
     if (!procGen) return;
     for (const w of this.workers.values()) {
       if (w.procGen === procGen && w.pendingTurn) {
+        w.pendingTurn.firstActivityReceived = true;
         w.pendingTurn.lastActivityMs = Date.now();
         return;
       }
     }
+  }
+
+  getWarmWorkerCount(): number {
+    return this.workers.size;
+  }
+
+  /** 主动清理闲置时间达到 warm_worker_idle_ttl_sec 的空闲温热子进程，避免长闲置连接半开假死 */
+  reapExpiredIdleWorkers(nowMs = Date.now()): number {
+    if (this.closed) return 0;
+    const ttlSec = this.configMgr.snapshot.config.models.warm_worker_idle_ttl_sec ?? 240;
+    if (ttlSec <= 0) return 0;
+    const ttlMs = ttlSec * 1000;
+    let reaped = 0;
+    for (const w of [...this.workers.values()]) {
+      if (!w.busy && !w.pendingTurn && nowMs - w.lastUsedMs >= ttlMs) {
+        this.destroyWorker(w, "warm_idle_ttl_reap");
+        reaped += 1;
+      }
+    }
+    return reaped;
   }
 
   /** 供 Daemon IPC (PreToolUse & MCP) 通过不可伪造的 procGen + scopeKey 查询当前有效轮次授权 */
@@ -308,7 +341,10 @@ export class AgySessionPool implements AgentDriver {
   }
 
   private destroyWorker(worker: WarmWorker, _reason: string): void {
-    this.workers.delete(worker.scopeKey);
+    if (this.workers.get(worker.scopeKey) === worker) {
+      this.workers.delete(worker.scopeKey);
+    }
+    this.ipcSecretRegistry?.revoke(worker.procGen);
     try {
       worker.rl.close();
       worker.child.stdin.end();
@@ -352,7 +388,7 @@ export class AgySessionPool implements AgentDriver {
       args.push("--conversation", resumeConvId);
     }
 
-    const child = spawn(cfg.models.agy_bin, args, {
+    const child = this.spawnFn(cfg.models.agy_bin, args, {
       cwd: this.agentHomeDir,
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -374,6 +410,7 @@ export class AgySessionPool implements AgentDriver {
       },
       onOversized: () => {
         if (worker?.pendingTurn) {
+          worker.pendingTurn.firstActivityReceived = true;
           worker.pendingTurn.lastActivityMs = Date.now();
         }
         console.warn(`[AgySessionPool] Skipped oversized stdout JSONL frame (>4MiB) on ${scopeKey}`);
@@ -389,6 +426,7 @@ export class AgySessionPool implements AgentDriver {
       rl,
       busy: false,
       lastUsedMs: Date.now(),
+      turnsCompleted: 0,
       initDone: false,
       pendingTurn: null,
       recycleAfterTurn: false,
@@ -472,6 +510,7 @@ export class AgySessionPool implements AgentDriver {
     if (!pending) return;
 
     if (eventType === "step_update") {
+      pending.firstActivityReceived = true;
       pending.lastActivityMs = Date.now();
       const su = (evt.step_update ?? {}) as Record<string, unknown>;
       const cid = String(su.conversation_id ?? "");
@@ -498,6 +537,8 @@ export class AgySessionPool implements AgentDriver {
     }
 
     if (eventType === "result") {
+      pending.firstActivityReceived = true;
+      worker.turnsCompleted += 1;
       const resObj = (evt.result ?? {}) as Record<string, unknown>;
       const cid = String(resObj.conversation_id ?? pending.observedConversationId ?? worker.conversationId);
       if (cid) {
@@ -578,6 +619,7 @@ export class AgySessionPool implements AgentDriver {
       throw new Error("AgySessionPool is shut down.");
     }
     return this.withScopeLock(scopeKey, async () => {
+      const outerStartedMs = Date.now();
       const snap = this.configMgr.snapshot;
       const saved = this.db.getScopeSession(scopeKey);
 
@@ -588,132 +630,213 @@ export class AgySessionPool implements AgentDriver {
         this.db.clearScopeConversation(scopeKey);
       }
 
-      let worker = this.workers.get(scopeKey);
+      const idleTtlSec = snap.config.models.warm_worker_idle_ttl_sec ?? 240;
+      const idleTtlMs = idleTtlSec > 0 ? idleTtlSec * 1000 : 0;
+
+      let existing = this.workers.get(scopeKey);
       if (
-        worker &&
-        (worker.busy ||
-          worker.modelId !== this.targetChatModel ||
-          worker.personaHash !== snap.personaHash ||
-          (resumeConvId === "" && worker.conversationId !== ""))
+        existing &&
+        (existing.busy ||
+          existing.modelId !== this.targetChatModel ||
+          existing.personaHash !== snap.personaHash ||
+          (resumeConvId === "" && existing.conversationId !== "") ||
+          (idleTtlMs > 0 && Date.now() - existing.lastUsedMs >= idleTtlMs))
       ) {
-        this.destroyWorker(worker, "stale_worker_before_turn");
-        worker = undefined;
-      }
-
-      if (!worker) {
-        worker = this.spawnWarmWorker(scopeKey, resumeConvId);
-      }
-
-      turnAuth.procGen = worker.procGen;
-      turnAuth.conversationId = worker.conversationId;
-      turnAuth.cancelled = false;
-      this.activeTurnsByProcGen.set(worker.procGen, turnAuth);
-
-      worker.busy = true;
-      worker.lastUsedMs = Date.now();
-
-      return new Promise<TurnExecutionResult>((resolve) => {
-        const startedMs = Date.now();
-        const pending: PendingTurnResolver = {
-          turnAuth,
-          startedMs,
-          lastActivityMs: startedMs,
-          monologueChunks: [],
-          lastStepContextTokens: 0,
-          observedConversationId: worker!.conversationId,
-          resolve,
-          watchdogTimer: null,
-        };
-
-        // 双层滑动活跃看门狗：
-        // - 单步卡死空闲上限 = turn_timeout_ms (默认 90s；用过浏览器子代理则为 browser_turn_timeout_ms = 120s)
-        // - 持续有工具/思考进展时自动滑动续期，整轮总上限放宽至 max(240s, idleLimit * 2.5)，避免干重活到第 90s 临门一脚被冤杀
-        const scheduleWatchdogCheck = (delayMs: number) => {
-          pending.watchdogTimer = setTimeout(() => {
-            if (worker!.pendingTurn !== pending) return;
-            const now = Date.now();
-            const idleLimitMs = turnAuth.usedBrowserSubagent
-              ? snap.config.models.browser_turn_timeout_ms
-              : snap.config.models.turn_timeout_ms;
-            const hardTotalLimitMs = Math.max(240_000, Math.round(idleLimitMs * 2.5));
-            const idleElapsed = now - pending.lastActivityMs;
-            const totalElapsed = now - startedMs;
-
-            if (idleElapsed < idleLimitMs && totalElapsed < hardTotalLimitMs) {
-              const nextCheckMs = Math.max(
-                1000,
-                Math.min(idleLimitMs - idleElapsed, hardTotalLimitMs - totalElapsed),
-              );
-              scheduleWatchdogCheck(nextCheckMs);
-              return;
-            }
-
-            worker!.pendingTurn = null;
-            worker!.busy = false;
-            turnAuth.cancelled = true;
-            this.activeTurnsByProcGen.delete(worker!.procGen);
-            this.workers.delete(scopeKey);
-            killProcessTreeWindows(worker!.child.pid);
-            resolve({
-              conversationId: pending.observedConversationId || worker!.conversationId,
-              monologueText: pending.monologueChunks.join("").trim(),
-              lastStepContextTokens: pending.lastStepContextTokens,
-              cumulativeInputTokens: 0,
-              durationMs: totalElapsed,
-              timedOut: true,
-              error: `Turn watchdog timeout (idle=${idleElapsed}ms, total=${totalElapsed}ms)`,
-            });
-          }, delayMs);
-        };
-
-        scheduleWatchdogCheck(snap.config.models.turn_timeout_ms);
-        worker!.pendingTurn = pending;
-
-        const payload = JSON.stringify({
-          event: "user",
-          message: { content: promptText },
-        });
-        try {
-          if (worker!.child.stdin.destroyed || worker!.child.exitCode !== null) {
-            throw new Error("agy worker stdin already closed");
-          }
-          worker!.child.stdin.write(payload + "\n", "utf8", (writeErr) => {
-            if (writeErr && worker!.pendingTurn === pending) {
-              worker!.pendingTurn = null;
-              turnAuth.cancelled = true;
-              this.activeTurnsByProcGen.delete(worker!.procGen);
-              if (pending.watchdogTimer) clearTimeout(pending.watchdogTimer);
-              this.workers.delete(scopeKey);
-              killProcessTreeWindows(worker!.child.pid);
-              resolve({
-                conversationId: pending.observedConversationId || worker!.conversationId,
-                monologueText: pending.monologueChunks.join("").trim(),
-                lastStepContextTokens: pending.lastStepContextTokens,
-                cumulativeInputTokens: 0,
-                durationMs: Date.now() - pending.startedMs,
-                timedOut: false,
-                error: `agy worker exited unexpectedly (stdin write failed: ${writeErr.message})`,
-              });
-            }
-          });
-        } catch (writeErr) {
-          worker!.pendingTurn = null;
-          turnAuth.cancelled = true;
-          this.activeTurnsByProcGen.delete(worker!.procGen);
-          if (pending.watchdogTimer) clearTimeout(pending.watchdogTimer);
-          this.workers.delete(scopeKey);
-          killProcessTreeWindows(worker!.child.pid);
-          resolve({
-            conversationId: pending.observedConversationId || worker!.conversationId,
-            monologueText: pending.monologueChunks.join("").trim(),
-            lastStepContextTokens: pending.lastStepContextTokens,
-            cumulativeInputTokens: 0,
-            durationMs: Date.now() - pending.startedMs,
-            timedOut: false,
-            error: `agy worker exited unexpectedly (stdin write exception: ${writeErr instanceof Error ? writeErr.message : String(writeErr)})`,
-          });
+        if (existing.conversationId && resumeConvId) {
+          resumeConvId = existing.conversationId;
         }
-      });
+        this.destroyWorker(existing, "stale_or_idle_expired_before_turn");
+        existing = undefined;
+      }
+
+      const runAttempt = (
+        allowWarmReuse: boolean,
+      ): Promise<{ retryWithFreshWorker: true } | { result: TurnExecutionResult }> => {
+        if (!allowWarmReuse) {
+          const stale = this.workers.get(scopeKey);
+          if (stale) {
+            this.destroyWorker(stale, "respawn_fresh_worker");
+          }
+        }
+        let worker = allowWarmReuse ? this.workers.get(scopeKey) : undefined;
+        const isReusedWorker = worker !== undefined;
+        if (!worker) {
+          worker = this.spawnWarmWorker(scopeKey, resumeConvId);
+        }
+
+        const activeWorker = worker;
+        turnAuth.procGen = activeWorker.procGen;
+        turnAuth.conversationId = activeWorker.conversationId;
+        turnAuth.cancelled = false;
+        this.activeTurnsByProcGen.set(activeWorker.procGen, turnAuth);
+
+        activeWorker.busy = true;
+        activeWorker.lastUsedMs = Date.now();
+
+        const rawFirstStepMs = snap.config.models.warm_reuse_first_step_timeout_ms ?? 25_000;
+        const baseIdleLimitMs = snap.config.models.turn_timeout_ms;
+        const reuseFirstStepMs =
+          isReusedWorker && rawFirstStepMs > 0
+            ? Math.min(rawFirstStepMs, baseIdleLimitMs)
+            : 0;
+
+        return new Promise<{ retryWithFreshWorker: true } | { result: TurnExecutionResult }>(
+          (resolveAttempt) => {
+            const startedMs = Date.now();
+            const pending: PendingTurnResolver = {
+              turnAuth,
+              startedMs,
+              lastActivityMs: startedMs,
+              firstActivityReceived: false,
+              monologueChunks: [],
+              lastStepContextTokens: 0,
+              observedConversationId: activeWorker.conversationId,
+              resolve: (res) => resolveAttempt({ result: res }),
+              watchdogTimer: null,
+            };
+
+            const hasTurnSideEffects = () =>
+              turnAuth.actionStarted ||
+              turnAuth.outboundChars > 0 ||
+              turnAuth.outboundBubbles > 0 ||
+              turnAuth.webSearchCount > 0 ||
+              turnAuth.usedBrowserSubagent;
+
+            // 双层滑动活跃看门狗 + 复用旧热进程首步快超时自愈：
+            // - 复用旧热进程且尚未收到首条事件/工具动作时，若超过 warm_reuse_first_step_timeout_ms (默认 25s)，立即掐掉半开假死旧进程并透明拉起新进程续接
+            // - 单步卡死空闲上限 = turn_timeout_ms (默认 90s；用过浏览器子代理则为 browser_turn_timeout_ms = 120s)
+            // - 持续有工具/思考进展时自动滑动续期，整轮总上限放宽至 max(240s, idleLimit * 2.5)
+            const scheduleWatchdogCheck = (delayMs: number) => {
+              pending.watchdogTimer = setTimeout(() => {
+                if (activeWorker.pendingTurn !== pending) return;
+                const now = Date.now();
+                const idleLimitMs = turnAuth.usedBrowserSubagent
+                  ? snap.config.models.browser_turn_timeout_ms
+                  : snap.config.models.turn_timeout_ms;
+                const sideEffects = hasTurnSideEffects();
+                const usingFastFirstStepGuard =
+                  reuseFirstStepMs > 0 && !pending.firstActivityReceived && !sideEffects;
+                const currentIdleLimitMs = usingFastFirstStepGuard ? reuseFirstStepMs : idleLimitMs;
+                const hardTotalLimitMs = Math.max(240_000, Math.round(idleLimitMs * 2.5));
+                const idleElapsed = now - pending.lastActivityMs;
+                const totalElapsed = now - startedMs;
+
+                if (idleElapsed < currentIdleLimitMs && totalElapsed < hardTotalLimitMs) {
+                  const nextCheckMs = Math.max(
+                    50,
+                    Math.min(currentIdleLimitMs - idleElapsed, hardTotalLimitMs - totalElapsed),
+                  );
+                  scheduleWatchdogCheck(nextCheckMs);
+                  return;
+                }
+
+                activeWorker.pendingTurn = null;
+                activeWorker.busy = false;
+                this.activeTurnsByProcGen.delete(activeWorker.procGen);
+                const latestConvId = pending.observedConversationId || activeWorker.conversationId;
+                if (latestConvId && resumeConvId) {
+                  resumeConvId = latestConvId;
+                }
+                this.destroyWorker(
+                  activeWorker,
+                  usingFastFirstStepGuard ? "warm_reuse_first_step_timeout" : "turn_watchdog_timeout",
+                );
+                killProcessTreeWindows(activeWorker.child.pid);
+
+                if (usingFastFirstStepGuard && !this.closed && !turnAuth.cancelled) {
+                  console.warn(
+                    `[AgySessionPool] Reused warm worker ${activeWorker.procGen} on ${scopeKey} stalled (${totalElapsed}ms with 0 events); respawning fresh worker.`,
+                  );
+                  resolveAttempt({ retryWithFreshWorker: true });
+                  return;
+                }
+
+                turnAuth.cancelled = true;
+                resolveAttempt({
+                  result: {
+                    conversationId: latestConvId,
+                    monologueText: pending.monologueChunks.join("").trim(),
+                    lastStepContextTokens: pending.lastStepContextTokens,
+                    cumulativeInputTokens: 0,
+                    durationMs: totalElapsed,
+                    timedOut: true,
+                    error: `Turn watchdog timeout (idle=${idleElapsed}ms, total=${totalElapsed}ms)`,
+                  },
+                });
+              }, delayMs);
+            };
+
+            scheduleWatchdogCheck(reuseFirstStepMs > 0 ? reuseFirstStepMs : baseIdleLimitMs);
+            activeWorker.pendingTurn = pending;
+
+            const payload = JSON.stringify({
+              event: "user",
+              message: { content: promptText },
+            });
+            const handleWriteFailure = (reason: string) => {
+              if (activeWorker.pendingTurn !== pending) return;
+              activeWorker.pendingTurn = null;
+              activeWorker.busy = false;
+              this.activeTurnsByProcGen.delete(activeWorker.procGen);
+              if (pending.watchdogTimer) clearTimeout(pending.watchdogTimer);
+              this.destroyWorker(activeWorker, "stdin_write_failed");
+              killProcessTreeWindows(activeWorker.child.pid);
+
+              if (
+                isReusedWorker &&
+                !pending.firstActivityReceived &&
+                !hasTurnSideEffects() &&
+                !this.closed &&
+                !turnAuth.cancelled
+              ) {
+                resolveAttempt({ retryWithFreshWorker: true });
+                return;
+              }
+
+              turnAuth.cancelled = true;
+              resolveAttempt({
+                result: {
+                  conversationId: pending.observedConversationId || activeWorker.conversationId,
+                  monologueText: pending.monologueChunks.join("").trim(),
+                  lastStepContextTokens: pending.lastStepContextTokens,
+                  cumulativeInputTokens: 0,
+                  durationMs: Date.now() - pending.startedMs,
+                  timedOut: false,
+                  error: `agy worker exited unexpectedly (${reason})`,
+                },
+              });
+            };
+
+            try {
+              if (activeWorker.child.stdin.destroyed || activeWorker.child.exitCode !== null) {
+                throw new Error("agy worker stdin already closed");
+              }
+              activeWorker.child.stdin.write(payload + "\n", "utf8", (writeErr) => {
+                if (writeErr) {
+                  handleWriteFailure(`stdin write failed: ${writeErr.message}`);
+                }
+              });
+            } catch (writeErr) {
+              handleWriteFailure(
+                `stdin write exception: ${writeErr instanceof Error ? writeErr.message : String(writeErr)}`,
+              );
+            }
+          },
+        );
+      };
+
+      const first = await runAttempt(true);
+      if ("result" in first) {
+        return first.result;
+      }
+      const second = await runAttempt(false);
+      if ("result" in second) {
+        return {
+          ...second.result,
+          durationMs: Math.max(second.result.durationMs, Date.now() - outerStartedMs),
+        };
+      }
+      throw new Error("Unexpected fresh worker retry state");
     });
   }
 
@@ -749,7 +872,7 @@ export class AgySessionPool implements AgentDriver {
     return new Promise<T>((resolve, reject) => {
       const oneShotProcGen = `sdpg_${crypto.randomBytes(8).toString("hex")}`;
       const oneShotSecret = crypto.randomBytes(32).toString("hex");
-      const child = spawn(cfg.models.agy_bin, args, {
+      const child = this.spawnFn(cfg.models.agy_bin, args, {
         cwd: this.agentHomeDir,
         windowsHide: true,
         detached: process.platform !== "win32",
@@ -1105,6 +1228,7 @@ export class AgySessionPool implements AgentDriver {
 
   async shutdown(): Promise<void> {
     this.closed = true;
+    clearInterval(this.idleReaperTimer);
     for (const turn of this.activeTurnsByProcGen.values()) {
       turn.cancelled = true;
     }

@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.3] - 2026-12-30
+
+### Improved & Hardened
+- **Warm `agy` Worker Idle TTL Reaping & Fast First-Step Zombie Self-Healing (`src/drivers/agy-session-pool.ts` / `src/config.ts`)**:
+  - Added proactive background reaping and pre-turn idle expiration for warm `agy` subprocesses (`models.warm_worker_idle_ttl_sec = 240`, `0` to disable): idle workers exceeding 4 minutes are cleanly recycled (immediately revoking their per-process IPC bearer token) and seamlessly resumed via `--conversation <id>` on the next wake, preventing half-open upstream stream stalls after long idle periods.
+  - Added a fast first-step responsiveness guard when reusing an existing warm worker (`models.warm_reuse_first_step_timeout_ms = 25000`, `0` to disable): if a reused warm subprocess emits zero `step_update` / tool events within 25 seconds with zero side effects and no cancellation, `AgySessionPool` immediately terminates the unresponsive process and transparently respawns a fresh worker resuming the same conversation instead of waiting out the full 90-second `turn_timeout_ms` watchdog.
+
 ## [2.18.2] - 2026-12-30
 
 ### Added
