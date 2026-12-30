@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.16.8] - 2026-12-30
+
+### Improved
+- **Fast `3m / 10m` Adaptive Quota-Reset Polling Cadence & CLI Fallback Throttle (`src/config.ts` / `src/scheduler/grok-feed-sync.ts` / `src/drivers/grok-search.ts` / WebUI)**:
+  - Lowered minimum configurable quota-reset polling intervals across config validation, runtime scheduler clamping, and WebUI form controls to `2` minutes, and updated default adaptive cadence to every `3` minutes during the `05:00-10:30` Beijing Time peak window and every `10` minutes during off-peak hours (matching upstream `5`-minute radar refresh cycles while keeping idle overhead under `100 KB` per check).
+  - Added an independent `10`-minute minimum spacing guard around the secondary Grok CLI fallback engine so rapid `3`-minute peak polling cannot trigger CLI HTTP `429` rate limits even if both radar endpoints experience a temporary outage.
+
 ## [2.16.7] - 2026-12-30
 
 ### Improved & Hardened

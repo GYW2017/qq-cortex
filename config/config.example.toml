@@ -130,10 +130,10 @@ local_brief_fallback_enabled = true
 local_brief_fallback_time = "08:00"
 # 双引擎实时巡检反重力 (@_mohansolo/@antigravity) 与 GPT/Codex (@thsottiaux) 一手额度重置动态（HTTPS 结构化雷达 + FxTwitter 原帖交叉核验为主力、本机 Grok CLI 搜索兜底，支持早高峰自动变频加密）
 quota_reset_watch_enabled = false
-quota_reset_watch_interval_min = 20
+quota_reset_watch_interval_min = 10
 quota_reset_peak_enabled = true
 quota_reset_peak_window = "05:00-10:30"
-quota_reset_peak_interval_min = 10
+quota_reset_peak_interval_min = 3
 quota_reset_dm_owner = true
 quota_reset_broadcast_groups = []
 # 若配置了外部 tunnel.log，连续断连超时达到该分钟数时向管理员私聊发送隧道假死告警

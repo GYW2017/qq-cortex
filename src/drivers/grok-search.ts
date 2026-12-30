@@ -1448,21 +1448,33 @@ export function parseGrokQuotaResetWatchResult(
   };
 }
 
+let lastGrokCliQuotaFallbackAtMs = 0;
+
 export async function grokCheckQuotaResets(
   req: GrokQuotaResetWatchRequest,
 ): Promise<GrokQuotaResetWatchOutput> {
   req.signal?.throwIfAborted();
   const now = req.now ?? new Date();
+  const nowMs = now.getTime();
 
   // Engine 1 (Primary): Direct HTTPS structured radar feeds (didcodexreset.com + agyreset.com)
   // cross-verified against official X tweets via FxTwitter/VxTwitter + 64-bit Snowflake timestamps.
   // Catches conversational/coded reset tweets (<1.2s, 0 Grok CLI calls, 0 HTTP 429 risk).
-  const radarRes = await checkQuotaResetsViaRadarAndFxTwitter(req, now.getTime());
+  const radarRes = await checkQuotaResetsViaRadarAndFxTwitter(req, nowMs);
   if (radarRes.ok) {
     return radarRes.output;
   }
 
-  // Engine 2 (Fallback): Local Grok CLI web_search when radar endpoints are temporarily unreachable
+  // Engine 2 (Fallback): Local Grok CLI web_search when radar endpoints are temporarily unreachable.
+  // Enforce a 10-minute minimum spacing on Grok CLI fallback so 3-minute peak polling never triggers CLI 429s during a radar outage.
+  if (
+    !req.fetchFn &&
+    lastGrokCliQuotaFallbackAtMs > 0 &&
+    nowMs - lastGrokCliQuotaFallbackAtMs < 10 * 60_000
+  ) {
+    return radarRes.output;
+  }
+  lastGrokCliQuotaFallbackAtMs = nowMs;
   const { bin, args, cwd, env } = grokQuotaResetWatchCommand(req.rootDir, req.network, {
     seenStatusIds: req.seenStatusIds,
     now,

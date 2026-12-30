@@ -114,15 +114,15 @@ export function resolveQuotaWatchActiveInterval(
   peakWindow: string;
   inPeakWindow: boolean;
 } {
-  const offPeakIntervalMin = Math.max(5, Number(grokCfg.quota_reset_watch_interval_min) || 20);
-  const peakIntervalMin = Math.max(5, Number(grokCfg.quota_reset_peak_interval_min) || 10);
+  const offPeakIntervalMin = Math.max(2, Number(grokCfg.quota_reset_watch_interval_min) || 10);
+  const peakIntervalMin = Math.max(2, Number(grokCfg.quota_reset_peak_interval_min) || 3);
   const peakEnabled = grokCfg.quota_reset_peak_enabled !== false;
-  const peakWindow = String(grokCfg.quota_reset_peak_window || "05:00-09:30").trim();
+  const peakWindow = String(grokCfg.quota_reset_peak_window || "05:00-10:30").trim();
   let inPeakWindow = false;
   if (peakEnabled) {
     const m = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/.exec(peakWindow);
     const startMins = m ? Number(m[1]) * 60 + Number(m[2]) : 5 * 60;
-    const endMins = m ? Number(m[3]) * 60 + Number(m[4]) : 9 * 60 + 30;
+    const endMins = m ? Number(m[3]) * 60 + Number(m[4]) : 10 * 60 + 30;
     const curMins = getBeijingMinutesOfDay(nowMs);
     inPeakWindow =
       startMins <= endMins

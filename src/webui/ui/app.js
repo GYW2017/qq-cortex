@@ -338,8 +338,8 @@ async function loadOverview() {
     const targetDesc = grpCount > 0 ? `${grpCount}群` : qw.dmOwner !== false ? "仅私聊" : "未选目标";
     const schedLabel =
       qw.peakEnabled !== false
-        ? `${qw.peakIntervalMin || 10}m/${qw.offPeakIntervalMin || 20}m${qw.inPeakWindow ? "·高峰" : ""}`
-        : `每${qw.intervalMin || 20}m`;
+        ? `${qw.peakIntervalMin || 3}m/${qw.offPeakIntervalMin || 10}m${qw.inPeakWindow ? "·高峰" : ""}`
+        : `每${qw.intervalMin || 10}m`;
     setPill(
       "pillQuotaWatch",
       qw.enabled ? `重置盯梢: ${schedLabel} (${targetDesc})` : "重置盯梢: 已关闭",
@@ -1609,10 +1609,10 @@ function populateVisualConfigForm() {
     local_brief_fallback_enabled: true,
     local_brief_fallback_time: "08:00",
     quota_reset_watch_enabled: true,
-    quota_reset_watch_interval_min: 20,
+    quota_reset_watch_interval_min: 10,
     quota_reset_peak_enabled: true,
-    quota_reset_peak_window: "05:00-09:30",
-    quota_reset_peak_interval_min: 10,
+    quota_reset_peak_window: "05:00-10:30",
+    quota_reset_peak_interval_min: 3,
     quota_reset_dm_owner: true,
     quota_reset_broadcast_groups: [],
     tunnel_stale_alert_min: 15,
@@ -1628,11 +1628,11 @@ function populateVisualConfigForm() {
     document.getElementById("cfQuotaWatchPeakEnabled").checked =
       c.grok_sync.quota_reset_peak_enabled !== false;
     document.getElementById("cfQuotaWatchPeakWindow").value =
-      c.grok_sync.quota_reset_peak_window || "05:00-09:30";
+      c.grok_sync.quota_reset_peak_window || "05:00-10:30";
     document.getElementById("cfQuotaWatchPeakInterval").value =
-      c.grok_sync.quota_reset_peak_interval_min ?? 10;
+      c.grok_sync.quota_reset_peak_interval_min ?? 3;
     document.getElementById("cfQuotaWatchInterval").value =
-      c.grok_sync.quota_reset_watch_interval_min ?? 20;
+      c.grok_sync.quota_reset_watch_interval_min ?? 10;
     document.getElementById("cfQuotaWatchDmOwner").checked =
       c.grok_sync.quota_reset_dm_owner !== false;
     document.getElementById("cfLocalBriefEnabled").checked =
@@ -2202,19 +2202,19 @@ document.getElementById("btnCfgSave").addEventListener("click", async () => {
         c.grok_sync.quota_reset_peak_window =
           /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/.test(rawPeakWin)
             ? rawPeakWin
-            : c.grok_sync.quota_reset_peak_window || "05:00-09:30";
+            : c.grok_sync.quota_reset_peak_window || "05:00-10:30";
         c.grok_sync.quota_reset_peak_interval_min = Math.min(
           180,
           Math.max(
-            5,
-            Math.floor(Number(document.getElementById("cfQuotaWatchPeakInterval").value) || 10),
+            2,
+            Math.floor(Number(document.getElementById("cfQuotaWatchPeakInterval").value) || 3),
           ),
         );
         c.grok_sync.quota_reset_watch_interval_min = Math.min(
           360,
           Math.max(
-            5,
-            Math.floor(Number(document.getElementById("cfQuotaWatchInterval").value) || 20),
+            2,
+            Math.floor(Number(document.getElementById("cfQuotaWatchInterval").value) || 10),
           ),
         );
         c.grok_sync.quota_reset_dm_owner =
@@ -3105,8 +3105,8 @@ async function loadOps() {
     } else {
       const schedDesc =
         qw.peakEnabled !== false
-          ? `${qw.peakWindow || "05:00-09:30"} 每 ${qw.peakIntervalMin || 10}m / 其余时段每 ${qw.offPeakIntervalMin || 20}m（当前生效: 每 ${qw.intervalMin}m${qw.inPeakWindow ? " · 早高峰加密中" : ""}）`
-          : `每 ${qw.intervalMin || 20} 分钟`;
+          ? `${qw.peakWindow || "05:00-10:30"} 每 ${qw.peakIntervalMin || 3}m / 其余时段每 ${qw.offPeakIntervalMin || 10}m（当前生效: 每 ${qw.intervalMin}m${qw.inPeakWindow ? " · 早高峰加密中" : ""}）`
+          : `每 ${qw.intervalMin || 10} 分钟`;
       const parts = [
         qw.enabled
           ? `🟢 X 额度重置分时盯梢已开启 [${schedDesc}]`

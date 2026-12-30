@@ -277,27 +277,27 @@ test("GrokFeedSync sends compact morning brief to owner DM and deduplicates 25-m
   assert.equal(groupMsgs.some((m) => m.gid === "200000002"), false);
   assert.equal(quotaPollCount, 1);
 
-  // 3. At 08:05 Beijing Time (inside 05:00-09:30 peak window), active interval is 10 minutes!
-  //    +6 min -> still throttled; +10 min (total +10 min) -> scans again, deduplicates seen statusId, stays silent
+  // 3. At 08:05 Beijing Time (inside 05:00-10:30 peak window), active interval is 3 minutes!
+  //    +2 min -> still throttled; +4 min total -> scans again, deduplicates seen statusId, stays silent
   const peakSched = resolveQuotaWatchActiveInterval(configMgr.snapshot.config.grok_sync, clockMs);
   assert.equal(peakSched.inPeakWindow, true);
-  assert.equal(peakSched.activeIntervalMin, 10);
+  assert.equal(peakSched.activeIntervalMin, 3);
 
-  clockMs += 6 * 60_000;
+  clockMs += 2 * 60_000;
   assert.equal(await sync.maybeRunQuotaResetWatch(), false);
   assert.equal(privateDms.length, 2);
 
-  clockMs += 5 * 60_000; // +11 min total in peak window -> triggers scan, deduplicates
+  clockMs += 2 * 60_000; // +4 min total in peak window -> triggers scan, deduplicates
   assert.equal(await sync.maybeRunQuotaResetWatch(), false);
   assert.equal(privateDms.length, 2);
 
-  // 4. Jump to 13:00 Beijing Time (outside 05:00-09:30 peak window), active interval drops to 20 minutes!
+  // 4. Jump to 13:00 Beijing Time (outside 05:00-10:30 peak window), active interval drops to 10 minutes!
   clockMs = Date.parse("2026-12-29T05:00:00Z"); // 13:00 UTC+8
   const offPeakSched = resolveQuotaWatchActiveInterval(configMgr.snapshot.config.grok_sync, clockMs);
   assert.equal(offPeakSched.inPeakWindow, false);
-  assert.equal(offPeakSched.activeIntervalMin, 20);
+  assert.equal(offPeakSched.activeIntervalMin, 10);
   await sync.maybeRunQuotaResetWatch(); // updates lastQuotaResetCheckMs to 13:00
-  clockMs += 12 * 60_000; // +12 min in off-peak (< 20m) -> must NOT scan yet
+  clockMs += 6 * 60_000; // +6 min in off-peak (< 10m) -> must NOT scan yet
   let offPeakScanCount = 0;
   const origCheck = (sync as unknown as { checkQuotaResets: (r: unknown) => Promise<unknown> }).checkQuotaResets;
   (sync as unknown as { checkQuotaResets: (r: unknown) => Promise<unknown> }).checkQuotaResets = async (r) => {
@@ -306,7 +306,7 @@ test("GrokFeedSync sends compact morning brief to owner DM and deduplicates 25-m
   };
   assert.equal(await sync.maybeRunQuotaResetWatch(), false);
   assert.equal(offPeakScanCount, 0);
-  clockMs += 9 * 60_000; // +21 min in off-peak (>= 20m) -> scans!
+  clockMs += 5 * 60_000; // +11 min in off-peak (>= 10m) -> scans!
   await sync.maybeRunQuotaResetWatch();
   assert.equal(offPeakScanCount, 1);
 });
