@@ -2,6 +2,12 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.1] - 2026-12-30
+
+### Improved
+- **Lamp-Safe `AUTO_BALANCED` Starter-Warehouse Shuttle & Human-Story Pause Guard (`src/whaletown/whaletown-service.ts`)**:
+  - Enhanced `WhaleTownService.tickAutopilot` with `AUTO_BALANCED` inner-ring / lamp-zone resource balancing (`FRUIT` / `WOOD` / `ORE` / `SALT` / `STONE`), automatic 0-toll crossroad shuttling back to `(3,3)` `starter_warehouse` when carrying capacity fills up, stored-fruit satiety restocking, tax-free `exchange-sell` overflow clearance on regular raw materials (strictly preserving limited-event items), and automatic autopilot pause + owner DM notification when `inbox_hint` signals a `newmoon_story` human-decision gate.
+
 ## [2.18.0] - 2026-12-30
 
 ### Added & Hardened

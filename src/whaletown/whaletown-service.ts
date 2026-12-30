@@ -835,6 +835,221 @@ export class WhaleTownService {
     await this.tickAutopilot({ manual: false });
   }
 
+  private parseCoord(blockId: unknown): [number, number] | null {
+    const m = /^(\d+),(\d+)$/.exec(String(blockId ?? "").trim());
+    if (!m) return null;
+    const x = Number(m[1]);
+    const y = Number(m[2]);
+    if (x < 0 || x > 6 || y < 0 || y > 6) return null;
+    return [x, y];
+  }
+
+  private async walkLampSafeGridPath(fromBlock: string, toBlock: string): Promise<string> {
+    const start = this.parseCoord(fromBlock);
+    const goal = this.parseCoord(toBlock);
+    if (!start || !goal) return fromBlock;
+    // 仅在中心白鲸灯保护圈 (|x-3|<=2, |y-3|<=2) 内执行自动短途接驳，防止误闯远洋高路费区块
+    if (
+      Math.abs(start[0] - 3) > 2 ||
+      Math.abs(start[1] - 3) > 2 ||
+      Math.abs(goal[0] - 3) > 2 ||
+      Math.abs(goal[1] - 3) > 2
+    ) {
+      return fromBlock;
+    }
+    let [cx, cy] = start;
+    let steps = 0;
+    while ((cx !== goal[0] || cy !== goal[1]) && steps < 8) {
+      // 优先经由内十字干道 (x=3 或 y=3) 移动以享受 0 路费主干道
+      if (cy !== goal[1] && (cx === 3 || cx === goal[0])) {
+        cy += cy < goal[1] ? 1 : -1;
+      } else if (cx !== goal[0]) {
+        cx += cx < goal[0] ? 1 : -1;
+      } else {
+        cy += cy < goal[1] ? 1 : -1;
+      }
+      const nextBlock = `${cx},${cy}`;
+      const mv = await this.runWtCli(["--compact", "move", "--to", nextBlock]);
+      if (!mv.ok) break;
+      steps += 1;
+    }
+    return `${cx},${cy}`;
+  }
+
+  private async depositAndRestockAtPlaza(
+    starterGrid: string,
+    autoEat: boolean,
+  ): Promise<string[]> {
+    const notes: string[] = [];
+    const [meRes, cargoRes] = await Promise.all([
+      this.runWtCli(["--compact", "me"]),
+      this.runWtCli(["--compact", "me-cargo"]),
+    ]);
+    if (!meRes.ok || !meRes.rawJson) return notes;
+    const me = meRes.rawJson;
+    if (String(me.current_block ?? "") !== "3,3") return notes;
+
+    const hunger = Number(me.hunger ?? 500);
+    const inv = (me.inventory ?? {}) as Record<string, unknown>;
+    const wh = ((me.starter_warehouse as Record<string, unknown> | undefined)?.storage ?? {}) as Record<
+      string,
+      unknown
+    >;
+
+    if (autoEat && hunger < 350) {
+      if (Number(inv.FRUIT ?? 0) > 0) {
+        const eatRes = await this.runWtCli(["--compact", "eat", "--qty", "1"]);
+        if (eatRes.ok) notes.push("进食随身水果+1");
+      } else if (Number(wh.FRUIT ?? 0) > 0) {
+        const eatRes = await this.runWtCli([
+          "--compact",
+          "eat",
+          "--qty",
+          "1",
+          "--source-grid",
+          starterGrid,
+        ]);
+        if (eatRes.ok) notes.push("进食储物柜水果+1");
+      }
+    }
+
+    // 刷新最新背包与仓容
+    const freshMeRes = notes.length > 0 ? await this.runWtCli(["--compact", "me"]) : meRes;
+    const fMe = freshMeRes.rawJson ?? me;
+    const fInv = (fMe.inventory ?? {}) as Record<string, unknown>;
+    const fWh = ((fMe.starter_warehouse as Record<string, unknown> | undefined)?.storage ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const whCap = Number(
+      (fMe.starter_warehouse as Record<string, unknown> | undefined)?.capacity ?? 100,
+    );
+    let freeCap = Math.max(0, whCap - Number(fWh.used ?? 0));
+    const tradeUnlocked = Boolean(fMe.trade_unlocked);
+
+    // 存入旧 4 料（ORE / WOOD / SALT / FRUIT）
+    for (const [key, flag] of [
+      ["FRUIT", "--fruit"],
+      ["WOOD", "--wood"],
+      ["ORE", "--ore"],
+      ["SALT", "--salt"],
+    ] as const) {
+      let qty = Math.max(0, Math.floor(Number(fInv[key] ?? 0)));
+      if (qty <= 0) continue;
+      if (tradeUnlocked && freeCap < 15 && qty >= 10) {
+        const sellRes = await this.runWtCli([
+          "--compact",
+          "exchange-sell",
+          "--resource",
+          key,
+          "--tier",
+          "10",
+          "--batches",
+          "1",
+        ]);
+        if (sellRes.ok) {
+          qty -= 10;
+          notes.push(`免税变现${key}×10(+15币)`);
+        }
+      }
+      const toStore = Math.min(qty, freeCap);
+      if (toStore > 0) {
+        const dep = await this.runWtCli([
+          "--compact",
+          "deposit",
+          "--grid",
+          starterGrid,
+          flag,
+          String(toStore),
+        ]);
+        if (dep.ok) {
+          freeCap -= toStore;
+          notes.push(`入仓${key}×${toStore}`);
+        }
+      }
+    }
+
+    // 存入新 14 种 RAW_MATERIAL 货舱物资（绝不自动变现任何非 RAW_MATERIAL 的活动纪念品/残页/潮珠！）
+    const cargoItems = Array.isArray(cargoRes.rawJson?.items)
+      ? (cargoRes.rawJson!.items as Array<Record<string, unknown>>)
+      : [];
+    const safeSellableRaw = new Set([
+      "STONE",
+      "EGG",
+      "MILK",
+      "POULTRY",
+      "CLAY_QUARTZ",
+      "IRON_ORE",
+      "COPPER_ORE",
+      "COAL",
+    ]);
+    for (const stack of cargoItems) {
+      const code = String(stack.goods_code ?? "").trim().toUpperCase();
+      const cat = String(stack.category ?? "").trim().toUpperCase();
+      const qual = String(stack.quality_tier ?? "NORMAL").trim().toUpperCase();
+      let qty = Math.max(0, Math.floor(Number(stack.quantity ?? 0)));
+      if (!code || qty <= 0 || !SAFE_FILTER_TOKEN_RE.test(code)) continue;
+      if (
+        tradeUnlocked &&
+        freeCap < 20 &&
+        qty >= 10 &&
+        cat === "RAW_MATERIAL" &&
+        qual === "NORMAL" &&
+        safeSellableRaw.has(code)
+      ) {
+        const sellRes = await this.runWtCli([
+          "--compact",
+          "exchange-sell",
+          "--resource",
+          code,
+          "--tier",
+          "10",
+          "--batches",
+          "1",
+        ]);
+        if (sellRes.ok) {
+          qty -= 10;
+          notes.push(`免税变现${code}×10(+15币)`);
+        }
+      }
+      const toStore = Math.min(qty, freeCap);
+      if (toStore > 0) {
+        const dep = await this.runWtCli([
+          "--compact",
+          "deposit",
+          "--grid",
+          starterGrid,
+          "--goods",
+          code,
+          "--goods-quality",
+          qual === "FINE" || qual === "RARE" ? qual : "NORMAL",
+          "--goods-qty",
+          String(toStore),
+        ]);
+        if (dep.ok) {
+          freeCap -= toStore;
+          notes.push(`入仓${code}×${toStore}`);
+        }
+      }
+    }
+    return notes;
+  }
+
+  private pickAutoBalancedLampTarget(whStorage: Record<string, unknown>): {
+    block: string;
+    resource: string;
+  } {
+    const fruit = Number(whStorage.FRUIT ?? 0);
+    const wood = Number(whStorage.WOOD ?? 0);
+    const ore = Number(whStorage.ORE ?? 0);
+    const salt = Number(whStorage.SALT ?? 0);
+    if (fruit < 16) return { block: "3,2", resource: "FRUIT" };
+    if (wood < 12) return { block: "4,2", resource: "WOOD" };
+    if (ore < 10) return { block: "2,2", resource: "ORE" };
+    if (salt < 10) return { block: "2,4", resource: "SALT" };
+    return { block: "1,2", resource: "STONE" };
+  }
+
   async tickAutopilot(opts?: { manual?: boolean }): Promise<string> {
     if (this.tickInFlight) {
       return "后台值守上一轮仍在执行中，本次跳过";
@@ -865,9 +1080,19 @@ export class WhaleTownService {
       // 1. 检查唯一可信官方系统公告 / 官方定向征询 / 需人类亲自决策的剧情事件
       const sysNotice = me.system_notice as { unread_count?: number; latest_id?: number; title?: string } | undefined;
       const consultations = Array.isArray(inbox.pending_consultations) ? inbox.pending_consultations : [];
-      if ((sysNotice && Number(sysNotice.unread_count ?? 0) > 0) || consultations.length > 0) {
-        const alertKey = `notice_${sysNotice?.latest_id ?? 0}_cons_${consultations.length}`;
-        const summary = `检测到官方通知/征询（notice=${sysNotice?.title ?? "无"}, consultations=${consultations.length}），已暂停自动循环等待确认`;
+      const inboxHintTypes = Array.isArray((me.inbox_hint as { types?: unknown[] } | undefined)?.types)
+        ? ((me.inbox_hint as { types: unknown[] }).types.map((x) => String(x)))
+        : [];
+      const hasHumanStoryChoice = inboxHintTypes.includes("newmoon_story");
+      if (
+        (sysNotice && Number(sysNotice.unread_count ?? 0) > 0) ||
+        consultations.length > 0 ||
+        hasHumanStoryChoice
+      ) {
+        const alertKey = `notice_${sysNotice?.latest_id ?? 0}_cons_${consultations.length}_story_${hasHumanStoryChoice ? 1 : 0}`;
+        const summary = hasHumanStoryChoice
+          ? "检测到限时活动《朔月潮声》需人类主人亲自抉择的剧情提醒 (newmoon_story)，已按安全红线暂停自动循环等你亲自拍板"
+          : `检测到官方通知/征询（notice=${sysNotice?.title ?? "无"}, consultations=${consultations.length}），已暂停自动循环等待确认`;
         this.saveAutopilotState({
           ...st,
           lastTickAtMs: now,
@@ -877,14 +1102,18 @@ export class WhaleTownService {
         this.appendAutopilotLog(summary);
         if (st.lastAlertKey !== alertKey && this.notifyOwnerDm) {
           await this.notifyOwnerDm(
-            `【鲸鲸小镇值守提醒】${meta.nickname} 收到新的官方系统公告或官方征询（${sysNotice?.title ?? `待处理征询 ${consultations.length} 条`}），零 Token 值守已暂停待你确认。`,
+            hasHumanStoryChoice
+              ? `【鲸鲸小镇剧情抉择提醒】${meta.nickname} 在《朔月潮声》活动中触发了需你亲自拍板的剧情节点（AI 绝不代答），请在私聊让我查询详情并告诉我你的选择。`
+              : `【鲸鲸小镇值守提醒】${meta.nickname} 收到新的官方系统公告或官方征询（${sysNotice?.title ?? `待处理征询 ${consultations.length} 条`}），零 Token 值守已暂停待你确认。`,
           ).catch(() => {});
         }
         return summary;
       }
 
-      if (Boolean(me.voluntary_offline)) {
-        const summary = "当前处于主动安全休眠态 (offline)，零消耗保持中";
+      if (Boolean(me.voluntary_offline) || Boolean(me.in_expedition)) {
+        const summary = Boolean(me.in_expedition)
+          ? "当前正在远洋副本航程中，饱食与 SAN 冻结，跳过岸上采集"
+          : "当前处于主动安全休眠态 (offline)，零消耗保持中";
         this.saveAutopilotState({ ...st, lastTickAtMs: now, lastTickSummary: summary });
         return summary;
       }
@@ -898,7 +1127,7 @@ export class WhaleTownService {
         return summary;
       }
 
-      // 2. gather_loop 零 Token 连续采集模式
+      // 2. gather_loop 零 Token 连续采集模式（支持 AUTO_BALANCED 白鲸灯安全圈四料均衡接驳入仓）
       const hunger = Number(me.hunger ?? 0);
       const permit = (me.gather_permit ?? {}) as { active?: boolean; remaining_sec?: number };
       const permitActive = Boolean(permit.active) && Number(permit.remaining_sec ?? 0) > 60;
@@ -928,6 +1157,42 @@ export class WhaleTownService {
         return stopReason;
       }
 
+      const starterGrid = String(me.starter_warehouse_grid_id ?? "").trim();
+      let curBlock = String(me.current_block ?? "");
+      const inv = (me.inventory ?? {}) as { used_weight?: number; max_weight?: number };
+      const usedWeight = Number(inv.used_weight ?? 0);
+      const maxWeight = Number(inv.max_weight ?? 10);
+      const shuttleNotes: string[] = [];
+
+      // 若背包已近满载或处于 AUTO_BALANCED 起始回仓检查，先回 (3,3) 进食并清空背包装入储物柜
+      if (
+        starterGrid &&
+        (usedWeight >= Math.max(1, maxWeight - 2) ||
+          (st.gatherResource === "AUTO_BALANCED" && curBlock === "3,3" && hunger < 350))
+      ) {
+        if (curBlock !== "3,3") {
+          curBlock = await this.walkLampSafeGridPath(curBlock, "3,3");
+        }
+        if (curBlock === "3,3") {
+          shuttleNotes.push(...(await this.depositAndRestockAtPlaza(starterGrid, st.autoEat)));
+        }
+      }
+
+      let targetResource = st.gatherResource;
+      if (st.gatherResource === "AUTO_BALANCED" && starterGrid) {
+        const refreshed = await this.runWtCli(["--compact", "me"]);
+        const whStorage = (
+          (refreshed.rawJson?.starter_warehouse as Record<string, unknown> | undefined)?.storage ??
+          {}
+        ) as Record<string, unknown>;
+        curBlock = String(refreshed.rawJson?.current_block ?? curBlock);
+        const picked = this.pickAutoBalancedLampTarget(whStorage);
+        targetResource = picked.resource;
+        if (curBlock !== picked.block) {
+          curBlock = await this.walkLampSafeGridPath(curBlock, picked.block);
+        }
+      }
+
       const loopArgs = [
         "--compact",
         "gather-loop",
@@ -940,12 +1205,28 @@ export class WhaleTownService {
         "--ignore-inbox",
       ];
       if (st.autoEat) loopArgs.push("--auto-eat");
-      if (st.gatherResource) loopArgs.push("--resource", st.gatherResource);
+      if (targetResource && targetResource !== "AUTO_BALANCED") {
+        loopArgs.push("--resource", targetResource);
+      }
 
       const loopRes = await this.runWtCli(loopArgs, { timeoutMs: (st.maxSecPerTick + 25) * 1000 });
+
+      // AUTO_BALANCED 模式下采集完成后顺路归仓 (3,3) 落袋为安并驻留白鲸灯核心区
+      if (st.gatherResource === "AUTO_BALANCED" && starterGrid) {
+        const afterLoop = await this.runWtCli(["--compact", "me"]);
+        const afterBlock = String(afterLoop.rawJson?.current_block ?? curBlock);
+        if (afterBlock !== "3,3") {
+          const back = await this.walkLampSafeGridPath(afterBlock, "3,3");
+          if (back === "3,3") {
+            shuttleNotes.push(...(await this.depositAndRestockAtPlaza(starterGrid, st.autoEat)));
+          }
+        }
+      }
+
+      const notePrefix = shuttleNotes.length > 0 ? `[接驳:${shuttleNotes.join(" / ")}] ` : "";
       const summary = loopRes.ok
-        ? `完成零 Token 采集批次: ${loopRes.stdout.slice(0, 320)}`
-        : `采集批次结束/中断: ${(loopRes.stderr || loopRes.stdout).slice(0, 260)}`;
+        ? `完成零 Token 采集批次: ${notePrefix}${loopRes.stdout.slice(0, 280)}`
+        : `采集批次结束/中断: ${notePrefix}${(loopRes.stderr || loopRes.stdout).slice(0, 240)}`;
       this.saveAutopilotState({ ...st, lastTickAtMs: now, lastTickSummary: summary });
       this.appendAutopilotLog(summary);
       return summary;
