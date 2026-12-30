@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.16.6] - 2026-12-30
+
+### Improved
+- **Heavy Background Subagent Long-Synthesis Headroom & Multi-Doc Batch Inspection (`src/scheduler/heavy-task-manager.ts` / `src/mcp/qq-mcp.ts`)**:
+  - Expanded heavy background worker default single-step idle timeout (`idleTimeoutMs`) from `150s` to `240s` (4 minutes), active total budget (`maxTotalTimeoutMs`) from `540s` to `600s` (10 minutes, `420s` soft deadline), and tool convergence step thresholds (`softWarnSteps` / `hardConvergeSteps`) from `18 / 24` to `24 / 32`, preventing false-positive single-step aborts when high-reasoning models synthesize large code/document outputs over 100k+ token contexts.
+  - Added explicit archive & multi-file (`docs/`) batch-inspection guidance to `heavy-worker` so archive/repository reviews batch-extract directory trees, full docs, and line-numbered code matches in 1–2 Python sandbox passes instead of exhausting step budgets on per-file `read_file` pagination.
+
 ## [2.16.5] - 2026-12-30
 
 ### Improved

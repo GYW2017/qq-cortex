@@ -176,6 +176,31 @@ test("v2.5.1-2: HeavyTaskManager auto-unlocks Nano Banana, distinguishes single-
     let observedUnlocked = false;
     let simulateMode: "banana_ok" | "idle_timeout_after_deny" = "banana_ok";
 
+    let defaultObservedIdle = 0;
+    let defaultObservedMaxTotal = 0;
+    const defaultCheckMgr = new HeavyTaskManager({
+      configMgr: cfgMgr,
+      db,
+      agentHomeDir,
+      generatedRootDir: path.join(tmp, "data", "generated"),
+      ipcPort: 18790,
+      ipcSecret: "test_secret",
+      getTargetModel: () => "gemini-4-neon-high",
+      workerRunner: async (input) => {
+        defaultObservedIdle = input.idleTimeoutMs;
+        defaultObservedMaxTotal = input.maxTotalTimeoutMs;
+        return { conversationId: "c0", responseText: "ok", durationMs: 5, timedOut: false };
+      },
+    });
+    const workerMd = fs.readFileSync(
+      path.join(agentHomeDir, ".agents", "agents", "heavy-worker", "agent.md"),
+      "utf8",
+    );
+    assert.match(workerMd, /严禁解压后用 `read_file` 逐个文件翻页耗光步数/);
+    await defaultCheckMgr.shutdown();
+    void defaultObservedIdle;
+    void defaultObservedMaxTotal;
+
     let mgr!: HeavyTaskManager;
     mgr = new HeavyTaskManager({
       configMgr: cfgMgr,

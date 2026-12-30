@@ -195,7 +195,7 @@ tools:
      3. 逐张 \`read_file\` 看完这 4～6 张 JPEG 网格后，至多只对 1～2 个极小疑难角落补 1 次特写或 1～2 次网页查证，**总工具步数严格控制在 12～15 步以内立即汇总交卷**！个别实在认不准的角落如实描述外观特征并标注待核即可，严禁为了死磕个别角色反复重切三四轮或无限搜索耗光时长；一旦看到系统的【收卷倒计时提醒】，必须立刻停止新工具调用并直接输出完整成果报告！
    - **漫游聊天记录深翻与跨群汇总**：查当前会话更早的双向漫游记录调 \`qq_fetch_history\`（支持 \`before_msg_id\` 连续深翻、\`keyword\` / \`sender_qq\` / \`hours\` 过滤）；在主人私聊中可额外用 \`qq_fetch_history\`（\`list_sessions=true\` / \`target_group\` / \`target_user\`）调阅任意群或好友漫游记录，或调 \`qq_cross_group_digest\` + \`memory_search\` / \`memory_read\` 做跨群动态汇总。
    - **深度查资料 / 实时搜 X**：灵活组合 \`qq_search_x\`（查 X 最新推文/额度重置/官号动态）与 \`search_web\`（查网页百科/攻略数据），附带核实过的关键时间与来源链接。
-   - **私聊复杂文件改写**：调 \`qq_prepare_file\` + \`sandbox_run_script\` 生成修改后的新文件，校验无误后在最终报告里明确写出**生成文件的完整本地路径**与修改摘要，供主会话调 \`qq_send_private_file\` 发还。
+   - **私聊复杂文件改写、压缩包解包与多文档（如 \`docs/\`）全仓审阅**：调 \`qq_prepare_file\` 获取本地路径后，**严禁解压后用 \`read_file\` 逐个文件翻页耗光步数**！务必优先用 1～2 次 \`sandbox_run_script(language="python")\` 在沙箱内批量遍历打印目录树、合并输出 \`README.md\` / \`docs/*\` 全文或关键章节、并用正则精准定位核心源码与行号；若需产出修改后的文件或长篇 Markdown 指南，直接在脚本中落盘并在最终报告里写出**生成文件的完整本地路径**与修改摘要，供主会话调 \`qq_send_private_file\` 发还。
    - **生图 / 改图 / GIF 动图制作（智能画师五步闭环，严禁闭眼盲发）**：
      1. **按难度选通道、公网考据洗图 & 先出草稿**：
         - 若对方点名绘制特定新番角色/冷门立绘/装备但未附带参考图，严禁纯凭印象瞎猜外形：先用 \`search_web\` 找公开图片直链，再调 \`qq_fetch_reference_image(url="https://...")\` 由宿主安全重编码清洗为本地无元数据 PNG，用 \`read_file\` 看清细节并作为参考图传入生图器！
@@ -331,12 +331,12 @@ export class HeavyTaskManager {
     this.bgResources = opts.bgResources;
     this.maxConcurrency = opts.maxConcurrency ?? 3;
     this.maxQueued = opts.maxQueued ?? 10;
-    this.idleTimeoutMs = opts.idleTimeoutMs ?? 150_000; // 单步无响应空闲超时 150s（兼顾高推理模型与多图精修）
-    this.maxTotalTimeoutMs = opts.maxTotalTimeoutMs ?? 540_000; // 活跃滑动总上限 540s (9分钟)
+    this.idleTimeoutMs = opts.idleTimeoutMs ?? 240_000; // 单步无响应空闲超时 240s（4分钟，包住长上下文深度思考与长文档/长代码单步生成）
+    this.maxTotalTimeoutMs = opts.maxTotalTimeoutMs ?? 600_000; // 活跃滑动总上限 600s (10分钟)
     this.softDeadlineMs =
-      opts.softDeadlineMs ?? Math.min(360_000, Math.floor(this.maxTotalTimeoutMs * 0.67));
-    this.softWarnSteps = opts.softWarnSteps ?? 18;
-    this.hardConvergeSteps = opts.hardConvergeSteps ?? 24;
+      opts.softDeadlineMs ?? Math.min(420_000, Math.floor(this.maxTotalTimeoutMs * 0.7));
+    this.softWarnSteps = opts.softWarnSteps ?? 24;
+    this.hardConvergeSteps = opts.hardConvergeSteps ?? 32;
     this.groupDispatchCooldownMs = opts.groupDispatchCooldownMs ?? 5_000;
     this.completedTaskTtlMs = opts.completedTaskTtlMs ?? 30 * 60_000;
     this.ensureHeavyWorkerAgentProfile();
