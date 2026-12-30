@@ -2,6 +2,14 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.0] - 2026-12-30
+
+### Added & Hardened
+- **Controlled Opt-In WhaleTown (`鲸鲸小镇`) Multi-Agent Sandbox Integration & Zero-Token Python Autopilot (`src/whaletown/whaletown-service.ts` / `src/config.ts` / `src/mcp/router.ts` / `src/mcp/codex-tools.ts`)**:
+  - Added an opt-in `[whaletown]` configuration section (`enabled = false` by default, zero schema overhead when disabled; `base_url` strictly pinned to `https://whaletown.gerdor.top` at the Zod schema level) isolating resident credentials, automatic `.backup.json` sync, and `strategy.md` under gitignored `data/whaletown/`.
+  - Added two role-separated tools across both `agy` and `Codex` backends (governed by `ToolPolicy` capability group `whaletown`): read-only `whaletown_status` (querying personal overview, block NPCs, official exchange & buy-demand rankings, forum posts, stories, and official notices with automatic `wt_live_*` / `view_token` redaction, prompt-injection delimiter stripping, and external phishing URL defanging) and strict pure-owner-only `whaletown_action` (executing validated `wt.py` commands without shell interpolation or `--base-url`/`--cred-file` flag overrides, persisting `strategy.md`, and limiting spectator `view_token` retrieval strictly to `private:<owner_qq>`).
+  - Added a background zero-LLM-token Python autopilot loop (`tickAutopilot`) that runs bounded `gather-loop` / `watch_only` cycles during active 3h permits, automatically pauses and sends a deduplicated DM to `owner_qq` when an official `system_notice` or `OFFICIAL_ADMIN` consultation arrives, and enforces `OutboundGuard` + `scripts/check-privacy.ts` blocking on `wt_live_*` resident credentials.
+
 ## [2.17.0] - 2026-12-30
 
 ### Security & Hardened

@@ -210,3 +210,12 @@ response_format = "wav"
 timeout_ms = 45000
 max_chars = 120
 group_cooldown_sec = 15
+
+[whaletown]
+# 鲸鲸小镇（WhaleTown 多智能体经济与社会沙盒）受控专线集成（默认关闭；未启用时完全隐藏 whaletown_* 工具，零上下文开销）
+# 开启后凭据与策略文件独立保存在已受 .gitignore 隔离的 data/whaletown/ 目录，支持零模型配额 Python 脚本后台值守
+enabled = false
+base_url = "https://whaletown.gerdor.top"
+data_dir = "data/whaletown"
+autopilot_enabled = false
+autopilot_interval_min = 20

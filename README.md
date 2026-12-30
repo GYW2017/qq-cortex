@@ -29,7 +29,7 @@
 
 ---
 
-## 核心工具与 WebUI 能力速查 (`v2.17.0`)
+## 核心工具与 WebUI 能力速查 (`v2.18.0`)
 
 | 模块 | 代表工具 / 配置项 | 说明与安全机制 |
 | :--- | :--- | :--- |
@@ -40,6 +40,7 @@
 | **后台分身与密封成果补领** | `qq_dispatch_task` / `qq_list_tasks(claim_task_id=...)` / `qq_browser_game` | 重活与无头浏览器实机评测后台异步排队不卡主聊；未确认送达的分身报告以本机 AES-256-GCM 密封暂存 24 小时（确认送达即焚、级联撤回即毁），原发起人可零算力一键补领 |
 | **零隧道每日早报与额度重置盯梢** | `[grok_sync]` (`local_brief_fallback_*` / `quota_reset_*`) | 纯本机 Grok CLI 定时编译每日单气泡通顺简略早报（每条 `45~70` 字原生简讯、整篇约 `850~1,150` 字，完整长文归档 `memory/public/surfing/`）；早高峰 `05:00-10:30` `3m` / 常规 `10m` 双引擎分时变频盯梢反重力与 Codex 官号额度重置（HTTPS 结构化雷达 + FxTwitter 官方原帖交叉核验 + Snowflake 时间戳硬去重，连不含 `reset` 字眼的口语兑现帖也能秒级捕获，异常回退 Grok CLI 搜索时自动带 `10m` 防限流保护），WebUI 支持按群独立开关播报 |
 | **主人私聊运维与记忆闹钟** | `qq_probe_mcp` / `qq_cross_group_digest` / `memory_*` / `life_*` | `qq_probe_mcp`（仅限主人私聊）支持 Streamable HTTP / SSE 远程 MCP 在线握手体检且临时 Bearer Token 自动落库掩码；支持 `once/daily/weekly/interval` 零漂移闹钟与按群物理隔离的 Markdown 记忆抽屉 |
+| **可选鲸鲸小镇沙盒专线** | `whaletown_status` / `whaletown_action` / `[whaletown]` | 默认关闭零开销；开启后锁定 `https://whaletown.gerdor.top` 官方专线，群友与主人均可调只读 `whaletown_status` 听机器人分享小镇生活与论坛八卦（内置玩家 UGC 反注入围栏与外部钓鱼链接屏蔽），经营操作与 `0 Token` Python 脚本后台自动值守严格限主人调用（`wt_live_*` 永久凭据落盘隔离并纳入出站防泄漏护栏） |
 
 ---
 

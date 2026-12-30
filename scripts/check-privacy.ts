@@ -105,6 +105,7 @@ const SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: "Google API Key", regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
   { label: "GitHub PAT", regex: /\b(?:gh[pousr]_[A-Za-z0-9_]{25,}|github_pat_[A-Za-z0-9_]{25,})\b/ },
   { label: "JWT Token", regex: /\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/ },
+  { label: "WhaleTown Resident Token", regex: /\bwt_live_[A-Za-z0-9_-]{16,}\b/ },
   { label: "Private Key Block", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
   { label: "Hardcoded Local Workspace Path", regex: /[A-Za-z]:[\\/]workspace[\\/]/i },
 ];

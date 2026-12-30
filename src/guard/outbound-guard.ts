@@ -76,6 +76,13 @@ const CREDENTIAL_RULES: CredentialRule[] = [
     minDistinctChars: 5,
     redactReplacement: (m) => `${m[1]}[REDACTED]${m[3]}`,
   },
+  {
+    label: "WhaleTown 永久居民凭据",
+    re: /\bwt_live_([A-Za-z0-9_-]{16,})\b/g,
+    extractBody: (m) => m[1] ?? "",
+    minDistinctChars: 8,
+    redactReplacement: () => "wt_live_[REDACTED]",
+  },
 ];
 
 export function isLikelyPlaceholderToken(fullMatch: string, body: string, minDistinctChars = 10): boolean {

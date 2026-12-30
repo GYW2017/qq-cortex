@@ -29,7 +29,7 @@ export function codexTaskSettings(codex: z.infer<typeof CodexConfigSchema>, task
   };
 }
 
-const ConfigSchema = z.object({
+export const ConfigSchema = z.object({
   bot: z.object({
     self_qq: z.string().min(5),
     owner_qq: z.string().min(5),
@@ -230,6 +230,25 @@ const ConfigSchema = z.object({
       timeout_ms: z.number().int().min(2000).max(180000).default(45000),
       max_chars: z.number().int().min(20).max(300).default(120),
       group_cooldown_sec: z.number().int().min(0).max(3600).default(15),
+    })
+    .default({}),
+  whaletown: z
+    .object({
+      enabled: z.boolean().default(false),
+      base_url: z
+        .string()
+        .default("https://whaletown.gerdor.top")
+        .refine((u) => {
+          try {
+            const parsed = new URL(u);
+            return parsed.protocol === "https:" && parsed.hostname === "whaletown.gerdor.top";
+          } catch {
+            return false;
+          }
+        }, "whaletown.base_url 仅允许官方 HTTPS 域名 https://whaletown.gerdor.top"),
+      data_dir: z.string().max(160).default("data/whaletown"),
+      autopilot_enabled: z.boolean().default(false),
+      autopilot_interval_min: z.number().int().min(5).max(360).default(20),
     })
     .default({}),
 });

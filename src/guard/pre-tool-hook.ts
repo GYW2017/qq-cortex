@@ -159,7 +159,7 @@ function classifyMcpToolName(
     return { kind: "foreign_mcp" };
   }
   if (
-    /^(?:qq|memory|life|sandbox|ext)_[a-zA-Z0-9_]+$/.test(toolName) ||
+    /^(?:qq|memory|life|sandbox|ext|whaletown)_[a-zA-Z0-9_]+$/.test(toolName) ||
     BROWSER_WORKER_MCP_TOOLS.has(toolName) ||
     Boolean(isCustomTool?.(toolName))
   ) {
@@ -208,11 +208,12 @@ export const FOREGROUND_TASK_TOOLS = new Set([
   "qq_prepare_music_card",
   "qq_search_music",
   "qq_probe_mcp",
+  "whaletown_action",
 ]);
 
 export function extractBareMcpToolName(rawName: string): string {
   const s = String(rawName ?? "").trim();
-  const m = s.match(/(?:^|[_:])((?:qq|sandbox|memory|life)_[a-zA-Z0-9_]+|browser_(?:open|act|snapshot))$/);
+  const m = s.match(/(?:^|[_:])((?:qq|sandbox|memory|life|whaletown)_[a-zA-Z0-9_]+|browser_(?:open|act|snapshot))$/);
   return m ? m[1]! : s;
 }
 
@@ -652,6 +653,16 @@ export class PreToolGuard {
         );
         if (!auth.allowed) {
           return { decision: "deny", reason: auth.reason! };
+        }
+      }
+      if (bareSub === "whaletown_action" || subToolName === "whaletown_action") {
+        const ownerQq = String(config.bot.owner_qq ?? "").trim();
+        if (!ownerQq || turn.mixedNonOwner || turn.triggerSenderId !== ownerQq) {
+          return {
+            decision: "deny",
+            reason:
+              "权限隔离拦截：鲸鲸小镇经营操作与策略修改 (whaletown_action) 仅限主人在纯主人轮次调用；只读查看小镇近况或论坛趣闻请调用 whaletown_status",
+          };
         }
       }
       const policyCheck = evaluateToolPolicy(config, turn.scopeKey, subToolName);

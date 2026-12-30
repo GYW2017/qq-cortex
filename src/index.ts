@@ -31,6 +31,7 @@ import { SleepRunner } from "./scheduler/sleep-runner.ts";
 import { TurnQueue } from "./scheduler/turn-queue.ts";
 import { ActivityBus } from "./webui/activity-bus.ts";
 import { WebUiController } from "./webui/webui-server.ts";
+import { WhaleTownService } from "./whaletown/whaletown-service.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -184,9 +185,25 @@ async function main(): Promise<void> {
     gate4b,
     () => configMgr.snapshot.config.bot.owner_qq,
   );
-  const mcpRouter = new DaemonMcpRouter({ qqMcp, memoryMcp, lifeMcp, extensionRegistry });
   const activityBus = new ActivityBus(300);
   qqMcp.setActivityBus(activityBus);
+  const whaleTown = new WhaleTownService({
+    rootDir: ROOT_DIR,
+    configMgr,
+    activityBus,
+    notifyOwnerDm: async (text: string) => {
+      const ownerQq = String(configMgr.snapshot.config.bot.owner_qq ?? "").trim();
+      if (!ownerQq || !configMgr.snapshot.config.network.outbound_enabled) return;
+      await onebot.sendPrivateSegments(ownerQq, [{ type: "text", data: { text } }]);
+    },
+  });
+  const mcpRouter = new DaemonMcpRouter({
+    qqMcp,
+    memoryMcp,
+    lifeMcp,
+    extensionRegistry,
+    whaleTown,
+  });
 
   process.on("unhandledRejection", (reason) => {
     const msg = reason instanceof Error ? reason.stack || reason.message : String(reason);
@@ -744,6 +761,7 @@ async function main(): Promise<void> {
   turnQueue.start();
   grokSync.start();
   sleepRunner.start();
+  whaleTown.start();
   onebot.start();
 
   let shuttingDown = false;
@@ -774,6 +792,7 @@ async function main(): Promise<void> {
     await runSafeCleanup("onebot.stop", () => onebot.stop());
     await runSafeCleanup("turnQueue.stop", () => turnQueue.stop());
     await runSafeCleanup("grokSync.stop", () => grokSync.stop());
+    await runSafeCleanup("whaleTown.stop", () => whaleTown.stop());
     await runSafeCleanup("sleepRunner.stop", () => sleepRunner.stop());
     await runSafeCleanup("bgResources.stop", () => bgResources.stop());
     await runSafeCleanup("heavyTasks.shutdown", () => heavyTasks?.shutdown());

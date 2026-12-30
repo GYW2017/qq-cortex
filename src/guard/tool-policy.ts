@@ -19,6 +19,7 @@ export const TOOL_CAPABILITY_GROUPS: Record<string, readonly string[]> = {
   alarm: ["life_set_alarm", "life_update_alarm", "life_list_alarms", "life_cancel_alarm"],
   poke: ["qq_poke"],
   forward: ["qq_send_forward"],
+  whaletown: ["whaletown_status", "whaletown_action"],
 };
 
 export const TOOL_CAPABILITY_LABELS: Record<string, string> = {
@@ -32,6 +33,7 @@ export const TOOL_CAPABILITY_LABELS: Record<string, string> = {
   alarm: "定时提醒与闹钟",
   poke: "戳一戳互动",
   forward: "合并转发长文卡片",
+  whaletown: "鲸鲸小镇沙盒互动",
 };
 
 const CORE_ESSENTIAL_TOOLS = new Set([
@@ -138,6 +140,16 @@ export function evaluateToolPolicy(
       allowed: false,
       hidden: true,
       reason: "当前未启用本机 SearXNG 检索通道 (search.provider=default)，请使用默认联网检索工具",
+    };
+  }
+  if (
+    (bareName === "whaletown_status" || bareName === "whaletown_action") &&
+    !config.whaletown?.enabled
+  ) {
+    return {
+      allowed: false,
+      hidden: true,
+      reason: "当前未启用鲸鲸小镇集成 (whaletown.enabled=false)",
     };
   }
 

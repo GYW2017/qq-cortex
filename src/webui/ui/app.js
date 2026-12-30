@@ -1747,6 +1747,7 @@ const VISUAL_TOOL_CAPABILITIES = [
   ["voice", "语音回复"],
   ["alarm", "闹钟提醒"],
   ["poke", "戳一戳"],
+  ["whaletown", "鲸鲸小镇"],
 ];
 
 function ensureToolsPolicyDraft() {
