@@ -28,6 +28,8 @@ export interface ActiveTurnAuth {
   isGroup: boolean;
   triggerMsgId: string;
   triggerSenderId?: string;
+  /** 本轮混入了非主人消息（初始批次含非主人或运行中非主人插话）：按最低权限原则锁定，禁止任何中途插话提权 */
+  mixedNonOwner?: boolean;
   quotaMode?: "normal" | "stepdown" | "emergency";
   lastGeneratedPrompt?: string;
   lastReferenceImagePaths?: string[];

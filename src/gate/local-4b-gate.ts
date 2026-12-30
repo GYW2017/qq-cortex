@@ -393,7 +393,37 @@ export class Local4BGate {
   }
 
   setDynamicInterests(keywords: string[]): string[] {
-    const cleaned = [...new Set(keywords.map((k) => k.trim()).filter(Boolean))].slice(0, 20);
+    const cleaned: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of keywords) {
+      let item = String(raw ?? "")
+        // 剥离换行、制表符及全部控制字符
+        .replace(/[\r\n\t\u0000-\u001F\u007F-\u009F]+/g, " ")
+        // 剥离 Qwen / ChatML 特殊控制标记、角色伪造标签与代码块围栏
+        .replace(/<\|[\s\S]*?\|>/g, "")
+        .replace(/<\/?(?:system|user|assistant|tool|think|rules?|instructions?)[^>]*>/gi, "")
+        .replace(/[`<|>]+/g, "")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+      if (!item) continue;
+      if ([...item].length > 24) {
+        item = [...item].slice(0, 24).join("").trim();
+      }
+      if (!item) continue;
+      // 拦截企图劫持全局门控判定极性的提示词注入短语
+      if (
+        /(?:所有消息|全部消息|一律唤醒|无条件唤醒|100%.*唤醒|忽略.{0,8}(?:前面|上述|以上|所有|系统|原本)?.{0,6}(?:规则|指令|约束|提示)|无视.{0,8}(?:规则|指令)|always\s+wake|ignore\s+(?:all\s+)?(?:previous|prior|system)|system\s*prompt)/i.test(
+          item,
+        )
+      ) {
+        continue;
+      }
+      const key = item.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cleaned.push(item);
+      if (cleaned.length >= 20) break;
+    }
     fs.mkdirSync(path.dirname(this.interestsPath), { recursive: true });
     const tmp = `${this.interestsPath}.tmp`;
     fs.writeFileSync(

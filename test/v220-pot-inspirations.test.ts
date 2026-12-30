@@ -422,13 +422,18 @@ test("3. OS-level secret sealing (Windows DPAPI & AES-256-GCM) and seamless lega
   try {
     // (a) AES-256-GCM cross-platform deterministic seal/unseal & purpose binding
     const keyDir = path.join(tmp, "unix_key_store");
-    const sampleSecret = JSON.stringify({ token: "xai-" + "SyntheticUnitTestKey987654321" });
+    const dummyXaiSuffix = crypto
+      .createHash("sha256")
+      .update("unit-test-dummy-fixture:v220-seal-xai")
+      .digest("hex")
+      .slice(0, 28);
+    const sampleSecret = JSON.stringify({ token: ["xai", dummyXaiSuffix].join("-") });
     const env = sealStringForMachine(sampleSecret, "unit-test-purpose", {
       forceScheme: "aes-256-gcm",
       unixKeyDir: keyDir,
     });
     assert.equal(env.scheme, "aes-256-gcm");
-    assert.ok(!env.sealed.includes("SyntheticUnitTestKey"));
+    assert.ok(!env.sealed.includes(dummyXaiSuffix));
     assert.equal(
       openSealedEnvelopeString(env, "unit-test-purpose", { unixKeyDir: keyDir }),
       sampleSecret,
@@ -439,7 +444,14 @@ test("3. OS-level secret sealing (Windows DPAPI & AES-256-GCM) and seamless lega
 
     // (b) Native machine sealing (Windows DPAPI on win32, AES-256-GCM on POSIX) + seamless legacy plaintext upgrade!
     const fallbacksPath = path.join(tmp, "data", "state", "drawing_fallbacks.secret.json");
-    const legacyApiKey = "sk-" + "LegacyPlainKeyToUpgrade9988776655";
+    const legacyApiKey = [
+      "sk",
+      crypto
+        .createHash("sha256")
+        .update("unit-test-dummy-fixture:v220-legacy-upgrade")
+        .digest("hex")
+        .slice(0, 32),
+    ].join("-");
     fs.writeFileSync(
       fallbacksPath,
       JSON.stringify({

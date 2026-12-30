@@ -1433,14 +1433,15 @@ export class MediaResolver {
       }
     } else if (scopeKey.startsWith("private:")) {
       const expectedUid = scopeKey.slice("private:".length);
-      const selfQq = this.configMgr.snapshot.config.bot.self_qq;
       const senderObj = (msgData.sender ?? {}) as Record<string, unknown>;
-      const participants = new Set([
-        String(msgData.user_id ?? ""),
-        String(msgData.target_id ?? ""),
-        String(senderObj.user_id ?? ""),
-      ]);
-      if (msgType !== "private" || (!participants.has(expectedUid) && !participants.has(selfQq))) {
+      const participants = new Set(
+        [
+          String(msgData.user_id ?? "").trim(),
+          String(msgData.target_id ?? "").trim(),
+          String(senderObj.user_id ?? "").trim(),
+        ].filter(Boolean),
+      );
+      if (!expectedUid || msgType !== "private" || !participants.has(expectedUid)) {
         return null;
       }
     }

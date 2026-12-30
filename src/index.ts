@@ -14,6 +14,7 @@ import { ExtensionRegistry } from "./extensions/registry.ts";
 import { HardGuard } from "./gate/hard-guard.ts";
 import { Local4BGate } from "./gate/local-4b-gate.ts";
 import { PreToolGuard, type PreToolHookInput } from "./guard/pre-tool-hook.ts";
+import { IpcProcessSecretRegistry } from "./ipc/process-secrets.ts";
 import { LifeMcpService } from "./mcp/life-mcp.ts";
 import { MemoryMcpService } from "./mcp/memory-mcp.ts";
 import { QqMcpService } from "./mcp/qq-mcp.ts";
@@ -128,6 +129,7 @@ async function main(): Promise<void> {
   const stickersDir = path.join(ROOT_DIR, "data", "stickers");
 
   const ipcSecret = crypto.randomBytes(32).toString("hex");
+  const ipcSecretRegistry = new IpcProcessSecretRegistry();
   const ipcHost = initCfg.network.daemon_ipc_host;
   const ipcPort = initCfg.network.daemon_ipc_port;
 
@@ -208,7 +210,15 @@ async function main(): Promise<void> {
         sendImages: qqMcp.deliverTaskImages.bind(qqMcp),
         checkDraw: (turn, prompt) => drawingMgr.checkQuota(turn, configMgr.snapshot.config, prompt, {isBuiltinAgy:false}).allowed,
       })
-    : new AgySessionPool({ configMgr, db, agentHomeDir, stateDir, ipcPort, ipcSecret });
+    : new AgySessionPool({
+        configMgr,
+        db,
+        agentHomeDir,
+        stateDir,
+        ipcPort,
+        ipcSecret,
+        ipcSecretRegistry,
+      });
 
   const turnQueue = new TurnQueue({
     configMgr,
@@ -235,6 +245,7 @@ async function main(): Promise<void> {
           generatedRootDir: drawingMgr.generatedRootDir,
           ipcPort,
           ipcSecret,
+          ipcSecretRegistry,
           getTargetModel: () => sessionPool.targetChatModel,
           activityBus,
         })
@@ -259,6 +270,7 @@ async function main(): Promise<void> {
           generatedRootDir: drawingMgr.generatedRootDir,
           ipcPort,
           ipcSecret,
+          ipcSecretRegistry,
           getTargetModel: () => sessionPool.targetChatModel,
           activityBus,
           bgResources,
@@ -469,8 +481,24 @@ async function main(): Promise<void> {
         }
 
         if (req.method === "GET" && req.url === "/health") {
+          const hostSec = webUi.verifyHostBoundary(req);
+          if (!hostSec.ok) {
+            res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ ok: false, error: hostSec.reason ?? "Forbidden" }));
+            return;
+          }
+
+          res.writeHead(200, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          // 未携带本机管理台鉴权凭证时仅返回最小存活布尔值，绝不暴露 QQ 号、模型、配额与在途任务详情
+          if (!webUi.isRequestAuthenticated(req)) {
+            res.end(JSON.stringify({ ok: true }));
+            return;
+          }
+
           const q = sessionPool.getCurrentQuota();
-          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
           res.end(
             JSON.stringify({
               ok: true,
@@ -509,16 +537,16 @@ async function main(): Promise<void> {
           return;
         }
 
-        // 内部钩子与 MCP 路由均需恒时强校验随机进程密钥
+        const scopeHdr = String(req.headers["x-bot-agy-scope"] ?? "");
+        const procGenHdr = String(req.headers["x-bot-agy-proc-gen"] ?? "");
+
+        // 内部钩子与 MCP 路由均按子进程专属 procGen 恒时强校验单进程独立密钥（退出即吊销，禁止跨进程共用伪造）
         const auth = req.headers.authorization;
-        if (sessionPool.backend !== "agy" || !verifyIpcBearerHeader(auth, ipcSecret)) {
+        if (sessionPool.backend !== "agy" || !ipcSecretRegistry.verify(procGenHdr, auth)) {
           res.writeHead(401, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ decision: "deny", error: "Unauthorized IPC request" }));
           return;
         }
-
-        const scopeHdr = String(req.headers["x-bot-agy-scope"] ?? "");
-        const procGenHdr = String(req.headers["x-bot-agy-proc-gen"] ?? "");
 
         if (req.method === "POST" && req.url === "/internal/pre-tool") {
           const body = (await readJsonBody(req)) as PreToolHookInput;

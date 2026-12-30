@@ -2025,10 +2025,11 @@ export class QqMcpService {
     const ownerQq = String(cfg.bot.owner_qq ?? "").trim();
     const isOwnerPrivate =
       !turn.isGroup &&
+      !turn.mixedNonOwner &&
       Boolean(ownerQq) &&
       turn.scopeKey === `private:${ownerQq}` &&
       (!turn.triggerSenderId || turn.triggerSenderId === ownerQq);
-    const isOwnerTrigger = Boolean(ownerQq && turn.triggerSenderId === ownerQq);
+    const isOwnerTrigger = Boolean(ownerQq && !turn.mixedNonOwner && turn.triggerSenderId === ownerQq);
     const isOwnerAuthorized = isOwnerPrivate || isOwnerTrigger;
 
     // 1. 按优先级解析目标表情包 md5（md5 -> msg_id -> media_id -> last_sent）
@@ -4761,7 +4762,9 @@ export class QqMcpService {
       }
     }
 
-    const isOwner = turn.triggerSenderId === cfg.bot.owner_qq || turn.scopeKey === `private:${cfg.bot.owner_qq}`;
+    const isOwner =
+      !turn.mixedNonOwner &&
+      (turn.triggerSenderId === cfg.bot.owner_qq || turn.scopeKey === `private:${cfg.bot.owner_qq}`);
     if (sbxCfg.access_mode === "owner_only" && !isOwner) {
       return {
         ok: false,

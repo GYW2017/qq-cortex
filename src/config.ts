@@ -55,6 +55,7 @@ const ConfigSchema = z.object({
       ),
     daemon_ipc_port: z.number().int().min(1024).max(65535),
     outbound_enabled: z.boolean().default(true),
+    webui_password: z.string().default(""),
   }),
   models: z.object({
     backend: z.enum(["agy", "codex"]).default("agy"),
@@ -188,7 +189,7 @@ const ConfigSchema = z.object({
   script_sandbox: z
     .object({
       enabled: z.boolean().default(true),
-      access_mode: z.enum(["all", "owner_only"]).default("all"),
+      access_mode: z.enum(["all", "owner_only"]).default("owner_only"),
       timeout_ms: z.number().int().min(1000).max(60000).default(15000),
       group_cooldown_sec: z.number().int().min(0).max(3600).default(15),
       max_calls_per_turn: z.number().int().min(1).max(8).default(3),

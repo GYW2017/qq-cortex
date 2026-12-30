@@ -598,8 +598,36 @@ export class TurnQueue {
         .reverse()
         .find((x) => x.isDirect || x.msg.senderId === turn.triggerSenderId) ??
       steerable[steerable.length - 1]!;
-    turn.triggerMsgId = latestFocus.msg.platformMsgId;
-    turn.triggerSenderId = latestFocus.msg.senderId;
+    const ownerQq = String(this.configMgr.snapshot.config.bot.owner_qq ?? "").trim();
+    const steeredNonOwner = steerable.find((x) => !ownerQq || x.msg.senderId !== ownerQq);
+    const wasPureOwner =
+      Boolean(ownerQq) && !turn.mixedNonOwner && turn.triggerSenderId === ownerQq;
+
+    if (steeredNonOwner) {
+      turn.mixedNonOwner = true;
+    }
+
+    // 最低权限铁律（防插话提权）：
+    // 1) 若本轮原本包含非主人（!wasPureOwner），即使主人中途插话也绝不将 triggerSenderId 提升为主人；
+    // 2) 若本轮原本是纯主人轮次，但中途混入了非主人插话（steeredNonOwner），立即将权限身份降级为该非主人。
+    if (wasPureOwner) {
+      if (steeredNonOwner) {
+        turn.triggerSenderId = steeredNonOwner.msg.senderId;
+        turn.triggerMsgId = steeredNonOwner.msg.platformMsgId;
+      } else {
+        turn.triggerMsgId = latestFocus.msg.platformMsgId;
+        turn.triggerSenderId = latestFocus.msg.senderId;
+      }
+    } else {
+      turn.mixedNonOwner = true;
+      if (!ownerQq || latestFocus.msg.senderId !== ownerQq) {
+        turn.triggerSenderId = latestFocus.msg.senderId;
+        turn.triggerMsgId = latestFocus.msg.platformMsgId;
+      } else if (steeredNonOwner) {
+        turn.triggerSenderId = steeredNonOwner.msg.senderId;
+        turn.triggerMsgId = steeredNonOwner.msg.platformMsgId;
+      }
+    }
     if (steerable.some((x) => x.triggeredByHumanAt)) {
       turn.triggeredByHumanAt = true;
     }
@@ -1629,6 +1657,21 @@ export class TurnQueue {
     const smartEscalate =
       cfg.drawing?.smart_escalate_to_builtin !== false && smartDraw.shouldEscalateBuiltin;
 
+    const ownerQq = String(cfg.bot.owner_qq ?? "").trim();
+    const nonOwnerInBatch = batch.isGroup
+      ? batch.items.find((it) => !ownerQq || it.msg.senderId !== ownerQq)
+      : undefined;
+    const mixedNonOwner = Boolean(
+      batch.isGroup ? nonOwnerInBatch : !ownerQq || triggerItem.msg.senderId !== ownerQq,
+    );
+    const effectiveAuthSenderId =
+      batch.isGroup &&
+      nonOwnerInBatch &&
+      ownerQq &&
+      triggerItem.msg.senderId === ownerQq
+        ? nonOwnerInBatch.msg.senderId
+        : triggerItem.msg.senderId;
+
     const turnAuth: ActiveTurnAuth = {
       isMainChatTurn: true,
       scopeKey,
@@ -1638,7 +1681,8 @@ export class TurnQueue {
       conversationId: "",
       isGroup: batch.isGroup,
       triggerMsgId: triggerItem.msg.platformMsgId,
-      triggerSenderId: triggerItem.msg.senderId,
+      triggerSenderId: effectiveAuthSenderId,
+      mixedNonOwner,
       taskSources: humanItems.map(it => ({
         msgId: it.msg.platformMsgId, senderId: it.msg.senderId, direct: it.isDirect, humanAt: it.triggeredByHumanAt,
         replyToMsgId: it.msg.replyToMsgId, replyToSelf: it.replyToSelf,

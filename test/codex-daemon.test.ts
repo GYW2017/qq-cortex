@@ -166,7 +166,22 @@ test("Offline Codex daemon serves health and WebUI, preserves legacy settings an
         await pause(40);
       }
       assert.ok(ws.clients.size && fs.existsSync(path.join(root, "auth-checked")), "Daemon failed to start: " + output);
-      const health = await (await get("/health")).json();
+      const unauthHealth = await (await get("/health")).json();
+      assert.deepEqual(unauthHealth, { ok: true });
+      const loginGateHtml = await (await get("/")).text();
+      assert.match(loginGateHtml, /id="loginForm"/);
+      assert.doesNotMatch(loginGateHtml, /name="botagy-csrf"/);
+      const accessKey = fs.readFileSync(path.join(root, "data/state/webui_access.key"), "utf8").trim();
+      assert.ok(accessKey.length >= 16);
+      const loginRes = await get("/auth/webui-login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passcode: accessKey }),
+      });
+      assert.equal(loginRes.status, 200);
+      const cookie = loginRes.headers.get("set-cookie")?.split(";")[0] ?? "";
+      assert.match(cookie, /^botagy_ui_sess=[a-f0-9]+$/);
+      const health = await (await get("/health", { headers: { Cookie: cookie } })).json();
       assert.equal(health.ok, true);
       assert.equal(health.backend, "codex");
       assert.equal(health.configuredBackend, "codex");
@@ -179,7 +194,7 @@ test("Offline Codex daemon serves health and WebUI, preserves legacy settings an
       assert.equal((await get("/internal/mcp", { method: "POST" })).status, 401);
       assert.equal((await get("/api/webui/overview")).status, 403);
       assert.equal((await get("/api/webui/codex/models")).status, 403);
-      const html = await (await get("/")).text();
+      const html = await (await get("/", { headers: { Cookie: cookie } })).text();
       assert.match(html, /<option value="codex">/);
       const selects = new Map(Array.from(html.matchAll(/<select\b[^>]*\bid="(cfCodex\w+)"[^>]*>([\s\S]*?)<\/select>/g),
         m => [m[1], m[2]] as const));
@@ -195,7 +210,7 @@ test("Offline Codex daemon serves health and WebUI, preserves legacy settings an
       assert.ok(token);
       const api = async (route: string, body?: unknown, expected = 200) => {
         const res = await get("/api/webui/" + route, {
-          headers: { "X-BotAgy-Token": token, "Content-Type": "application/json" },
+          headers: { "X-BotAgy-Token": token, Cookie: cookie, "Content-Type": "application/json" },
           method: body ? "PUT" : "GET", body: body ? JSON.stringify(body) : undefined,
         });
         assert.equal(res.status, expected, route);
@@ -258,7 +273,7 @@ test("Offline Codex daemon serves health and WebUI, preserves legacy settings an
       assert.equal(saved.config.codex.sleep_model, "fixture-memory");
       assert.equal(saved.config.models.primary_model, legacy.models.primary_model);
       assert.equal((await api("overview")).activeChatModel, "other-model");
-      assert.equal((await (await get("/health")).json()).activeChatModel, "other-model");
+      assert.equal((await (await get("/health", { headers: { Cookie: cookie } })).json()).activeChatModel, "other-model");
       const pinned = await savePicks({ ...main, sleep_model: "fixture-model" });
       assert.equal(pinned.restartRequired, false);
       const separate = (await api("config")).config;
@@ -330,7 +345,7 @@ test("Offline Codex daemon serves health and WebUI, preserves legacy settings an
       assert.equal(changed.configuredBackend, "agy");
       assert.equal(changed.backend, "codex");
       assert.equal(changed.restartRequired, true);
-      const pending = await (await get("/health")).json();
+      const pending = await (await get("/health", { headers: { Cookie: cookie } })).json();
       assert.equal(pending.backend, "codex");
       assert.equal(pending.configuredBackend, "agy");
       assert.equal((await api("overview")).restartRequired, true);

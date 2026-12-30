@@ -13,6 +13,7 @@ import { parentPort, Worker, workerData } from "node:worker_threads";
 import zlib from "node:zlib";
 import { scopeToSafeDir, type AppConfig } from "../config.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import { buildAllowlistedChildEnv } from "../ipc/process-secrets.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -2214,11 +2215,12 @@ export class DrawingManager {
       userPrompt,
     ];
 
-    const grokEnv = { ...process.env };
-    if (subscriptionOnly) {
-      for (const key of Object.keys(grokEnv)) {
-        if (/_API_KEY$/i.test(key)) delete grokEnv[key];
-      }
+    const grokEnv = buildAllowlistedChildEnv({
+      proxy_url: proxyUrl,
+      no_proxy: noProxy,
+    });
+    if (!subscriptionOnly && process.env.XAI_API_KEY) {
+      grokEnv.XAI_API_KEY = process.env.XAI_API_KEY;
     }
     const { stdout } = await execFileAsync(grokBin, cliArgs, {
       cwd: workDir,
@@ -2226,13 +2228,7 @@ export class DrawingManager {
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       windowsHide: true,
-      env: {
-        ...grokEnv,
-        HTTP_PROXY: proxyUrl,
-        HTTPS_PROXY: proxyUrl,
-        ALL_PROXY: proxyUrl,
-        NO_PROXY: noProxy,
-      },
+      env: grokEnv,
     });
 
     const trimmedOut = stdout.trim();

@@ -4,6 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { attachBoundedJsonlReader, type BoundedJsonlHandle } from "../utils/bounded-jsonl.ts";
+import {
+  buildAllowlistedChildEnv,
+  type IpcProcessSecretRegistry,
+} from "../ipc/process-secrets.ts";
 import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import type { HeavyTaskLedgerStatus, RuntimeDB } from "../db.ts";
 import {
@@ -271,6 +275,7 @@ export class HeavyTaskManager {
   private readonly extraBrainRoot?: string;
   private readonly ipcPort: number;
   private readonly ipcSecret: string;
+  private readonly ipcSecretRegistry?: IpcProcessSecretRegistry;
   private readonly getTargetModel: () => string;
   private readonly activityBus?: ActivityBus;
   private readonly bgResources?: BackgroundResourceScheduler;
@@ -302,6 +307,7 @@ export class HeavyTaskManager {
     generatedRootDir: string;
     ipcPort: number;
     ipcSecret: string;
+    ipcSecretRegistry?: IpcProcessSecretRegistry;
     getTargetModel: () => string;
     activityBus?: ActivityBus;
     bgResources?: BackgroundResourceScheduler;
@@ -326,6 +332,7 @@ export class HeavyTaskManager {
     this.sealKeyDir = opts.sealKeyDir ? path.resolve(opts.sealKeyDir) : undefined;
     this.ipcPort = opts.ipcPort;
     this.ipcSecret = opts.ipcSecret;
+    this.ipcSecretRegistry = opts.ipcSecretRegistry;
     this.getTargetModel = opts.getTargetModel;
     this.activityBus = opts.activityBus;
     this.bgResources = opts.bgResources;
@@ -1199,6 +1206,7 @@ export class HeavyTaskManager {
       isGroup: turn.isGroup,
       triggerMsgId: turn.triggerMsgId,
       triggerSenderId: turn.triggerSenderId,
+      mixedNonOwner: turn.mixedNonOwner,
       explicitBuiltinDraw: explicitBuiltin,
       smartEscalatedDraw: !explicitBuiltin && unlockBuiltin,
       isDrawReworkTurn: Boolean(turn.isDrawReworkTurn || smartDraw.isRework),
@@ -1743,22 +1751,14 @@ export class HeavyTaskManager {
   ): Promise<HeavyWorkerRunOutput> {
     const cfg = this.configMgr.snapshot.config;
     const netCfg = cfg.network;
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
+    const procSecret = this.ipcSecretRegistry?.issue(input.procGen) ?? this.ipcSecret;
+    const env = buildAllowlistedChildEnv(netCfg, {
       BOT_AGY_IPC_PORT: String(this.ipcPort),
-      BOT_AGY_IPC_SECRET: this.ipcSecret,
+      BOT_AGY_IPC_SECRET: procSecret,
       BOT_AGY_SCOPE_KEY: input.scopeKey,
       BOT_AGY_PROC_GEN: input.procGen,
       BOT_AGY_ROLE_MODE: "heavy_worker",
-      NO_PROXY: netCfg.no_proxy,
-      no_proxy: netCfg.no_proxy,
-    };
-    if (netCfg.proxy_url) {
-      env.HTTP_PROXY = netCfg.proxy_url;
-      env.HTTPS_PROXY = netCfg.proxy_url;
-      env.http_proxy = netCfg.proxy_url;
-      env.https_proxy = netCfg.proxy_url;
-    }
+    });
 
     const args = [
       "--input-format",
@@ -1803,6 +1803,7 @@ export class HeavyTaskManager {
       const finish = (out: HeavyWorkerRunOutput, killChild: boolean) => {
         if (settled) return;
         settled = true;
+        this.ipcSecretRegistry?.revoke(input.procGen);
         if (watchdogTimer) clearTimeout(watchdogTimer);
         input.signal.removeEventListener("abort", onAbort);
         try {

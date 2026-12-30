@@ -67,6 +67,7 @@ test("2. Inbound private file registration, qq_prepare_file UTF-8 preview, cross
   const db = new RuntimeDB(path.join(tmp, "runtime.sqlite"));
   try {
     const cfgMgr = new ConfigManager(PROJECT_ROOT, { preferExample: true, skipAgentMirrorSync: true });
+    cfgMgr.snapshot.config.script_sandbox.access_mode = "all";
     const agentHome = path.join(tmp, "agent-home");
     const stateDir = path.join(tmp, "state");
     const stickersDir = path.join(tmp, "stickers");
@@ -350,6 +351,7 @@ test("3. End-to-end sandbox modification of Excel (.xlsx) and Word (.docx) files
   const db = new RuntimeDB(path.join(tmp, "runtime.sqlite"));
   try {
     const cfgMgr = new ConfigManager(PROJECT_ROOT, { preferExample: true, skipAgentMirrorSync: true });
+    cfgMgr.snapshot.config.script_sandbox.access_mode = "all";
     const agentHome = path.join(tmp, "agent-home");
     const stateDir = path.join(tmp, "state");
     const stickersDir = path.join(tmp, "stickers");

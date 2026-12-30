@@ -127,9 +127,15 @@ if (-not (Wait-LocalPort -Port 18790 -TimeoutSec 20)) {
     throw "BotAgy_Daemon failed to bind :18790 within 20s. Check $daemonErrLog"
 }
 $daemonHealth = $null
+$csrfFile = Join-Path $RootDir "data\state\webui_csrf.token"
 for ($i = 0; $i -lt 20; $i++) {
     try {
-        $h = Invoke-RestMethod -Uri "http://127.0.0.1:18790/health" -TimeoutSec 3
+        $hdrs = @{}
+        if (Test-Path $csrfFile) {
+            $tok = (Get-Content $csrfFile -Raw -ErrorAction SilentlyContinue).Trim()
+            if ($tok) { $hdrs["X-BotAgy-Token"] = $tok }
+        }
+        $h = Invoke-RestMethod -Uri "http://127.0.0.1:18790/health" -Headers $hdrs -TimeoutSec 3
         if ($h.ok) {
             $daemonHealth = $h
             if ($h.snowlumaWsConnected) { break }

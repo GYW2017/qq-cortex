@@ -927,13 +927,31 @@ test("7. WebUiController enforces Host/Origin/CSRF defenses and serves dashboard
       });
     });
 
-    // 1. Fetch index.html and extract injected CSRF token
-    const htmlResp = await fetch(`http://127.0.0.1:${port}/`);
+    // 1. Unauthenticated GET / shows passcode login gate without exposing CSRF token; login unlocks dashboard
+    const gateResp = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(gateResp.status, 200);
+    assert.equal(gateResp.headers.get("x-frame-options"), "DENY");
+    const gateHtml = await gateResp.text();
+    assert.match(gateHtml, /id="loginForm"/);
+    assert.doesNotMatch(gateHtml, /name="botagy-csrf"/);
+
+    const loginResp = await fetch(`http://127.0.0.1:${port}/auth/webui-login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passcode: webUi.getEffectiveAccessPasscode() }),
+    });
+    assert.equal(loginResp.status, 200);
+    const sessCookie = loginResp.headers.get("set-cookie")?.split(";")[0] ?? "";
+    assert.match(sessCookie, /^botagy_ui_sess=[a-f0-9]+$/);
+
+    const htmlResp = await fetch(`http://127.0.0.1:${port}/`, {
+      headers: { Cookie: sessCookie },
+    });
     assert.equal(htmlResp.status, 200);
     assert.equal(htmlResp.headers.get("x-frame-options"), "DENY");
     const html = await htmlResp.text();
     const m = html.match(/name="botagy-csrf"\s+content="([a-f0-9]+)"/);
-    assert.ok(m && m[1], "Expected injected CSRF token in index.html");
+    assert.ok(m && m[1], "Expected injected CSRF token in authenticated index.html");
     const csrf = m[1]!;
 
     // 2. Missing CSRF token on API must be 403

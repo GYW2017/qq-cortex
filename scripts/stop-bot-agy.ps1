@@ -15,9 +15,16 @@ if ($WaitIdleSec -gt 0) {
     $deadline = (Get-Date).AddSeconds($WaitIdleSec)
     $confirmedIdle = $false
     $healthReachable = $true
+    $csrfFile = Join-Path $StateDir "webui_csrf.token"
     while ((Get-Date) -lt $deadline) {
         try {
-            $h = Invoke-RestMethod -Uri "http://127.0.0.1:18790/health" -TimeoutSec 2 -ErrorAction Stop
+            $hdrs = @{}
+            if (Test-Path $csrfFile) {
+                $tok = (Get-Content $csrfFile -Raw -ErrorAction SilentlyContinue).Trim()
+                if ($tok) { $hdrs["X-BotAgy-Token"] = $tok }
+            }
+            $h = Invoke-RestMethod -Uri "http://127.0.0.1:18790/health" -Headers $hdrs -TimeoutSec 2 -ErrorAction Stop
+            if ($null -eq $h.queue) { break }
             $pendingScopes = if ($null -ne $h.queue.pendingScopes) { [int]($h.queue.pendingScopes) } else { 0 }
             $activeScopes = [int]($h.queue.activeScopes)
             $pendingCb = if ($null -ne $h.queue.pendingCallbacks) { [int]($h.queue.pendingCallbacks) } else { 0 }

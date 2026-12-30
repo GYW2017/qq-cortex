@@ -361,6 +361,18 @@ test("4. MCP sandbox_run_script + PreToolGuard read_file + qq_send_image end-to-
       triggerSenderId: "22334455",
     });
 
+    // Default config.example.toml access_mode is now "owner_only": non-owner group calls are denied until enabled
+    assert.equal(cfgMgr.snapshot.config.script_sandbox.access_mode, "owner_only");
+    const deniedUnderDefault = await router.dispatchToolCall(turnA, "sandbox_run_script", {
+      language: "javascript",
+      code: "console.log('should-not-run')",
+    });
+    assert.equal(deniedUnderDefault.isError, true);
+    assert.match(deniedUnderDefault.text, /owner_only/);
+
+    // Switch to access_mode = "all" to exercise full group-member quotas, cooldowns, and scope isolation
+    cfgMgr.snapshot.config.script_sandbox.access_mode = "all";
+
     const run1 = await router.dispatchToolCall(turnA, "sandbox_run_script", {
       language: "python",
       code: `

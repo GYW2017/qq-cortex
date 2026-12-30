@@ -5,6 +5,10 @@ import path from "node:path";
 import type { ConfigManager } from "../config.ts";
 import type { RuntimeDB } from "../db.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import {
+  buildAllowlistedChildEnv,
+  type IpcProcessSecretRegistry,
+} from "../ipc/process-secrets.ts";
 import { attachBoundedJsonlReader, type BoundedJsonlHandle } from "../utils/bounded-jsonl.ts";
 import type { AgentDriver, QuotaStatus, TurnExecutionResult } from "./types.ts";
 
@@ -168,6 +172,7 @@ export class AgySessionPool implements AgentDriver {
   private readonly agentHomeDir: string;
   private readonly ipcPort: number;
   private readonly ipcSecret: string;
+  private readonly ipcSecretRegistry?: IpcProcessSecretRegistry;
   private readonly quotaStatePath: string;
   private readonly workers = new Map<string, WarmWorker>();
   private readonly activeTurnsByProcGen = new Map<string, ActiveTurnAuth>();
@@ -183,12 +188,14 @@ export class AgySessionPool implements AgentDriver {
     stateDir: string;
     ipcPort: number;
     ipcSecret: string;
+    ipcSecretRegistry?: IpcProcessSecretRegistry;
   }) {
     this.configMgr = opts.configMgr;
     this.db = opts.db;
     this.agentHomeDir = path.resolve(opts.agentHomeDir);
     this.ipcPort = opts.ipcPort;
     this.ipcSecret = opts.ipcSecret;
+    this.ipcSecretRegistry = opts.ipcSecretRegistry;
     this.quotaStatePath = path.join(path.resolve(opts.stateDir), "quota_state.json");
     fs.mkdirSync(path.dirname(this.quotaStatePath), { recursive: true });
     this.ensureSleepDistillerAgentProfile();
@@ -259,23 +266,13 @@ export class AgySessionPool implements AgentDriver {
     return this.activeModelMode === "normal" ? cfg.models.primary_model : cfg.models.stepdown_model;
   }
 
-  private buildChildEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  private buildChildEnv(extra: Record<string, string>, procSecret?: string): NodeJS.ProcessEnv {
     const netCfg = this.configMgr.snapshot.config.network;
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
+    return buildAllowlistedChildEnv(netCfg, {
       BOT_AGY_IPC_PORT: String(this.ipcPort),
-      BOT_AGY_IPC_SECRET: this.ipcSecret,
-      NO_PROXY: netCfg.no_proxy,
-      no_proxy: netCfg.no_proxy,
+      BOT_AGY_IPC_SECRET: procSecret || this.ipcSecret,
       ...extra,
-    };
-    if (netCfg.proxy_url) {
-      env.HTTP_PROXY = netCfg.proxy_url;
-      env.HTTPS_PROXY = netCfg.proxy_url;
-      env.http_proxy = netCfg.proxy_url;
-      env.https_proxy = netCfg.proxy_url;
-    }
-    return env;
+    });
   }
 
   private async withScopeLock<T>(scopeKey: string, fn: () => Promise<T>): Promise<T> {
@@ -336,6 +333,7 @@ export class AgySessionPool implements AgentDriver {
     this.evictIdleIfNeeded();
 
     const procGen = `pg_${crypto.randomBytes(8).toString("hex")}`;
+    const procSecret = this.ipcSecretRegistry?.issue(procGen) ?? this.ipcSecret;
     const args = [
       "--input-format",
       "stream-json",
@@ -359,11 +357,14 @@ export class AgySessionPool implements AgentDriver {
       windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
-      env: this.buildChildEnv({
-        BOT_AGY_SCOPE_KEY: scopeKey,
-        BOT_AGY_PROC_GEN: procGen,
-        BOT_AGY_ROLE_MODE: "chat",
-      }),
+      env: this.buildChildEnv(
+        {
+          BOT_AGY_SCOPE_KEY: scopeKey,
+          BOT_AGY_PROC_GEN: procGen,
+          BOT_AGY_ROLE_MODE: "chat",
+        },
+        procSecret,
+      ),
     });
 
     let worker!: WarmWorker;
@@ -399,6 +400,7 @@ export class AgySessionPool implements AgentDriver {
     const finalizeWorkerTermination = (reasonSuffix: string) => {
       if (workerClosed) return;
       workerClosed = true;
+      this.ipcSecretRegistry?.revoke(procGen);
       if (this.workers.get(scopeKey) === worker) {
         this.workers.delete(scopeKey);
       }
@@ -745,14 +747,20 @@ export class AgySessionPool implements AgentDriver {
     ];
 
     return new Promise<T>((resolve, reject) => {
+      const oneShotProcGen = `sdpg_${crypto.randomBytes(8).toString("hex")}`;
+      const oneShotSecret = crypto.randomBytes(32).toString("hex");
       const child = spawn(cfg.models.agy_bin, args, {
         cwd: this.agentHomeDir,
         windowsHide: true,
         detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
-        env: this.buildChildEnv({
-          BOT_AGY_ROLE_MODE: "sleep_distill",
-        }),
+        env: this.buildChildEnv(
+          {
+            BOT_AGY_PROC_GEN: oneShotProcGen,
+            BOT_AGY_ROLE_MODE: "sleep_distill",
+          },
+          oneShotSecret,
+        ),
       });
 
       let settled = false;

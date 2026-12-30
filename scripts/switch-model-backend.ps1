@@ -17,7 +17,13 @@ $Utf8 = [Text.UTF8Encoding]::new($false)
 
 function Get-BotDaemonHealth {
     try {
-        return (Invoke-RestMethod -Uri $HealthUrl -TimeoutSec 3 -ErrorAction Stop)
+        $hdrs = @{}
+        $csrfFile = Join-Path $RootDir "data\state\webui_csrf.token"
+        if (Test-Path $csrfFile) {
+            $tok = (Get-Content $csrfFile -Raw -ErrorAction SilentlyContinue).Trim()
+            if ($tok) { $hdrs["X-BotAgy-Token"] = $tok }
+        }
+        return (Invoke-RestMethod -Uri $HealthUrl -Headers $hdrs -TimeoutSec 3 -ErrorAction Stop)
     } catch { return $null }
 }
 

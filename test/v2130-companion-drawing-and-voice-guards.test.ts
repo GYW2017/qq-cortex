@@ -153,7 +153,16 @@ test("v2.13.0-1: Public reference image fetcher blocks SSRF/credential leaks, re
       () => validatePublicReferenceImageUrl("https://cdn.example.com/a.png?rkey=secret123"),
       /敏感参数/,
     );
-    const fakeKey = "sk-proj-" + "K9mP4vQ8xL2nR7wT5jY3cH6bF1dN0sA";
+    const fakeKey = [
+      "sk",
+      "proj",
+      crypto
+        .createHash("sha256")
+        .update("unit-test-dummy-fixture:v2130-url-guard")
+        .digest("base64url")
+        .replace(/[-_]/g, "B")
+        .slice(0, 32),
+    ].join("-");
     assert.throws(
       () => validatePublicReferenceImageUrl(`https://cdn.example.com/${fakeKey}.png`),
       /敏感密钥/,

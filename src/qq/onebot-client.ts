@@ -1091,6 +1091,41 @@ export class OneBotClient extends EventEmitter {
     }
   }
 
+  /**
+   * 严格校验 OneBot `/get_msg` 返回的消息归属是否匹配当前 `scopeKey`：
+   * - 群聊：必须 `message_type === "group"` 且 `group_id` 完全一致；
+   * - 私聊：必须 `message_type === "private"` 且参与方必须包含当前会话对端 `expectedUid`（绝不能因包含机器人自身 `selfQq` 而放行其他私聊的消息）。
+   */
+  private matchesRemoteMsgScope(
+    scopeKey: string,
+    d: {
+      message_type?: unknown;
+      group_id?: unknown;
+      user_id?: unknown;
+      target_id?: unknown;
+      sender?: { user_id?: unknown };
+    },
+  ): boolean {
+    const msgType = String(d.message_type ?? "");
+    if (scopeKey.startsWith("group:")) {
+      const expectedGid = scopeKey.slice("group:".length);
+      return Boolean(expectedGid) && msgType === "group" && String(d.group_id ?? "") === expectedGid;
+    }
+    if (scopeKey.startsWith("private:")) {
+      const expectedUid = scopeKey.slice("private:".length);
+      if (!expectedUid || msgType !== "private") return false;
+      const participants = new Set(
+        [
+          String(d.user_id ?? "").trim(),
+          String(d.target_id ?? "").trim(),
+          String(d.sender?.user_id ?? "").trim(),
+        ].filter(Boolean),
+      );
+      return participants.has(expectedUid);
+    }
+    return false;
+  }
+
   private async resolveReplyTarget(
     scopeKey: string,
     replyMsgId: string,
@@ -1120,11 +1155,18 @@ export class OneBotClient extends EventEmitter {
     }
 
     const remote = await this.callApi<{
+      message_type?: string;
+      group_id?: number | string;
+      user_id?: number | string;
+      target_id?: number | string;
       sender?: { user_id?: number | string; card?: string; nickname?: string };
       raw_message?: string;
       message?: unknown;
     }>("/get_msg", { message_id: Number(replyMsgId) || replyMsgId });
     if (remote.ok && remote.data) {
+      if (!this.matchesRemoteMsgScope(scopeKey, remote.data)) {
+        return { senderId: "", senderName: "", snippet: "" };
+      }
       const sid = String(remote.data.sender?.user_id ?? "");
       const sname = String(remote.data.sender?.card || remote.data.sender?.nickname || sid);
       let snip = "";
@@ -1407,23 +1449,9 @@ export class OneBotClient extends EventEmitter {
     }
 
     const d = remote.data;
-    const msgType = String(d.message_type ?? "");
-    if (scopeKey.startsWith("group:")) {
-      const expectedGid = scopeKey.slice("group:".length);
-      if (msgType !== "group" || String(d.group_id ?? "") !== expectedGid) {
-        return { ok: false, text: "安全边界拦截：该 msg_id 不属于当前群聊会话，拒绝跨会话读取" };
-      }
-    } else if (scopeKey.startsWith("private:")) {
-      const expectedUid = scopeKey.slice("private:".length);
-      const selfQq = this.configMgr.snapshot.config.bot.self_qq;
-      const participants = new Set([
-        String(d.user_id ?? ""),
-        String(d.target_id ?? ""),
-        String(d.sender?.user_id ?? ""),
-      ]);
-      if (msgType !== "private" || (!participants.has(expectedUid) && !participants.has(selfQq))) {
-        return { ok: false, text: "安全边界拦截：该 msg_id 不属于当前私聊会话，拒绝跨会话读取" };
-      }
+    if (!this.matchesRemoteMsgScope(scopeKey, d)) {
+      const kindLabel = scopeKey.startsWith("group:") ? "群聊" : "私聊";
+      return { ok: false, text: `安全边界拦截：该 msg_id 不属于当前${kindLabel}会话，拒绝跨会话读取` };
     }
 
     const segs: OneBotSegment[] = Array.isArray(d.message) ? (d.message as OneBotSegment[]) : [];
@@ -1483,23 +1511,9 @@ export class OneBotClient extends EventEmitter {
 
     if (remote.ok && remote.data) {
       const d = remote.data;
-      const msgType = String(d.message_type ?? "");
-      if (scopeKey.startsWith("group:")) {
-        const expectedGid = scopeKey.slice("group:".length);
-        if (msgType !== "group" || String(d.group_id ?? "") !== expectedGid) {
-          return { ok: false, error: "安全边界拦截：该 msg_id 不属于当前群聊会话，拒绝跨会话读取" };
-        }
-      } else if (scopeKey.startsWith("private:")) {
-        const expectedUid = scopeKey.slice("private:".length);
-        const selfQq = this.configMgr.snapshot.config.bot.self_qq;
-        const participants = new Set([
-          String(d.user_id ?? ""),
-          String(d.target_id ?? ""),
-          String(d.sender?.user_id ?? ""),
-        ]);
-        if (msgType !== "private" || (!participants.has(expectedUid) && !participants.has(selfQq))) {
-          return { ok: false, error: "安全边界拦截：该 msg_id 不属于当前私聊会话，拒绝跨会话读取" };
-        }
+      if (!this.matchesRemoteMsgScope(scopeKey, d)) {
+        const kindLabel = scopeKey.startsWith("group:") ? "群聊" : "私聊";
+        return { ok: false, error: `安全边界拦截：该 msg_id 不属于当前${kindLabel}会话，拒绝跨会话读取` };
       }
 
       const segs: OneBotSegment[] = Array.isArray(d.message) ? (d.message as OneBotSegment[]) : [];

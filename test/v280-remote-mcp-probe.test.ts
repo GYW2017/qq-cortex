@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -434,7 +435,16 @@ test("v2.8.0-3: PreToolGuard + DaemonMcpRouter enforce strict owner-private-only
     assert.equal(storedAfter.rendered_text.includes(ephemeralSecret), false);
     assert.match(storedAfter.rendered_text, /\[REDACTED_MCP_TOKEN\]/);
 
-    // 4. SleepRunner compactTranscriptForMemoryDistill also scrubs unprobed Bearer / API tokens
+    // 4. SleepRunner compactTranscriptForMemoryDistill also scrubs unprobed Bearer / API tokens (constructed dynamically at runtime so zero static JWT literals exist on disk)
+    const dummyJwtSig = crypto
+      .createHash("sha256")
+      .update("unit-test-dummy-fixture:v280-jwt-sig")
+      .digest("base64url");
+    const dummyJwt = [
+      Buffer.from('{"alg":"HS256","typ":"JWT"}', "utf8").toString("base64url"),
+      Buffer.from('{"sub":"unit-test-123"}', "utf8").toString("base64url"),
+      dummyJwtSig,
+    ].join(".");
     db.insertMessage({
       scope_key: `private:${ownerQq}`,
       platform_msg_id: "88002",
@@ -442,8 +452,8 @@ test("v2.8.0-3: PreToolGuard + DaemonMcpRouter enforce strict owner-private-only
       sender_name: "主人",
       is_bot: 0,
       is_self: 0,
-      raw_text: "顺便记一下 Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
-      rendered_text: "顺便记一下 Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+      raw_text: `顺便记一下 Authorization: Bearer ${dummyJwt}`,
+      rendered_text: `顺便记一下 Authorization: Bearer ${dummyJwt}`,
       media_json: "[]",
       ts_ms: Date.now(),
     });
@@ -451,7 +461,7 @@ test("v2.8.0-3: PreToolGuard + DaemonMcpRouter enforce strict owner-private-only
       db.getRecentMessages(`private:${ownerQq}`, 10),
       { ownerQq },
     );
-    assert.equal(transcript.includes("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"), false);
+    assert.equal(transcript.includes(dummyJwtSig), false);
   } finally {
     db?.close();
     cleanupTmp(tmp);

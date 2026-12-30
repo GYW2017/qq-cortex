@@ -145,6 +145,9 @@ export class WebUiController {
   private readonly restartHandler?: () => Promise<void> | void;
   private restartRequested = false;
   readonly csrfToken: string;
+  readonly accessKey: string;
+  private readonly pendingLoginTickets = new Map<string, number>();
+  private readonly failedLoginTimestamps: number[] = [];
   private readonly sseClients = new Set<http.ServerResponse>();
 
   constructor(opts: {
@@ -192,6 +195,7 @@ export class WebUiController {
     this.getInFlightExtra = opts.getInFlightExtra;
     this.restartHandler = opts.restartHandler;
     this.csrfToken = this.loadOrCreatePersistentCsrfToken();
+    this.accessKey = this.loadOrCreatePersistentAccessKey();
 
     this.activityBus.on("activity", (evt: ActivityEvent) => {
       const frame = `data: ${JSON.stringify(evt)}\n\n`;
@@ -221,6 +225,99 @@ export class WebUiController {
     } catch {
       return crypto.randomBytes(24).toString("hex");
     }
+  }
+
+  private loadOrCreatePersistentAccessKey(): string {
+    const keyFile = path.join(this.rootDir, "data", "state", "webui_access.key");
+    try {
+      if (fs.existsSync(keyFile)) {
+        const saved = fs.readFileSync(keyFile, "utf8").trim();
+        if (saved.length >= 16 && saved.length <= 128) {
+          return saved;
+        }
+      }
+      fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+      const fresh = crypto.randomBytes(16).toString("hex");
+      fs.writeFileSync(keyFile, fresh, { encoding: "utf8", mode: 0o600 });
+      return fresh;
+    } catch {
+      return crypto.randomBytes(16).toString("hex");
+    }
+  }
+
+  public getEffectiveAccessPasscode(): string {
+    const configured = String(
+      this.configMgr.snapshot?.config?.network?.webui_password ?? "",
+    ).trim();
+    return configured || this.accessKey;
+  }
+
+  private constantTimeEquals(a: string, b: string): boolean {
+    if (!a || !b) return false;
+    const ba = Buffer.from(a, "utf8");
+    const bb = Buffer.from(b, "utf8");
+    if (ba.length !== bb.length) return false;
+    return crypto.timingSafeEqual(ba, bb);
+  }
+
+  private computeExpectedSessionCookie(): string {
+    return crypto
+      .createHmac("sha256", `${this.csrfToken}:${this.getEffectiveAccessPasscode()}`)
+      .update("botagy-webui-session-v1")
+      .digest("hex");
+  }
+
+  private hasValidSessionCookie(req: http.IncomingMessage): boolean {
+    const rawCookie = String(req.headers.cookie ?? "");
+    if (!rawCookie) return false;
+    for (const part of rawCookie.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const name = part.slice(0, idx).trim();
+      if (name !== "botagy_ui_sess") continue;
+      const val = part.slice(idx + 1).trim();
+      if (this.constantTimeEquals(val, this.computeExpectedSessionCookie())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public verifyHostBoundary(req: http.IncomingMessage): { ok: boolean; reason?: string } {
+    const urlObj = new URL(req.url ?? "/", "http://127.0.0.1");
+    return this.verifyLocalSecurity(req, urlObj, false);
+  }
+
+  public isRequestAuthenticated(req: http.IncomingMessage): boolean {
+    if (this.hasValidSessionCookie(req)) return true;
+    const hdrTok = String(req.headers["x-botagy-token"] ?? "").trim();
+    if (hdrTok && this.constantTimeEquals(hdrTok, this.csrfToken)) return true;
+    const hdrKey = String(req.headers["x-botagy-access-key"] ?? "").trim();
+    if (hdrKey && this.constantTimeEquals(hdrKey, this.getEffectiveAccessPasscode())) return true;
+    return false;
+  }
+
+  public mintOneTimeLoginTicket(): string {
+    const now = Date.now();
+    for (const [k, exp] of this.pendingLoginTickets.entries()) {
+      if (exp <= now) this.pendingLoginTickets.delete(k);
+    }
+    while (this.pendingLoginTickets.size >= 16) {
+      const oldest = this.pendingLoginTickets.keys().next().value;
+      if (!oldest) break;
+      this.pendingLoginTickets.delete(oldest);
+    }
+    const ticket = crypto.randomBytes(24).toString("hex");
+    this.pendingLoginTickets.set(ticket, now + 20_000);
+    return ticket;
+  }
+
+  private consumeOneTimeLoginTicket(ticket: string): boolean {
+    const clean = String(ticket ?? "").trim();
+    if (!/^[a-f0-9]{48}$/.test(clean)) return false;
+    const exp = this.pendingLoginTickets.get(clean);
+    this.pendingLoginTickets.delete(clean);
+    return typeof exp === "number" && exp > Date.now();
   }
 
   /** 防 DNS 重绑定与防跨站请求伪造 (CSRF) 校验 */
@@ -260,8 +357,11 @@ export class WebUiController {
       const queryTok =
         req.method === "GET" ? String(urlObj.searchParams.get("csrf") ?? "") : "";
       const provided = hdrTok || queryTok;
-      if (!provided || provided !== this.csrfToken) {
+      if (!provided || !this.constantTimeEquals(provided, this.csrfToken)) {
         return { ok: false, reason: "Invalid or missing WebUI CSRF token" };
+      }
+      if (req.headers.cookie && !this.hasValidSessionCookie(req)) {
+        return { ok: false, reason: "WebUI session expired or logged out" };
       }
     }
 
@@ -273,7 +373,10 @@ export class WebUiController {
     const urlObj = new URL(rawUrl, "http://127.0.0.1");
     const pathname = urlObj.pathname;
 
-    // 仅接管根路径、/dashboard、/ui/* 与 /api/webui/*
+    const isAuthRoute =
+      pathname === "/auth/webui-login" ||
+      pathname === "/auth/webui-logout" ||
+      pathname === "/auth/webui-ticket";
     const isStaticUi =
       pathname === "/" ||
       pathname === "/dashboard" ||
@@ -281,7 +384,7 @@ export class WebUiController {
       pathname.startsWith("/ui/");
     const isApi = pathname.startsWith("/api/webui/");
 
-    if (!isStaticUi && !isApi) {
+    if (!isStaticUi && !isApi && !isAuthRoute) {
       return false;
     }
 
@@ -291,8 +394,13 @@ export class WebUiController {
       return true;
     }
 
+    if (isAuthRoute) {
+      await this.handleAuthRoute(req, res, pathname);
+      return true;
+    }
+
     if (isStaticUi) {
-      this.serveStaticUi(pathname, res);
+      this.serveStaticUi(req, urlObj, pathname, res);
       return true;
     }
 
@@ -307,7 +415,129 @@ export class WebUiController {
     return true;
   }
 
-  private serveStaticUi(pathname: string, res: http.ServerResponse): void {
+  private async handleAuthRoute(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+  ): Promise<void> {
+    if (pathname === "/auth/webui-logout" && req.method === "POST") {
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Set-Cookie": "botagy_ui_sess=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+      });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (pathname === "/auth/webui-ticket" && req.method === "POST") {
+      if (!this.isRequestAuthenticated(req)) {
+        sendJson(res, 401, { ok: false, error: "Unauthorized ticket mint request" });
+        return;
+      }
+      const ticket = this.mintOneTimeLoginTicket();
+      sendJson(res, 200, { ok: true, ticket });
+      return;
+    }
+
+    if (pathname === "/auth/webui-login" && req.method === "POST") {
+      const now = Date.now();
+      while (
+        this.failedLoginTimestamps.length > 0 &&
+        now - this.failedLoginTimestamps[0]! > 60_000
+      ) {
+        this.failedLoginTimestamps.shift();
+      }
+      if (this.failedLoginTimestamps.length >= 8) {
+        sendJson(res, 429, {
+          ok: false,
+          error: "口令尝试过于频繁，请等待 1 分钟后再试（或运行 scripts/open-webui.ps1 一键打开）",
+        });
+        return;
+      }
+
+      let body: Record<string, unknown> = {};
+      try {
+        const chunks: Buffer[] = [];
+        for await (const c of req) {
+          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)));
+          if (chunks.reduce((n, b) => n + b.length, 0) > 8192) break;
+        }
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      } catch {
+        sendJson(res, 400, { ok: false, error: "无效的登录请求格式" });
+        return;
+      }
+
+      const provided = String(body.password ?? body.passcode ?? "").trim();
+      if (!provided || !this.constantTimeEquals(provided, this.getEffectiveAccessPasscode())) {
+        this.failedLoginTimestamps.push(now);
+        sendJson(res, 401, {
+          ok: false,
+          error:
+            "访问口令不正确（口令保存在本机 data/state/webui_access.key，也可直接运行 scripts/open-webui.ps1 免输登录）",
+        });
+        return;
+      }
+
+      this.failedLoginTimestamps.length = 0;
+      const sessVal = this.computeExpectedSessionCookie();
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Set-Cookie": `botagy_ui_sess=${sessVal}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
+      });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    sendJson(res, 405, { ok: false, error: "Method not allowed" });
+  }
+
+  private renderLoginGateHtml(): string {
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>qq-cortex 本地控制台登录</title>
+  <style>
+    :root { color-scheme: dark light; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #0f141c; color: #e6edf3; }
+    .card { width: min(400px, 90vw); background: #161d27; border: 1px solid #2a3545; border-radius: 14px; padding: 28px 26px; box-shadow: 0 16px 40px rgba(0,0,0,0.35); }
+    h1 { margin: 0 0 8px; font-size: 19px; font-weight: 600; }
+    p { margin: 0 0 18px; font-size: 13px; line-height: 1.55; color: #94a3b8; }
+    code { background: #0d1219; padding: 2px 6px; border-radius: 5px; font-size: 12px; color: #7dd3fc; }
+    input { box-sizing: border-box; width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0d1219; color: #f8fafc; font-size: 14px; outline: none; }
+    input:focus { border-color: #38bdf8; }
+    button { margin-top: 14px; width: 100%; padding: 10px 14px; border: 0; border-radius: 8px; background: #0284c7; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button:hover { background: #0369a1; }
+    button:disabled { opacity: 0.6; cursor: default; }
+    .err { margin-top: 12px; min-height: 18px; font-size: 12.5px; color: #f87171; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>qq-cortex 本地管理台</h1>
+    <p>请输入本机访问口令（默认保存在 <code>data/state/webui_access.key</code>，或直接运行 <code>scripts\\open-webui.ps1</code> 一键免输进入）。</p>
+    <form id="loginForm">
+      <input id="pwdInput" type="password" autocomplete="current-password" placeholder="输入 WebUI 访问口令" autofocus />
+      <button id="btnSubmit" type="submit">进入控制台</button>
+      <div id="errMsg" class="err"></div>
+    </form>
+  </div>
+  <script src="/ui/login.js"></script>
+</body>
+</html>`;
+  }
+
+  private serveStaticUi(
+    req: http.IncomingMessage,
+    urlObj: URL,
+    pathname: string,
+    res: http.ServerResponse,
+  ): void {
     if (pathname === "/favicon.ico") {
       res.writeHead(204);
       res.end();
@@ -315,6 +545,31 @@ export class WebUiController {
     }
 
     if (pathname === "/" || pathname === "/dashboard") {
+      const ticket = String(urlObj.searchParams.get("ticket") ?? "").trim();
+      if (ticket && this.consumeOneTimeLoginTicket(ticket)) {
+        const sessVal = this.computeExpectedSessionCookie();
+        res.writeHead(302, {
+          Location: pathname,
+          "Cache-Control": "no-store",
+          "Set-Cookie": `botagy_ui_sess=${sessVal}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
+        });
+        res.end();
+        return;
+      }
+
+      if (!this.isRequestAuthenticated(req)) {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy":
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
+        });
+        res.end(this.renderLoginGateHtml());
+        return;
+      }
+
       const htmlPath = path.join(UI_STATIC_DIR, "index.html");
       const rawHtml = fs.readFileSync(htmlPath, "utf8");
       const injected = rawHtml.replace("__BOTAGY_CSRF_TOKEN__", this.csrfToken);
@@ -331,7 +586,7 @@ export class WebUiController {
     }
 
     const rel = pathname.slice("/ui/".length);
-    if (rel !== "app.css" && rel !== "app.js") {
+    if (rel !== "app.css" && rel !== "app.js" && rel !== "login.js") {
       sendJson(res, 404, { ok: false, error: "Asset not found" });
       return;
     }

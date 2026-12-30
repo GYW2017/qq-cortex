@@ -8,6 +8,10 @@ import { attachBoundedJsonlReader, type BoundedJsonlHandle } from "../utils/boun
 import { scopeToSafeDir, type ConfigManager } from "../config.ts";
 import { detectValidImageBufferExt } from "../drawing/image-provider.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
+import {
+  buildAllowlistedChildEnv,
+  type IpcProcessSecretRegistry,
+} from "../ipc/process-secrets.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
 import {
   HeadlessBrowserSession,
@@ -240,6 +244,7 @@ export class BrowserTaskManager {
   private readonly extraScreenshotRoot?: string;
   private readonly ipcPort: number;
   private readonly ipcSecret: string;
+  private readonly ipcSecretRegistry?: IpcProcessSecretRegistry;
   private readonly getTargetModel: () => string;
   private readonly activityBus?: ActivityBus;
   private readonly workerFactory: BrowserWorkerFactory;
@@ -260,6 +265,7 @@ export class BrowserTaskManager {
     generatedRootDir: string;
     ipcPort: number;
     ipcSecret: string;
+    ipcSecretRegistry?: IpcProcessSecretRegistry;
     getTargetModel: () => string;
     activityBus?: ActivityBus;
     workerFactory?: BrowserWorkerFactory;
@@ -274,6 +280,7 @@ export class BrowserTaskManager {
     this.extraScreenshotRoot = opts.extraScreenshotRoot ? path.resolve(opts.extraScreenshotRoot) : undefined;
     this.ipcPort = opts.ipcPort;
     this.ipcSecret = opts.ipcSecret;
+    this.ipcSecretRegistry = opts.ipcSecretRegistry;
     this.getTargetModel = opts.getTargetModel;
     this.activityBus = opts.activityBus;
     this.stepTimeoutMs = opts.stepTimeoutMs ?? 180_000; // 单段连续操作限时 3 分钟（非整局寿命）
@@ -1058,22 +1065,14 @@ export class BrowserTaskManager {
   }): BrowserWorkerHandle {
     const cfg = this.configMgr.snapshot.config;
     const netCfg = cfg.network;
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
+    const procSecret = this.ipcSecretRegistry?.issue(opts.procGen) ?? this.ipcSecret;
+    const env = buildAllowlistedChildEnv(netCfg, {
       BOT_AGY_IPC_PORT: String(this.ipcPort),
-      BOT_AGY_IPC_SECRET: this.ipcSecret,
+      BOT_AGY_IPC_SECRET: procSecret,
       BOT_AGY_SCOPE_KEY: opts.scopeKey,
       BOT_AGY_PROC_GEN: opts.procGen,
       BOT_AGY_ROLE_MODE: "browser_worker",
-      NO_PROXY: netCfg.no_proxy,
-      no_proxy: netCfg.no_proxy,
-    };
-    if (netCfg.proxy_url) {
-      env.HTTP_PROXY = netCfg.proxy_url;
-      env.HTTPS_PROXY = netCfg.proxy_url;
-      env.http_proxy = netCfg.proxy_url;
-      env.https_proxy = netCfg.proxy_url;
-    }
+    });
 
     const args = [
       "--input-format",
@@ -1190,6 +1189,7 @@ export class BrowserTaskManager {
     });
 
     child.once("close", (code) => {
+      this.ipcSecretRegistry?.revoke(opts.procGen);
       if (pending) {
         const cur = pending;
         pending = null;
@@ -1207,6 +1207,7 @@ export class BrowserTaskManager {
     const destroy = (_reason: string) => {
       if (destroyed) return;
       destroyed = true;
+      this.ipcSecretRegistry?.revoke(opts.procGen);
       if (pending) {
         const cur = pending;
         pending = null;

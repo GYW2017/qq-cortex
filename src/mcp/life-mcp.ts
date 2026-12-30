@@ -342,21 +342,24 @@ export class LifeMcpService {
     const isOwnerPrivate =
       Boolean(ownerQq) &&
       !turn.isGroup &&
+      !turn.mixedNonOwner &&
       turn.scopeKey === `private:${ownerQq}` &&
       (!turn.triggerSenderId || turn.triggerSenderId === ownerQq);
 
     const verifyOwnerInGroupTurn = (): boolean => {
-      if (!ownerQq || !turn.isGroup) return false;
-      if (turn.triggerSenderId === ownerQq) {
-        if (!turn.triggerMsgId) return true;
-        const row = this.db.getMessageByPlatformId?.(turn.scopeKey, turn.triggerMsgId);
-        if (!row) return true;
-        return !row.is_recalled && row.sender_id === ownerQq;
+      if (!ownerQq || !turn.isGroup || turn.mixedNonOwner) return false;
+      if (turn.triggerSenderId !== ownerQq) return false;
+      if (
+        Array.isArray(turn.taskSources) &&
+        turn.taskSources.length > 0 &&
+        !turn.taskSources.every((s) => s.senderId === ownerQq)
+      ) {
+        return false;
       }
-      if (Array.isArray(turn.taskSources) && turn.taskSources.some((s) => s.senderId === ownerQq)) {
-        return true;
-      }
-      return false;
+      if (!turn.triggerMsgId) return true;
+      const row = this.db.getMessageByPlatformId?.(turn.scopeKey, turn.triggerMsgId);
+      if (!row) return true;
+      return !row.is_recalled && row.sender_id === ownerQq;
     };
 
     const requestedGid = String(args.group_id ?? "").trim();
@@ -367,9 +370,9 @@ export class LifeMcpService {
       args.codewords !== undefined ||
       args.group_rules !== undefined;
 
-    // 兼容纯全局动态兴趣词更新（仅在未传群专属参数、或主人在私聊不指定群号更新全局关注词时走旧分支）
+    // 兼容纯全局动态兴趣词更新（严格要求主人身份，拦截任何非主人私聊或混批群轮次）
     if (!hasPerGroupFields && Array.isArray(args.keywords)) {
-      if (turn.isGroup && ownerQq && !verifyOwnerInGroupTurn()) {
+      if (!isOwnerPrivate && !verifyOwnerInGroupTurn()) {
         return {
           ok: false,
           text: "权限拦截：注意力门控关注话题与规则仅限机器人主人修改",

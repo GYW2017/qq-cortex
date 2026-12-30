@@ -20,6 +20,8 @@ ntqq_data_dir = ""
 daemon_ipc_host = "127.0.0.1"
 daemon_ipc_port = 18790
 outbound_enabled = true
+# 可选：自定义本地 WebUI 访问口令（留空时自动生成 0600 本地密钥 data/state/webui_access.key，配合 scripts/open-webui.ps1 一键免输登录）
+webui_password = ""
 
 [models]
 # 可选 "agy" (Antigravity CLI) 或 "codex" (Codex CLI app-server)
@@ -169,9 +171,9 @@ max_watch_mb = 20
 
 [script_sandbox]
 # 注意：Python 分支基于进程内审计钩子 + 并发/磁盘/内存限额防护，并非 OS 虚拟化容器边界；
-# 若部署在完全不可信的公开大群环境，可将 access_mode 设为 "owner_only" 或 enabled = false
+# 默认仅限主人使用 ("owner_only")；若需在受信任熟人群向所有群友开放，可改为 "all"
 enabled = true
-access_mode = "all"
+access_mode = "owner_only"
 timeout_ms = 15000
 group_cooldown_sec = 15
 max_calls_per_turn = 3

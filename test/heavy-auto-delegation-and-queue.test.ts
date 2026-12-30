@@ -139,6 +139,7 @@ test("High-information auto-delegation & concurrent group subagent queue: multi-
   try {
     const cfgMgr = new ConfigManager(PROJECT_ROOT, { preferExample: true, skipAgentMirrorSync: true });
     const cfg = cfgMgr.snapshot.config;
+    cfg.script_sandbox.access_mode = "all";
     const agentHome = path.join(tmp, "agent-home");
     const stateDir = path.join(tmp, "state");
     const stickersDir = path.join(tmp, "stickers");

@@ -2,6 +2,26 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.17.0] - 2026-12-30
+
+### Security & Hardened
+- **Strict Owner Authorization & Injection Sanitization for Global Gate Interests (`src/mcp/life-mcp.ts` / `src/gate/local-4b-gate.ts`)**:
+  - Locked `life_update_interests(keywords=...)` global attention keyword updates to verified pure-owner turns across both private and group chats (previously non-owner private chats could update global keywords), and required all `taskSources` in a group turn to belong exclusively to `owner_qq`.
+  - Hardened `Local4BGate.setDynamicInterests` to strip newlines, control characters, ChatML/role delimiters (`<|...|>`, `<system>`, `<instructions>`), and backticks, cap each keyword at `<= 24` code points, and reject wildcard wake / prompt-injection phrases.
+- **Lowest-Privilege Turn Locking Against Mid-Turn Steering Escalation (`src/scheduler/turn-queue.ts` / `src/guard/pre-tool-hook.ts` / `src/mcp/qq-mcp.ts` / `src/scheduler/heavy-task-manager.ts`)**:
+  - Enforced a strict lowest-privilege invariant (`mixedNonOwner`) across initial message batching, `PreInvocation` mid-turn steering (`handlePreInvocation`), and background heavy workers: an owner chiming into a non-owner's active turn never elevates `triggerSenderId` to `owner_qq`, and a non-owner chiming into an owner's active group turn immediately downgrades effective turn authorization to non-owner.
+- **Strict Remote `/get_msg` Private Scope Ownership & Reply Target Scope Verification (`src/qq/onebot-client.ts` / `src/qq/media-resolver.ts`)**:
+  - Fixed private-chat `/get_msg` participant verification in `OneBotClient` (`expandForwardByMsgId`, `extractCardUrlByMsgId`) and `MediaResolver` (`refreshExpiredVideoUrlFromSnowLuma`) so presence of the bot's own `self_qq` no longer satisfies participant checks—`participants.has(expectedUid)` is now strictly required.
+  - Applied the same `matchesRemoteMsgScope` check inside `OneBotClient.resolveReplyTarget` so forged cross-group or cross-private `[CQ:reply,id=...]` segments cannot pull snippets from other conversations.
+- **Local WebUI Passcode Gate, Single-Use CLI Login Tickets & `/health` Telemetry Redaction (`src/webui/webui-server.ts` / `src/webui/ui/login.js` / `src/index.ts` / `scripts/*.ps1`)**:
+  - Added a local WebUI login gate backed by an auto-generated `0600` key (`data/state/webui_access.key`) or optional custom `network.webui_password`, issuing `HttpOnly; SameSite=Strict` session cookies via rate-limited `POST /auth/webui-login` and never exposing `<meta name="botagy-csrf">` to unauthenticated requests; updated `scripts/open-webui.ps1` to mint 20-second single-use `POST /auth/webui-ticket` URLs (`302` redirect) for zero-friction local launch.
+  - Applied `Host`/`Origin`/`Sec-Fetch-Site` boundary checks to `GET /health` and redacted unauthenticated responses to minimal `{"ok":true}` (full bot/model/quota/queue telemetry requires local WebUI auth headers or session cookie).
+- **Subprocess Environment Allowlisting & Per-Process Revocable IPC Bearer Secrets (`src/ipc/process-secrets.ts` / `src/drivers/agy-session-pool.ts` / `src/scheduler/heavy-task-manager.ts` / `src/browser/browser-task-manager.ts` / `src/drawing/image-provider.ts`)**:
+  - Replaced `...process.env` inheritance across `agy` and `grok` child processes with an explicit OS/CLI path & proxy allowlist (`buildAllowlistedChildEnv`), preventing ambient host environment variables from leaking into subprocesses.
+  - Replaced the shared daemon-wide IPC bearer secret with `IpcProcessSecretRegistry`, issuing a unique 256-bit random bearer token per subprocess `proc_gen` and revoking it immediately on worker exit or turn completion.
+- **Safer Default `owner_only` Script Sandbox Policy & Synthetic Test Entropy Fixtures (`src/config.ts` / `config/config.example.toml` / `test/*`)**:
+  - Changed the default `script_sandbox.access_mode` in `ConfigSchema` and `config/config.example.toml` from `"all"` to `"owner_only"` for safer out-of-the-box deployments, and replaced static high-entropy dummy strings in unit tests with runtime SHA-256 fixture derivations so static unpack scanners produce zero false-positive secret alerts.
+
 ## [2.16.8] - 2026-12-30
 
 ### Improved
