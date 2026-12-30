@@ -113,6 +113,10 @@ test("parseGrokMorningDigestResult enforces backend WebSearch verification and s
   });
   assert.equal(cmd.env.HTTPS_PROXY, "http://127.0.0.1:7890");
   assert.ok(cmd.args.includes("web_search"));
+  const userQueryArg = cmd.args[cmd.args.indexOf("-p") + 1]!;
+  assert.match(userQueryArg, /## 今日要闻/);
+  assert.match(userQueryArg, /## AI 专题/);
+  assert.match(userQueryArg, /## 值得继续看/);
 
   const streamStdout = [
     JSON.stringify({
@@ -139,15 +143,64 @@ test("parseGrokMorningDigestResult enforces backend WebSearch verification and s
     JSON.stringify({
       type: "result",
       is_error: false,
-      result: "```markdown\n" + SAMPLE_MORNING_DIGEST + "\n```",
+      result:
+        "我先按过去24至36小时检索国际与AI要闻，确认事实后再写入摘要。" + SAMPLE_MORNING_DIGEST,
     }),
   ].join("\n");
 
   const parsed = parseGrokMorningDigestResult(streamStdout);
   assert.equal(parsed.searchCount, 1);
   assert.equal(parsed.verifiedUrlCount, 3);
+  assert.ok(parsed.digestMarkdown.startsWith("## 今日要闻"), parsed.digestMarkdown.slice(0, 80));
   assert.match(parsed.digestMarkdown, /https:\/\/www\.news\.cn\/tech\/20261228\/sample1\.html/);
   assert.doesNotMatch(parsed.digestMarkdown, /unverified-fake-source\.example\.org/);
+  assert.doesNotMatch(parsed.digestMarkdown, /我先按过去24至36小时检索/);
+
+  // Resilient fallback when xAI cloud overrides system prompt and model uses alternative section titles + bold-period bullets
+  const altDigest = [
+    "**核实早报 · 北京时间 2026年12月30日**",
+    "",
+    "### 政策与市场",
+    "",
+    "1. **四类贷款贴息政策明确延续实施至2027年底。** 财政部等部门联合发布通知扩大经办机构范围并覆盖生活性服务业。 来源：新华社 https://www.news.cn/tech/20261228/sample1.html",
+    "2. **欧洲跨境电网互联韧性升级计划正式获批推进。** 多国能源监管机构签署联合备忘录以提升冬季极端天气跨区调峰能力。 来源：路透社 https://www.reuters.com/world/europe/grid-resilience-2026-12-28/",
+    "3. **全国算力骨干网绿电直供试点扩容至十二个枢纽节点。** 新增节点统一执行可再生能源消纳比例考核与低时延互联标准。",
+    "",
+    "### 人工智能与前沿科技",
+    "",
+    "4. **轻量化多模态视觉语言模型开源发布并支持端侧实时推理。** 新架构显著降低显存占用并在文档图表理解基准测试取得突破。 来源：HuggingFace https://huggingface.co/blog/multimodal-lite-2026",
+    "5. **主流开源推理引擎新增原生异步投机解码与前缀缓存复用优化。** 在高并发长上下文问答场景下吞吐率提升超过四成。",
+  ].join("\n");
+  const altStdout = [
+    JSON.stringify({
+      type: "tool_call",
+      subtype: "completed",
+      tool_call: {
+        function: {
+          arguments: { variant: "WebSearch", backend: true },
+          result: {
+            success: {
+              action: {
+                type: "search",
+                sources: [
+                  { type: "url", url: "https://www.news.cn/tech/20261228/sample1.html" },
+                  { type: "url", url: "https://www.reuters.com/world/europe/grid-resilience-2026-12-28/" },
+                  { type: "url", url: "https://huggingface.co/blog/multimodal-lite-2026" },
+                ],
+              },
+            },
+          },
+        },
+      },
+    }),
+    JSON.stringify({
+      type: "result",
+      is_error: false,
+      result: altDigest,
+    }),
+  ].join("\n");
+  const altParsed = parseGrokMorningDigestResult(altStdout);
+  assert.ok(altParsed.digestMarkdown.startsWith("### 政策与市场"));
 
   const noSearchStdout = JSON.stringify({
     type: "result",

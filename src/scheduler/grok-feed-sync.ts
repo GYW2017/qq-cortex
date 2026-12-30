@@ -507,12 +507,21 @@ export function stripQqGroupSensitiveMorningBullets(
 }
 
 function splitRawBulletHeadlineAndDetail(rawBulletBody: string): { headline: string; detail: string } {
+  const trimmedBody = rawBulletBody.trim();
   // Grok 标准格式为 `**标题**：正文`（标题内部本身可能含冒号，优先按 `**：` 切分）
-  const boldSplit = /^\*\*([\s\S]+?)\*\*\s*[：:]\s*([\s\S]*)$/.exec(rawBulletBody.trim());
+  const boldSplit = /^\*\*([\s\S]+?)\*\*\s*[：:]\s*([\s\S]*)$/.exec(trimmedBody);
   if (boldSplit) {
     return {
       headline: cleanInlineNewsItemText(boldSplit[1]!),
       detail: cleanInlineNewsItemText(boldSplit[2]!),
+    };
+  }
+  // 兼容 `1. **标题。** 正文` 或 `- **标题** 正文`（句号在加粗块内、后接空格与正文）
+  const boldSpaceSplit = /^\*\*([^*\n]{6,80}?)[。！？.!?]?\*\*\s+([\s\S]+)$/.exec(trimmedBody);
+  if (boldSpaceSplit) {
+    return {
+      headline: cleanInlineNewsItemText(boldSpaceSplit[1]!),
+      detail: cleanInlineNewsItemText(boldSpaceSplit[2]!),
     };
   }
   const cleaned = cleanInlineNewsItemText(rawBulletBody);

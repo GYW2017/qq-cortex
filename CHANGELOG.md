@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.16.4] - 2026-12-30
+
+### Fixed & Hardened
+- **Grok CLI `<user_query>` Prompt Delivery & Resilient Morning Brief Parsing (`src/drivers/grok-search.ts` / `src/scheduler/grok-feed-sync.ts`)**:
+  - Embedded full task, formatting, anti-injection, and rate-limit budget instructions directly into the `-p` (`<user_query>`) payload across `grokMorningDigestCommand`, `grokQuotaResetWatchCommand`, `grokXSearchCommand`, and `grokSearchCommand` (alongside `--system-prompt-override`) so xAI server-side coding-agent system-prompt overrides cannot strip section templates (`## 今日要闻` / `## AI 专题` / `## 值得继续看`), Beijing-time rules, or the 1–2 boolean query quota-watch budget.
+  - Hardened `parseGrokMorningDigestResult` and `splitRawBulletHeadlineAndDetail` to prefer the final `assistant` turn block over multi-turn concatenated `result` text, cleanly strip single-line glued tool narration before headings, verify `open_page` URLs in addition to `search.sources`, and gracefully distill multi-section verified Chinese digests even when alternative Markdown section titles or bold-period (`**标题。** 正文`) bullets are emitted.
+
 ## [2.16.3] - 2026-12-29
 
 ### Added & Hardened
