@@ -721,7 +721,7 @@ async function fetchDirectWithPinnedLookup(
 }
 
 /** 零外部依赖的本地 HTTP 代理请求封装（支持 HTTPS CONNECT 隧道 + Web Response 流式转换） */
-async function fetchViaLocalHttpProxy(
+export async function fetchViaLocalHttpProxy(
   targetUrl: string,
   proxyUrlStr: string,
   init: RequestInit = {},
@@ -829,31 +829,41 @@ async function fetchViaLocalHttpProxy(
       tlsSock = tls.connect({
         socket,
         servername: target.hostname,
+        ALPNProtocols: ["http/1.1"],
       });
       tlsSock.on("error", (err) => fail(err));
-
-      httpsReq = https.request(
-        {
-          hostname: target.hostname,
-          port: targetPort,
-          method,
-          path: `${target.pathname}${target.search}`,
-          headers: {
-            ...rawHeaders,
-            Host: target.host,
+      tlsSock.once("secureConnect", () => {
+        if (settled) return;
+        // Use http.request over the already-encrypted TLSSocket (https.request with agent:false
+        // instantiates https.Agent which ignores options.createConnection and dials target:443 directly!)
+        const singleSocketAgent = new (class extends http.Agent {
+          override createConnection(): net.Socket {
+            return tlsSock!;
+          }
+        })({ keepAlive: false, maxSockets: 1 });
+        httpsReq = http.request(
+          {
+            hostname: target.hostname,
+            port: targetPort,
+            method,
+            path: `${target.pathname}${target.search}`,
+            headers: {
+              ...rawHeaders,
+              Host: target.host,
+              Connection: "close",
+            },
+            agent: singleSocketAgent,
           },
-          agent: false,
-          createConnection: () => tlsSock!,
-        },
-        (res) => {
-          if (settled) return;
-          settled = true;
-          signal?.removeEventListener("abort", onAbort);
-          resolve(buildDecodedWebResponse(res, method));
-        },
-      );
-      httpsReq.on("error", (err) => fail(err));
-      httpsReq.end();
+          (res) => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener("abort", onAbort);
+            resolve(buildDecodedWebResponse(res, method));
+          },
+        );
+        httpsReq.on("error", (err) => fail(err));
+        httpsReq.end();
+      });
     });
     connectReq.end();
   });

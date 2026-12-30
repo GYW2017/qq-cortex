@@ -146,7 +146,7 @@ const ConfigSchema = z.object({
     quota_reset_peak_window: z
       .string()
       .regex(/^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/)
-      .default("05:00-09:30"),
+      .default("05:00-10:30"),
     quota_reset_peak_interval_min: z.number().int().min(5).max(180).default(10),
     quota_reset_dm_owner: z.boolean().default(true),
     quota_reset_broadcast_groups: z.array(z.string()).default([]),

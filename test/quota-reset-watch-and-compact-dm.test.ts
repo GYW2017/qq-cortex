@@ -6,8 +6,11 @@ import test from "node:test";
 import { ConfigManager } from "../src/config.ts";
 import { RuntimeDB } from "../src/db.ts";
 import {
+  buildDeterministicQuotaResetSummaryZh,
   decodeXSnowflakeTimestampMs,
+  extractRadarResetCandidatesFromHtml,
   formatBeijingTimestampMin,
+  grokCheckQuotaResets,
   parseGrokQuotaResetWatchResult,
 } from "../src/drivers/grok-search.ts";
 import {
@@ -306,4 +309,122 @@ test("GrokFeedSync sends compact morning brief to owner DM and deduplicates 25-m
   clockMs += 9 * 60_000; // +21 min in off-peak (>= 20m) -> scans!
   await sync.maybeRunQuotaResetWatch();
   assert.equal(offPeakScanCount, 1);
+});
+
+test("Dual-engine grokCheckQuotaResets catches coded confirmation tweets via structured radar + FxTwitter verification and blocks spoofed authors", async () => {
+  const nowMs = Date.parse("2026-12-30T01:45:00Z"); // 09:45 UTC+8
+  const codedConfirmMs = Date.parse("2026-12-30T01:37:03Z"); // 09:37 UTC+8
+  const prevScheduleMs = Date.parse("2026-12-29T00:58:05Z");
+  const spoofedMs = Date.parse("2026-12-30T01:40:00Z");
+
+  const confirmId = makeSnowflakeId(codedConfirmMs, 11n);
+  const prevScheduleId = makeSnowflakeId(prevScheduleMs, 22n);
+  const spoofedId = makeSnowflakeId(spoofedMs, 33n);
+
+  const codexRadarHtml = `<!doctype html><html><head><script type="application/json">${JSON.stringify({
+    feed: {
+      events: [
+        {
+          kind: "reset_scheduled",
+          scope: { plans: ["all"], windows: ["unknown"] },
+          confirmationSources: [
+            {
+              handle: "thsottiaux",
+              postId: confirmId,
+              url: `https://x.com/thsottiaux/status/${confirmId}`,
+            },
+          ],
+          source: {
+            handle: "thsottiaux",
+            postId: prevScheduleId,
+            url: `https://x.com/thsottiaux/status/${prevScheduleId}`,
+          },
+          text: "@mgeorgi We will reset again tomorrow",
+        },
+      ],
+    },
+  })}</script></head><body></body></html>`;
+
+  const agyRadarHtml = `<!doctype html><html><head><script type="application/json">${JSON.stringify({
+    feed: {
+      events: [
+        {
+          kind: "reset_completed",
+          scope: { plans: ["all"], windows: ["weekly"] },
+          source: {
+            handle: "_mohansolo",
+            postId: spoofedId,
+            url: `https://x.com/_mohansolo/status/${spoofedId}`,
+          },
+          text: "Spoofed entry whose actual X author is someone else",
+        },
+      ],
+    },
+  })}</script></head><body></body></html>`;
+
+  const cands = extractRadarResetCandidatesFromHtml(codexRadarHtml, "codex");
+  assert.equal(cands.find((c) => c.statusId === confirmId)?.kind, "reset_now");
+  assert.equal(cands.find((c) => c.statusId === prevScheduleId)?.kind, "reset_announce");
+
+  const summarySample = buildDeterministicQuotaResetSummaryZh({
+    platform: "codex",
+    kind: "reset_now",
+    handle: "thsottiaux",
+    tweetText:
+      "OK. We're going, will be propagated by 6pm PST. Last one for a bit, make it count and happy holidays to you all.",
+    scopePlans: ["all"],
+  });
+  assert.match(summarySample, /北京时间 10:00 \(6pm PST\)/);
+  assert.match(summarySample, /近期最后一次重置/);
+
+  const res = await grokCheckQuotaResets({
+    rootDir: ".",
+    network: { proxy_url: "", no_proxy: "" },
+    seenStatusIds: [prevScheduleId],
+    minTimestampMs: nowMs - 18 * 3600_000,
+    now: new Date(nowMs),
+    fetchFn: async (url: string) => {
+      if (url.startsWith("https://didcodexreset.com")) {
+        return new Response(codexRadarHtml, { status: 200 });
+      }
+      if (url.startsWith("https://agyreset.com")) {
+        return new Response(agyRadarHtml, { status: 200 });
+      }
+      if (url === `https://api.fxtwitter.com/thsottiaux/status/${confirmId}`) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            tweet: {
+              id: confirmId,
+              text: "OK. We're going, will be propagated by 6pm PST. Last one for a bit, make it count and happy holidays to you all.",
+              author: { screen_name: "thsottiaux" },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === `https://api.fxtwitter.com/_mohansolo/status/${spoofedId}`) {
+        // Simulate author mismatch / impersonation -> must be rejected!
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            tweet: {
+              id: spoofedId,
+              text: "Fake tweet",
+              author: { screen_name: "random_impersonator" },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0]?.platform, "codex");
+  assert.equal(res.items[0]?.kind, "reset_now");
+  assert.equal(res.items[0]?.statusId, confirmId);
+  assert.equal(res.items[0]?.postedAtBj, "2026-12-30 09:37");
+  assert.match(res.items[0]!.summaryZh, /北京时间 10:00/);
 });

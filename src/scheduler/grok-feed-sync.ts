@@ -56,9 +56,12 @@ interface SyncState {
 }
 
 const BASELINE_KNOWN_QUOTA_STATUS_IDS = [
+  "2136233307503525904",
+  "2137338978378641753",
   "2137657618319728735",
   "2137685978311720999",
   "2137714741552595054",
+  "2138086935554113935",
 ];
 
 export function formatQuotaResetBroadcast(items: QuotaResetTweetItem[]): string {

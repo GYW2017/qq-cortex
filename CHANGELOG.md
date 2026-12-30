@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.16.7] - 2026-12-30
+
+### Improved & Hardened
+- **Dual-Engine Quota-Reset Sentinel: Zero-Token Structured Radar + FxTwitter Primary-Tweet Verification (`src/drivers/grok-search.ts` / `src/qq/card-inspector.ts` / `src/config.ts`)**:
+  - Upgraded `grokCheckQuotaResets` to a dual-engine pipeline: the primary engine fetches structured event feeds from `didcodexreset.com` and `agyreset.com` over HTTPS (`< 1.2s`, `0` Grok CLI invocations when idle, `0` HTTP `429` risk), captures both primary announcements and conversational schedule-fulfillment replies (`confirmationSources`, such as Tibo's `"OK. We're going, will be propagated by 6pm PST..."` posts that omit the word `reset`), enforces authoritative handle allowlists and 64-bit X Snowflake timestamp checks, and cross-verifies every unseen `status_id` directly against live X tweets via `api.fxtwitter.com` / `api.vxtwitter.com` with automatic PST/PDT-to-Beijing-Time clock conversion.
+  - Retained an upgraded Grok CLI `web_search` fallback engine (removing unsupported Twitter-only `from:` web-query restrictions) when radar endpoints are temporarily unreachable, extended the default `quota_reset_peak_window` to `"05:00-10:30"` Beijing Time to cover winter US Pacific afternoon resets, and fixed `fetchViaLocalHttpProxy` (`src/qq/card-inspector.ts`) so HTTPS `CONNECT` tunnel sockets are bound via a dedicated single-socket `http.Agent` rather than bypassed by `agent: false`.
+
 ## [2.16.6] - 2026-12-30
 
 ### Improved

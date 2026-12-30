@@ -23,13 +23,13 @@
 5. **热聊零停顿双缓冲睡眠记忆蒸馏与两段式证据防幻觉 (`SleepRunner`)**
    - 长期记忆全部采用透明可读的 Markdown 文件（`memory/public/{groups,people,surfing,diary/<gid>}` 与 `memory/private/<qq>/notes.md`），群聊间按群分桶隔离、群聊与非主人私聊在代码层 100% 物理隔离；人物印象卡支持**本人逐字原话证据核验**、**两段式回复偏好晋升（明确要求即刻生效，隐式习惯需跨 2 条独立消息佐证才转正）**、**长期特征与 7 天自动衰减近期话题分层**以及**消息撤回联动记忆回滚/降级**。
 6. **纯本机零隧道每日简略热讯与 X 官号额度重置分时盯梢 (`GrokFeedSync` + `grokCheckQuotaResets`)**
-   - 无需公网入站隧道或外部桥接，直接复用本机代理环境下的 Grok CLI 定时生成每日早报（私聊与配置群统一投递单屏凝练简略快讯，完整正文归档本地 `memory/public/surfing/` 供追问深读），并支持分时变频巡检 X 上 Antigravity / Codex 一手官号额度重置与预告推文（早高峰 `05:00-09:30` 自动加密巡检、其余时段降频省流，内置 `WebSearch` 后端来源交叉核验与 64-bit Snowflake `status_id` 时间戳硬去重，WebUI 支持按群独立勾选播报开关）。
+   - 无需公网入站隧道或外部桥接，直接复用本机代理环境下的 Grok CLI 定时生成每日早报（私聊与配置群统一投递单屏凝练简略快讯，完整正文归档本地 `memory/public/surfing/` 供追问深读），并采用「HTTPS 结构化雷达直连 + FxTwitter 原帖交叉核验 + Grok CLI 搜索兜底」双引擎分时变频巡检反重力 / Codex 一手官号额度重置与预告动态（早高峰 `05:00-10:30` 自动加密巡检、其余时段降频省流，内置 64-bit Snowflake `status_id` 时间戳硬去重与美西 `PST/PDT` 自动转北京时间，WebUI 支持按群独立勾选播报开关）。
 7. **五层纵深安全防御、单次 DNS 绑定防重绑定、本机凭据 DPAPI 密封与前后台动态资源退让 (Defense-in-Depth)**
    - Agent Schema 源头裁剪系统高危工具、`PreToolUse` 默认拒绝白名单 + `fs.realpathSync` 会话媒体目录牢笼、不可伪造的父子进程世代令牌 (`proc_gen`)、常驻子进程 `4 MiB` 有界 JSONL 防炸帧流读取器 (`boundedJsonLines`)、外链直连 Socket `lookup` 单次公网 DNS 强绑定（零 TOCTOU DNS Rebinding 时间窗）、带 1GB/64MB 资源配额与零特权栈帧隔离的无网 Python/Node 脚本沙箱、本机敏感密钥 Windows DPAPI / `0600` AES-256-GCM 落盘加密密封、双层凭据与 `U+FFFD` 乱码出站护栏、主聊优先的 `BackgroundResourceScheduler` 动态资源退让调度，以及仅监听本机回环的 Host/Origin/CSRF/CSP 防护 WebUI。
 
 ---
 
-## 核心工具与 WebUI 能力速查 (`v2.16.6`)
+## 核心工具与 WebUI 能力速查 (`v2.16.7`)
 
 | 模块 | 代表工具 / 配置项 | 说明与安全机制 |
 | :--- | :--- | :--- |
@@ -38,7 +38,7 @@
 | **多模态看图听音与外链解析** | `qq_prepare_media` (`crop_region`) / `qq_read_forward` / `qq_inspect_card` | 支持静态图（可选 `crop_region="x,y,w,h"` 高清局部放大并拦截 APNG/动态 WebP 误裁单帧）、中性灰底多帧 GIF `2×2` 动作拼图（黑白透明字均清晰）、本机离线 `Paraformer` 语音转写、MP4 短视频、套娃合并转发，以及 X (Twitter) 视频多图 / B 站 / 可选 `yt-dlp` 短视频单次公网 DNS 强绑定解析 |
 | **AI 画师质检闭环与沙箱工坊** | `qq_draw_fallback` / `generate_image` / `qq_inspect_draft_image` / `sandbox_run_script` / `qq_resend_pending_image` | 简单图走 Grok 套餐省额度，多图融合/左右不对称/带字/返工自动升档内置 `generate_image`，配合 `2.5x` 局部放大并排质检板与尾魔数防残图校验；零外网 Python/Node 沙箱支持 `PyAV` 视频按秒抠帧画圈与 GIF 合成；OneBot 超时未发出的成品图支持 1 小时内零算力秒补发 |
 | **后台分身与密封成果补领** | `qq_dispatch_task` / `qq_list_tasks(claim_task_id=...)` / `qq_browser_game` | 重活与无头浏览器实机评测后台异步排队不卡主聊；未确认送达的分身报告以本机 AES-256-GCM 密封暂存 24 小时（确认送达即焚、级联撤回即毁），原发起人可零算力一键补领 |
-| **零隧道每日早报与额度重置盯梢** | `[grok_sync]` (`local_brief_fallback_*` / `quota_reset_*`) | 纯本机 Grok CLI 定时编译每日单气泡通顺简略早报（每条 `45~70` 字原生简讯、整篇约 `850~1,150` 字，完整长文归档 `memory/public/surfing/`）；早高峰 `05:00-09:30` `10m` / 常规 `20m` 分时变频盯梢 X 上反重力与 Codex 官号额度重置（Snowflake 时间戳 + `WebSearch` 来源硬核验），WebUI 支持按群独立开关播报 |
+| **零隧道每日早报与额度重置盯梢** | `[grok_sync]` (`local_brief_fallback_*` / `quota_reset_*`) | 纯本机 Grok CLI 定时编译每日单气泡通顺简略早报（每条 `45~70` 字原生简讯、整篇约 `850~1,150` 字，完整长文归档 `memory/public/surfing/`）；早高峰 `05:00-10:30` `10m` / 常规 `20m` 双引擎分时变频盯梢反重力与 Codex 官号额度重置（HTTPS 结构化雷达 + FxTwitter 官方原帖交叉核验 + Snowflake 时间戳硬去重，连不含 `reset` 字眼的口语兑现帖也能秒级捕获，异常时自动回退 Grok CLI 搜索），WebUI 支持按群独立开关播报 |
 | **主人私聊运维与记忆闹钟** | `qq_probe_mcp` / `qq_cross_group_digest` / `memory_*` / `life_*` | `qq_probe_mcp`（仅限主人私聊）支持 Streamable HTTP / SSE 远程 MCP 在线握手体检且临时 Bearer Token 自动落库掩码；支持 `once/daily/weekly/interval` 零漂移闹钟与按群物理隔离的 Markdown 记忆抽屉 |
 
 ---

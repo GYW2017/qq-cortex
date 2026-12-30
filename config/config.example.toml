@@ -128,11 +128,11 @@ poll_interval_sec = 60
 # 由本机 Grok CLI 走本地代理定时生成并推送当日早报（若同时配置了外部桥接，则作为超时自动兜底）
 local_brief_fallback_enabled = true
 local_brief_fallback_time = "08:00"
-# 由本机 Grok CLI 定时巡检 X 上反重力 (@_mohansolo/@antigravity) 与 GPT/Codex (@thsottiaux) 一手额度重置推文并按群开关选择性播报（支持早高峰自动变频加密）
+# 双引擎实时巡检反重力 (@_mohansolo/@antigravity) 与 GPT/Codex (@thsottiaux) 一手额度重置动态（HTTPS 结构化雷达 + FxTwitter 原帖交叉核验为主力、本机 Grok CLI 搜索兜底，支持早高峰自动变频加密）
 quota_reset_watch_enabled = false
 quota_reset_watch_interval_min = 20
 quota_reset_peak_enabled = true
-quota_reset_peak_window = "05:00-09:30"
+quota_reset_peak_window = "05:00-10:30"
 quota_reset_peak_interval_min = 10
 quota_reset_dm_owner = true
 quota_reset_broadcast_groups = []
