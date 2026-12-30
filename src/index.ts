@@ -364,6 +364,27 @@ async function main(): Promise<void> {
     void qqMcp.retryPendingSocialNotifications().catch((err) => {
       console.warn("[OneBot] retryPendingSocialNotifications error:", err instanceof Error ? err.message : String(err));
     });
+    void onebot
+      .catchUpMissedRecentDirectMessages()
+      .then((res) => {
+        if (res.recoveredDirect > 0 || res.backfilledContext > 0) {
+          console.log(
+            `[OneBot] Reconnect 60s catch-up: recoveredDirect=${res.recoveredDirect} backfilledContext=${res.backfilledContext} scopes=${res.recoveredScopes.join(",") || "none"}`,
+          );
+        }
+        if (res.recoveredDirect > 0) {
+          activityBus.push({
+            kind: "inbound",
+            summary: `[重连漏接补捞] 已自动回捞重连空窗期内 ${res.recoveredDirect} 条直达呼叫 (${res.recoveredScopes.join(", ")})`,
+          });
+        }
+      })
+      .catch((err) => {
+        console.warn(
+          "[OneBot] catchUpMissedRecentDirectMessages error:",
+          err instanceof Error ? err.message : String(err),
+        );
+      });
   });
   onebot.on("disconnected", () => {
     console.warn("[OneBot] WebSocket disconnected; reconnecting...");

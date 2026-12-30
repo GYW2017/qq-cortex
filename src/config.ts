@@ -56,6 +56,7 @@ export const ConfigSchema = z.object({
     daemon_ipc_port: z.number().int().min(1024).max(65535),
     outbound_enabled: z.boolean().default(true),
     webui_password: z.string().default(""),
+    reconnect_catchup_sec: z.number().int().min(0).max(300).default(60),
   }),
   models: z.object({
     backend: z.enum(["agy", "codex"]).default("agy"),

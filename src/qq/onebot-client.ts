@@ -230,6 +230,7 @@ export class OneBotClient extends EventEmitter {
   private reconnectAttempt = 0;
   private stopped = false;
   private wsConnected = false;
+  private catchUpInFlight = false;
 
   constructor(opts: {
     configMgr: ConfigManager;
@@ -900,6 +901,247 @@ export class OneBotClient extends EventEmitter {
       payload,
     );
     return Array.isArray(res.data?.messages) ? res.data!.messages! : [];
+  }
+
+  /**
+   * 守护进程启动或 OneBot WebSocket 闪断重连后，自动扫描最近 `reconnect_catchup_sec`（默认 60 秒）窗口内漏接的人类直达呼叫：
+   * - 仅对未入库 (`!getMessageByPlatformId`)、未撤回 (`!isMessageRecalled`)、未被机器人自身引用回复过的人类直达消息（`@机器人` / 引用回复机器人 / 直呼名字别称，以及主人私聊）触发补接唤醒；
+   * - 同窗口内前置漏接的普通群消息/附图先静默回填至 SQLite（不触发冷群闲聊），确保后续漏接的 `@` 引用提问能 100% 关联到刚发的原图 `img_xxx`；
+   * - 严格过滤黑名单群、纯静默群与同群其他机器人 (`peer_bots`)，单会话单次重连最多补唤醒最新 3 条直达消息（由 `TurnQueue` 自动合并为单轮回复）。
+   */
+  async catchUpMissedRecentDirectMessages(opts?: {
+    nowMs?: number;
+    windowSec?: number;
+  }): Promise<{
+    scannedScopes: number;
+    backfilledContext: number;
+    recoveredDirect: number;
+    recoveredScopes: string[];
+  }> {
+    const cfg = this.configMgr.snapshot.config;
+    const windowSec = Math.min(
+      300,
+      Math.max(0, Math.trunc(opts?.windowSec ?? cfg.network.reconnect_catchup_sec ?? 60)),
+    );
+    if (windowSec <= 0 || this.stopped || this.catchUpInFlight || !cfg.network.outbound_enabled) {
+      return {
+        scannedScopes: 0,
+        backfilledContext: 0,
+        recoveredDirect: 0,
+        recoveredScopes: [],
+      };
+    }
+
+    this.catchUpInFlight = true;
+    try {
+      const nowMs = opts?.nowMs ?? Date.now();
+      const minTsMs = nowMs - windowSec * 1000;
+      const maxTsMs = nowMs + 15_000;
+      const selfQq = String(cfg.bot.self_qq ?? "").trim();
+      const ownerQq = String(cfg.bot.owner_qq ?? "").trim();
+      const botNamesLower = [cfg.bot.primary_name, ...(cfg.bot.aliases ?? [])]
+        .map((s) => String(s ?? "").trim().toLowerCase())
+        .filter(Boolean);
+
+      const groupMap = await this.getGroupNameMap(true);
+      if (this.stopped || groupMap.size === 0) {
+        return {
+          scannedScopes: 0,
+          backfilledContext: 0,
+          recoveredDirect: 0,
+          recoveredScopes: [],
+        };
+      }
+
+      const activeGroupIds = [...groupMap.keys()].filter(
+        (gid) =>
+          /^\d{4,20}$/.test(gid) &&
+          !cfg.gate.blocked_groups.includes(gid) &&
+          !cfg.gate.silent_groups.includes(gid),
+      );
+
+      const targets: Array<{ scopeKey: string; isGroup: boolean; id: string }> = activeGroupIds.map(
+        (gid) => ({
+          scopeKey: `group:${gid}`,
+          isGroup: true,
+          id: gid,
+        }),
+      );
+      if (/^\d{4,20}$/.test(ownerQq)) {
+        targets.push({
+          scopeKey: `private:${ownerQq}`,
+          isGroup: false,
+          id: ownerQq,
+        });
+      }
+
+      let scannedScopes = 0;
+      let backfilledContext = 0;
+      let recoveredDirect = 0;
+      const recoveredScopeSet = new Set<string>();
+
+      const extractSelfReplyTargetIds = (ev: Record<string, unknown>): string[] => {
+        const ids: string[] = [];
+        if (Array.isArray(ev.message)) {
+          for (const seg of ev.message as Array<{ type?: unknown; data?: Record<string, unknown> }>) {
+            if (seg?.type === "reply") {
+              const rid = String(seg.data?.id ?? "").trim();
+              if (rid) ids.push(rid);
+            }
+          }
+        } else if (typeof ev.raw_message === "string") {
+          for (const m of ev.raw_message.matchAll(/\[CQ:reply,id=([^,\]]+)/g)) {
+            if (m[1]) ids.push(m[1].trim());
+          }
+        }
+        return ids;
+      };
+
+      const batchSize = 4;
+      for (let i = 0; i < targets.length && !this.stopped; i += batchSize) {
+        const slice = targets.slice(i, i + batchSize);
+        await Promise.all(
+          slice.map(async (target) => {
+            if (this.stopped) return;
+            const rawList = target.isGroup
+              ? await this.fetchGroupHistory(target.id, 15)
+              : await this.fetchFriendHistory(target.id, 8);
+            scannedScopes += 1;
+            if (rawList.length === 0) return;
+
+            const sorted = [...rawList]
+              .filter((ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === "object"))
+              .sort((a, b) => Number(a.time ?? 0) - Number(b.time ?? 0));
+
+            const selfRepliedIds = new Set<string>();
+            const selfTimestampsMs: number[] = [];
+            for (const ev of sorted) {
+              const senderObj = ev.sender as Record<string, unknown> | undefined;
+              const sid = String(ev.user_id ?? senderObj?.user_id ?? "").trim();
+              if (sid !== selfQq) continue;
+              const tSec = Number(ev.time ?? 0);
+              if (Number.isFinite(tSec) && tSec > 0) {
+                selfTimestampsMs.push(tSec * 1000);
+              }
+              for (const rid of extractSelfReplyTargetIds(ev)) {
+                selfRepliedIds.add(rid);
+              }
+            }
+
+            const pendingDirects: ParsedInboundMessage[] = [];
+            const seenInBatch = new Set<string>();
+
+            for (const ev of sorted) {
+              if (this.stopped) return;
+              const midStr = String(ev.message_id ?? ev.real_id ?? "").trim();
+              if (!midStr || seenInBatch.has(midStr)) continue;
+              seenInBatch.add(midStr);
+
+              const tSec = Number(ev.time ?? 0);
+              const evTsMs = Number.isFinite(tSec) && tSec > 0 ? tSec * 1000 : 0;
+              if (evTsMs < minTsMs || evTsMs > maxTsMs) continue;
+              if (this.db.isMessageRecalled(target.scopeKey, midStr)) continue;
+              if (this.db.getMessageByPlatformId(target.scopeKey, midStr)) continue;
+
+              const parsed = await this.parseMessageEvent(ev, {
+                overrideScopeKey: target.scopeKey,
+              });
+              if (!parsed) continue;
+
+              const isSelf = parsed.senderId === selfQq;
+              const isPeerBot = cfg.gate.peer_bots.includes(parsed.senderId);
+              const parentRecalled = Boolean(
+                parsed.replyToMsgId &&
+                  this.db.isMessageRecalled(target.scopeKey, parsed.replyToMsgId),
+              );
+              const alreadyRepliedBySelf = target.isGroup
+                ? selfRepliedIds.has(parsed.platformMsgId)
+                : selfTimestampsMs.some((st) => st >= parsed.tsMs);
+
+              let isRecoverableDirect = false;
+              if (!isSelf && !isPeerBot && !parentRecalled && !alreadyRepliedBySelf) {
+                if (!target.isGroup) {
+                  isRecoverableDirect = parsed.senderId === ownerQq;
+                } else {
+                  const speakerLower = extractCleanAuthorText(
+                    parsed.authorText ?? parsed.rawText,
+                  ).toLowerCase();
+                  const mentionsName = botNamesLower.some((n) => speakerLower.includes(n));
+                  const replyToSelf =
+                    parsed.replyToSenderId !== "" && parsed.replyToSenderId === selfQq;
+                  const exclusivelyMentionsOthers =
+                    parsed.mentionedUserIds.length > 0 && !parsed.mentionsSelf;
+                  isRecoverableDirect =
+                    parsed.mentionsSelf ||
+                    (!exclusivelyMentionsOthers && (replyToSelf || mentionsName));
+                }
+              }
+
+              if (isRecoverableDirect) {
+                pendingDirects.push(parsed);
+              } else {
+                const inserted = this.db.insertBackfilledMessage({
+                  scope_key: target.scopeKey,
+                  platform_msg_id: parsed.platformMsgId,
+                  sender_id: parsed.senderId,
+                  sender_name:
+                    isSelf && (!parsed.senderName || parsed.senderName === selfQq)
+                      ? cfg.bot.primary_name
+                      : parsed.senderName,
+                  is_bot: isSelf || isPeerBot ? 1 : 0,
+                  is_self: isSelf ? 1 : 0,
+                  raw_text: parsed.rawText,
+                  rendered_text: parsed.renderedText,
+                  reply_to_msg_id: parsed.replyToMsgId,
+                  media_json: JSON.stringify(parsed.mediaIds),
+                  ts_ms: parsed.tsMs,
+                });
+                if (inserted) backfilledContext += 1;
+              }
+            }
+
+            if (pendingDirects.length === 0) return;
+
+            const overflow = pendingDirects.length > 3 ? pendingDirects.slice(0, -3) : [];
+            for (const oldDirect of overflow) {
+              const inserted = this.db.insertBackfilledMessage({
+                scope_key: target.scopeKey,
+                platform_msg_id: oldDirect.platformMsgId,
+                sender_id: oldDirect.senderId,
+                sender_name: oldDirect.senderName,
+                is_bot: 0,
+                is_self: 0,
+                raw_text: oldDirect.rawText,
+                rendered_text: oldDirect.renderedText,
+                reply_to_msg_id: oldDirect.replyToMsgId,
+                media_json: JSON.stringify(oldDirect.mediaIds),
+                ts_ms: oldDirect.tsMs,
+              });
+              if (inserted) backfilledContext += 1;
+            }
+
+            const toTrigger = pendingDirects.slice(-3);
+            for (const msg of toTrigger) {
+              if (this.stopped) return;
+              if (this.db.isMessageRecalled(target.scopeKey, msg.platformMsgId)) continue;
+              if (this.db.getMessageByPlatformId(target.scopeKey, msg.platformMsgId)) continue;
+              this.emit("inboundMessage", msg);
+              recoveredDirect += 1;
+              recoveredScopeSet.add(target.scopeKey);
+            }
+          }),
+        );
+      }
+
+      return {
+        scannedScopes,
+        backfilledContext,
+        recoveredDirect,
+        recoveredScopes: [...recoveredScopeSet],
+      };
+    } finally {
+      this.catchUpInFlight = false;
+    }
   }
 
   /**

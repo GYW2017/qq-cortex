@@ -22,6 +22,8 @@ daemon_ipc_port = 18790
 outbound_enabled = true
 # 可选：自定义本地 WebUI 访问口令（留空时自动生成 0600 本地密钥 data/state/webui_access.key，配合 scripts/open-webui.ps1 一键免输登录）
 webui_password = ""
+# 启动或 OneBot WebSocket 断线重连后自动回捞最近 N 秒内漏接的人类直达呼叫（@ / 引用回复机器人 / 喊名字；0 = 关闭）
+reconnect_catchup_sec = 60
 
 [models]
 # 可选 "agy" (Antigravity CLI) 或 "codex" (Codex CLI app-server)

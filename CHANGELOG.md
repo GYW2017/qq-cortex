@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.2] - 2026-12-30
+
+### Added
+- **Startup & WebSocket Reconnect 60s Missed Direct-Call Catch-Up (`src/qq/onebot-client.ts` / `src/index.ts` / `src/config.ts`)**:
+  - Added `OneBotClient.catchUpMissedRecentDirectMessages` (configurable via `network.reconnect_catchup_sec = 60`, `0` to disable): automatically scans active groups and owner private chat upon daemon startup or OneBot WebSocket reconnect to recover human `@` mentions, replies to the bot, direct name calls, and owner DMs missed during brief restart/disconnect gaps.
+  - Chronologically backfills preceding gap context messages (including images posted seconds before a quoting `@` question so `img_xxx` media references resolve intact) without triggering ambient cold-group chatter, while enforcing strict SQLite `(scope_key, platform_msg_id)` deduplication, recall-tombstone checks, `peer_bots` / `blocked_groups` / `silent_groups` exclusions, and self-reply anti-repeat checks.
+
 ## [2.18.1] - 2026-12-30
 
 ### Improved
