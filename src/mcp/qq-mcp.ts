@@ -3241,6 +3241,51 @@ export class QqMcpService {
     }
 
     let finalText = res.text;
+    if (
+      res.ok &&
+      Array.isArray(res.registerableImagePaths) &&
+      res.registerableImagePaths.length > 0
+    ) {
+      const registeredIds: string[] = [];
+      for (let i = 0; i < Math.min(8, res.registerableImagePaths.length); i++) {
+        const entry = res.registerableImagePaths[i]!;
+        if (!entry.localPath || !fs.existsSync(entry.localPath)) continue;
+        try {
+          const st = fs.statSync(entry.localPath);
+          const imgHash = crypto
+            .createHash("sha1")
+            .update(`${turn.scopeKey}::${path.basename(entry.localPath)}`)
+            .digest("hex")
+            .slice(0, 10);
+          const cardImgId = `img_card_${imgHash}_${String(i + 1).padStart(2, "0")}`;
+          this.db.upsertMediaItem({
+            media_id: cardImgId,
+            scope_key: turn.scopeKey,
+            kind: "image",
+            md5: "",
+            file_ref: "",
+            file_name: path.basename(entry.localPath),
+            file_hash: "",
+            url: targetUrl,
+            package_id: "",
+            emoji_id: "",
+            sub_type: 0,
+            size_bytes: st.size,
+            duration_sec: 0,
+            local_path: entry.localPath,
+            source_msg_id: msgId,
+            source_forward_id: "",
+            created_ms: Date.now(),
+          });
+          registeredIds.push(cardImgId);
+        } catch {
+          /* non-fatal media registration error */
+        }
+      }
+      if (registeredIds.length >= 3 && !turn.isHeavyBackgroundWorker && this.heavyTasks) {
+        finalText += `\n[多页长图防超时派单指引] 已将上述 ${registeredIds.length} 张高清页面拼图注册为当前会话媒体编号：${JSON.stringify(registeredIds)}。\n注意：主会话单轮连读 ≥3 张图片会触发防超时拦截！若只需看开头几页可用 read_file 读第 1~2 张；若需通读全文全部页面逐条审阅（严禁再去启动沙盒浏览器慢慢滚动），请立即调用 qq_dispatch_task(media_ids=${JSON.stringify(registeredIds)}, ack_text="收到！这篇公众号是纯图长文，我已经把全部页面提取成高清拼图交给后台小分身逐页通读啦，读完马上跟你细盘！", task_brief="...") 交后台分身一次性读完全部页面！`;
+      }
+    }
     if (res.ok && res.videoLocalPath && fs.existsSync(res.videoLocalPath)) {
       try {
         const st = fs.statSync(res.videoLocalPath);

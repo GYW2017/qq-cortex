@@ -2,6 +2,15 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.5] - 2027-01-01
+
+### Added & Improved
+- **WeChat Official Account (`mp.weixin.qq.com`) Deep Extraction, `8 MiB` Streaming HTML Prefix Reader & Multi-Page Image-Post `2×2` Stitching (`src/qq/card-inspector.ts` / `src/mcp/qq-mcp.ts`)**:
+  - Upgraded `CardInspector` webpage reading from a `512 KiB` hard cutoff to an `8 MiB` streaming UTF-8 prefix reader (`readBoundedTextPrefix`), eliminating `"卡片网页体积过大或读取超时"` failures on modern WeChat Official Account pages that inline `4.2–5.5 MiB` of `__INLINE_SCRIPT__` bundles before/after `#js_content`.
+  - Added `extractWeChatArticleData` for `mp.weixin.qq.com` articles: extracts exact `#activity-name` title, `#js_name` account name, Beijing publish timestamp, `msg_source_url` ("阅读原文" original link), balanced `#js_content` / `#js_image_desc` Markdown (stripping inline JS/QR-code footer noise), and explicit environment-verification / deleted-article diagnostics.
+  - Added automatic full-article Markdown persistence (`article_<hash>.md` under scoped `media_cache` for articles exceeding `3,800` chars) so long articles and legal texts can be read in full via `read_file` without truncation.
+  - Added native support for pure-image / scanned-document WeChat posts (including `data-src` lazy-loaded `mmbiz.qpic.cn` pages and `picture_page_info_list` carousels, filtering out thin decorative divider banners): downloads up to `24` content pages concurrently, stitches `2×2` high-resolution labeled reading sheets (`PAGE 1`..`PAGE N`) via Pillow, and registers scoped `img_card_*` `media_id`s for fast full-document `qq_dispatch_task` subagent review.
+
 ## [2.18.4] - 2026-12-31
 
 ### Fixed & Improved
