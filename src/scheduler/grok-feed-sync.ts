@@ -4,6 +4,7 @@ import path from "node:path";
 import type { AppConfig, ConfigManager } from "../config.ts";
 import type { RuntimeDB } from "../db.ts";
 import {
+  buildQuotaResetWaveKey,
   grokCheckQuotaResets,
   grokGenerateMorningDigest,
   type GrokMorningDigestOutput,
@@ -53,6 +54,8 @@ interface SyncState {
   lastQuotaResetError?: string;
   quotaResetBackoffUntilMs?: number;
   seenQuotaResetStatusIds?: string[];
+  /** 已播报过的波次状态键（`announce:<platform>:<waveId>` / `complete:<platform>:<waveId>`），防止同轮预告评论补充重复播报 */
+  seenQuotaResetWaveKeys?: string[];
 }
 
 const BASELINE_KNOWN_QUOTA_STATUS_IDS = [
@@ -66,10 +69,13 @@ const BASELINE_KNOWN_QUOTA_STATUS_IDS = [
 
 export function formatQuotaResetBroadcast(items: QuotaResetTweetItem[]): string {
   if (!items || items.length === 0) return "";
+  const hasResetNow = items.some((it) => it.kind === "reset_now");
+  const topTitle = hasResetNow ? "【⚡ AI 额度已重置】" : "【AI 额度重置排期预告】";
   const blocks = items.map((it) => {
     const platName =
       it.platform === "antigravity" ? "反重力 (Antigravity)" : "GPT / Codex";
-    const badge = it.kind === "reset_announce" ? "📢 重置预告" : "⚡ 额度已重置";
+    const badge =
+      it.kind === "reset_announce" ? "📢 排期预告（尚未重置）" : "⚡ 额度已重置";
     return [
       `${badge}｜${platName}`,
       `官号：@${it.handle} · ${it.postedAtBj} (北京时间)`,
@@ -77,7 +83,7 @@ export function formatQuotaResetBroadcast(items: QuotaResetTweetItem[]): string 
       `原帖：${it.url}`,
     ].join("\n");
   });
-  return `【AI 额度重置实时播报】\n\n${blocks.join("\n\n")}`;
+  return `${topTitle}\n\n${blocks.join("\n\n")}`;
 }
 
 const BEIJING_OFFSET_MS = 8 * 3600_000;
@@ -1946,6 +1952,7 @@ export class GrokFeedSync {
         rootDir: this.configMgr.rootDir,
         network: cfg.network,
         seenStatusIds: this.state.seenQuotaResetStatusIds ?? [],
+        seenWaveKeys: this.state.seenQuotaResetWaveKeys ?? [],
         minTimestampMs: minTs,
         now: new Date(startMs),
       });
@@ -1955,7 +1962,16 @@ export class GrokFeedSync {
       this.state.lastQuotaResetError = "";
       this.state.quotaResetBackoffUntilMs = 0;
 
+      const seenSet = new Set<string>(this.state.seenQuotaResetStatusIds ?? []);
+      const seenWaveSet = new Set<string>(this.state.seenQuotaResetWaveKeys ?? []);
+      if (Array.isArray(out.suppressedStatusIds)) {
+        for (const sid of out.suppressedStatusIds) {
+          if (sid) seenSet.add(sid);
+        }
+      }
+
       if (out.items.length === 0) {
+        this.state.seenQuotaResetStatusIds = [...seenSet].slice(-200);
         this.saveState();
         if (opts?.manual) {
           this.activityBus?.push({
@@ -1966,15 +1982,29 @@ export class GrokFeedSync {
         return { checked: true, hitCount: 0, items: [] };
       }
 
-      // 宁漏勿重：外发前先持久化新 status_id，绝不重复刷屏
-      const seenSet = new Set<string>(this.state.seenQuotaResetStatusIds ?? []);
-      const freshItems = out.items.filter((it) => !seenSet.has(it.statusId));
+      // 宁漏勿重：外发前先按 statusId + 波次阶段键 (`announce`/`complete`) 双重去重并落盘，绝不重复刷屏
+      const freshItems: QuotaResetTweetItem[] = [];
+      for (const it of out.items) {
+        if (seenSet.has(it.statusId)) continue;
+        const waveKey = buildQuotaResetWaveKey(
+          it.platform,
+          it.kind,
+          it.waveId || it.statusId,
+        );
+        if (seenWaveSet.has(waveKey)) {
+          seenSet.add(it.statusId);
+          continue;
+        }
+        seenSet.add(it.statusId);
+        seenWaveSet.add(waveKey);
+        freshItems.push(it);
+      }
+      this.state.seenQuotaResetStatusIds = [...seenSet].slice(-200);
+      this.state.seenQuotaResetWaveKeys = [...seenWaveSet].slice(-200);
       if (freshItems.length === 0) {
         this.saveState();
         return { checked: true, hitCount: 0, items: [] };
       }
-      for (const it of freshItems) seenSet.add(it.statusId);
-      this.state.seenQuotaResetStatusIds = [...seenSet].slice(-200);
       this.state.lastQuotaResetHitMs = doneMs;
       this.state.lastQuotaResetSummary = freshItems
         .map((it) => `@${it.handle} (${it.postedAtBj}): ${it.summaryZh}`)

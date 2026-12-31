@@ -2,6 +2,15 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.4] - 2026-12-31
+
+### Fixed & Improved
+- **Multi-Radar Quota-Reset Ensemble (`airesetalert.com`), Wave-Level Schedule Deduplication & Distinct Broadcast Titles (`src/drivers/grok-search.ts` / `src/scheduler/grok-feed-sync.ts`)**:
+  - Integrated `https://airesetalert.com/api/events` alongside `didcodexreset.com` and `agyreset.com` as a zero-SPOF 3-radar structured ensemble (covering both `codex` and `antigravity` including co-founder `@_anshulr` in a single JSON stream with per-post `stage` tags and `forecast` windows, filtering out `type: "policy"` items, and still cross-verifying every tweet via 64-bit X Snowflake timestamps + `api.fxtwitter.com` / `api.vxtwitter.com`).
+  - Fixed a misclassification bug where follow-up schedule-clarification replies (such as `"@Cowsep Tomorrow = Reset"` attached to `confirmationSources` of an unfulfilled `kind: "reset_scheduled"` event) were falsely tagged as immediate resets (`reset_now`), and unified badge vs. summary semantics under a single classifier (`classifyQuotaResetTweetKind`).
+  - Added wave-level `(platform, kind, waveId)` deduplication (`seenQuotaResetWaveKeys` + automatic migration from `seenQuotaResetStatusIds`): each reset wave broadcasts at most one schedule preview (`announce`) and one live rollout (`complete`), suppressing follow-up clarification replies in the same wave while guaranteeing immediate delivery when the actual reset rolls out.
+  - Separated broadcast headers and badges into `【AI 额度重置排期预告】` (`📢 排期预告（尚未重置）`) vs. `【⚡ AI 额度已重置】` (`⚡ 额度已重置`), added Beijing Time forecast hints, and upgraded quote extraction to surface the concluding reset/schedule sentence of multi-paragraph tweets.
+
 ## [2.18.3] - 2026-12-30
 
 ### Improved & Hardened

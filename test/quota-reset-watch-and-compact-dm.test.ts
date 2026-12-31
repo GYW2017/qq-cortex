@@ -7,13 +7,16 @@ import { ConfigManager } from "../src/config.ts";
 import { RuntimeDB } from "../src/db.ts";
 import {
   buildDeterministicQuotaResetSummaryZh,
+  classifyQuotaResetTweetKind,
   decodeXSnowflakeTimestampMs,
+  extractAiResetAlertCandidatesFromJson,
   extractRadarResetCandidatesFromHtml,
   formatBeijingTimestampMin,
   grokCheckQuotaResets,
   parseGrokQuotaResetWatchResult,
 } from "../src/drivers/grok-search.ts";
 import {
+  formatQuotaResetBroadcast,
   GrokFeedSync,
   resolveQuotaWatchActiveInterval,
 } from "../src/scheduler/grok-feed-sync.ts";
@@ -269,7 +272,7 @@ test("GrokFeedSync sends compact morning brief to owner DM and deduplicates 25-m
   const hit1 = await sync.maybeRunQuotaResetWatch();
   assert.equal(hit1, true);
   assert.equal(privateDms.length, 2);
-  assert.match(privateDms[1]!, /【AI 额度重置实时播报】/);
+  assert.match(privateDms[1]!, /【⚡ AI 额度已重置】/);
   assert.match(privateDms[1]!, /反重力 \(Antigravity\)/);
   assert.match(privateDms[1]!, new RegExp(freshStatusId));
   assert.equal(groupMsgs.length, 2); // 1 morning brief + 1 quota reset broadcast (ONLY to 200000001, never 200000002)
@@ -363,8 +366,29 @@ test("Dual-engine grokCheckQuotaResets catches coded confirmation tweets via str
   })}</script></head><body></body></html>`;
 
   const cands = extractRadarResetCandidatesFromHtml(codexRadarHtml, "codex");
-  assert.equal(cands.find((c) => c.statusId === confirmId)?.kind, "reset_now");
+  // Unfulfilled `reset_scheduled` confirmationSources defaults to `reset_announce` until either fulfilledSchedules or rollout text confirms live execution
+  assert.equal(cands.find((c) => c.statusId === confirmId)?.kind, "reset_announce");
+  assert.equal(cands.find((c) => c.statusId === confirmId)?.waveId, prevScheduleId);
   assert.equal(cands.find((c) => c.statusId === prevScheduleId)?.kind, "reset_announce");
+
+  const fulfilledHtml = `<!doctype html><html><head><script type="application/json">${JSON.stringify({
+    feed: {
+      events: JSON.parse(
+        /<script[^>]*>([\s\S]*?)<\/script>/.exec(codexRadarHtml)![1]!,
+      ).feed.events,
+      resetTimeline: {
+        fulfilledSchedules: [
+          {
+            completionPostId: confirmId,
+            schedule: { postId: prevScheduleId, author: { handle: "thsottiaux" } },
+          },
+        ],
+      },
+    },
+  })}</script></head><body></body></html>`;
+  const fulfilledCands = extractRadarResetCandidatesFromHtml(fulfilledHtml, "codex");
+  assert.equal(fulfilledCands.find((c) => c.statusId === confirmId)?.kind, "reset_now");
+  assert.equal(fulfilledCands.find((c) => c.statusId === confirmId)?.waveId, prevScheduleId);
 
   const summarySample = buildDeterministicQuotaResetSummaryZh({
     platform: "codex",
@@ -427,4 +451,388 @@ test("Dual-engine grokCheckQuotaResets catches coded confirmation tweets via str
   assert.equal(res.items[0]?.statusId, confirmId);
   assert.equal(res.items[0]?.postedAtBj, "2026-12-30 09:37");
   assert.match(res.items[0]!.summaryZh, /北京时间 10:00/);
+});
+
+test("2026-12-31 noon blunder regression + airesetalert.com/api/events: deduplicates same-wave schedule clarifications, extracts tail quote, and still broadcasts actual rollout once", async (t) => {
+  // 1. Unit checks on unified classifier & airesetalert.com JSON parser
+  assert.equal(classifyQuotaResetTweetKind("reset_now", "@Cowsep Tomorrow = Reset"), "reset_announce");
+  assert.equal(
+    classifyQuotaResetTweetKind("reset_now", "Resetting Codex limits tomorrow morning!"),
+    "reset_announce",
+  );
+  assert.equal(
+    classifyQuotaResetTweetKind(
+      "reset_announce",
+      "OK. We're going, will be propagated by 6pm PST.",
+    ),
+    "reset_now",
+  );
+
+  const announceMs = Date.parse("2026-12-31T04:13:28Z"); // 12:13 BJ
+  const clarifyMs = Date.parse("2026-12-31T05:36:44Z"); // 13:36 BJ
+  const rolloutMs = Date.parse("2026-12-31T23:30:00Z"); // 2027-01-01 07:30 BJ
+  const okFollowupMs = Date.parse("2027-01-01T01:15:00Z"); // 2027-01-01 09:15 BJ
+  const anshulResetMs = Date.parse("2026-12-31T04:20:00Z");
+
+  const announceId = makeSnowflakeId(announceMs, 101n);
+  const clarifyId = makeSnowflakeId(clarifyMs, 102n);
+  const rolloutId = makeSnowflakeId(rolloutMs, 103n);
+  const okFollowupId = makeSnowflakeId(okFollowupMs, 104n);
+  const policyId = makeSnowflakeId(announceMs + 1000, 105n);
+  const claudeId = makeSnowflakeId(announceMs + 2000, 106n);
+  const anshulId = makeSnowflakeId(anshulResetMs, 107n);
+
+  const apologyTweet = [
+    "I want to say that we’re sorry.",
+    "The amount of stuff we shipped in December is unreasonable and you probably barely had time to sleep while building with Codex.",
+    "And with the many quota resets, we pushed you away from Grass, Family and Friends.",
+    "And even as I write this, I realize I cannot help myself, I had already scheduled another one. See you tomorrow.",
+  ].join("\n\n");
+
+  const parsedAlertCands = extractAiResetAlertCandidatesFromJson(
+    JSON.stringify({
+      events: [
+        {
+          id: announceId,
+          tool: "codex",
+          type: "usage_reset",
+          stage: "scheduled",
+          scope: "所有付费用户",
+          forecast: { at: "2027-01-01T08:00:00Z", bound: "before", expression: "Tomorrow" },
+          posts: [
+            {
+              id: announceId,
+              authorHandle: "thsottiaux",
+              url: `https://x.com/thsottiaux/status/${announceId}`,
+              role: "announce",
+              stage: "scheduled",
+              text: apologyTweet,
+            },
+            {
+              id: clarifyId,
+              authorHandle: "thsottiaux",
+              url: `https://x.com/thsottiaux/status/${clarifyId}`,
+              role: "update",
+              stage: "scheduled",
+              text: "@Cowsep Tomorrow = Reset",
+            },
+          ],
+        },
+        {
+          id: anshulId,
+          tool: "antigravity",
+          type: "usage_reset",
+          stage: "completed",
+          scope: "所有用户",
+          posts: [
+            {
+              id: anshulId,
+              authorHandle: "_anshulr",
+              url: `https://x.com/_anshulr/status/${anshulId}`,
+              role: "announce",
+              stage: "completed",
+            },
+          ],
+        },
+        {
+          id: policyId,
+          tool: "codex",
+          type: "policy",
+          stage: "completed",
+          posts: [
+            {
+              id: policyId,
+              authorHandle: "thsottiaux",
+              url: `https://x.com/thsottiaux/status/${policyId}`,
+              stage: "completed",
+            },
+          ],
+        },
+        {
+          id: claudeId,
+          tool: "claude-code",
+          type: "usage_reset",
+          stage: "completed",
+          posts: [
+            {
+              id: claudeId,
+              authorHandle: "thsottiaux",
+              url: `https://x.com/thsottiaux/status/${claudeId}`,
+              stage: "completed",
+            },
+          ],
+        },
+      ],
+    }),
+  );
+
+  // Only codex usage_reset (2 posts) + antigravity @_anshulr (1 post); policy & claude-code ignored
+  assert.equal(parsedAlertCands.length, 3);
+  assert.equal(parsedAlertCands.find((c) => c.statusId === clarifyId)?.kind, "reset_announce");
+  assert.equal(parsedAlertCands.find((c) => c.statusId === clarifyId)?.waveId, announceId);
+  assert.equal(parsedAlertCands.find((c) => c.statusId === anshulId)?.platform, "antigravity");
+
+  // Verify distinct broadcast titles
+  const announceFmt = formatQuotaResetBroadcast([
+    {
+      platform: "codex",
+      kind: "reset_announce",
+      handle: "thsottiaux",
+      statusId: announceId,
+      waveId: announceId,
+      url: `https://x.com/thsottiaux/status/${announceId}`,
+      postedAtMs: announceMs,
+      postedAtBj: "2026-12-31 12:13",
+      summaryZh: "测试排期预告",
+    },
+  ]);
+  assert.match(announceFmt, /^【AI 额度重置排期预告】/);
+  assert.match(announceFmt, /📢 排期预告（尚未重置）｜GPT \/ Codex/);
+
+  // 2. End-to-end GrokFeedSync multi-step wave lifecycle
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qq-cortex-wave-dedup-"));
+  fs.mkdirSync(path.join(tmpRoot, "config", "persona"), { recursive: true });
+  fs.cpSync(
+    path.resolve("config", "config.example.toml"),
+    path.join(tmpRoot, "config", "config.toml"),
+  );
+  fs.cpSync(
+    path.resolve("config", "persona", "agent.example.md"),
+    path.join(tmpRoot, "config", "persona", "agent.md"),
+  );
+  fs.cpSync(
+    path.resolve("config", "persona", "attention_rules.example.md"),
+    path.join(tmpRoot, "config", "persona", "attention_rules.md"),
+  );
+  const rawToml = fs
+    .readFileSync(path.join(tmpRoot, "config", "config.toml"), "utf8")
+    .replace("enabled = false", "enabled = true")
+    .replace("quota_reset_watch_enabled = false", "quota_reset_watch_enabled = true")
+    .replace("quota_reset_broadcast_groups = []", 'quota_reset_broadcast_groups = [ "200000001" ]');
+  fs.writeFileSync(path.join(tmpRoot, "config", "config.toml"), rawToml, "utf8");
+
+  const configMgr = new ConfigManager(tmpRoot, { skipAgentMirrorSync: true });
+  const db = new RuntimeDB(path.join(tmpRoot, "runtime.sqlite"));
+  t.after(() => {
+    db.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const groupMsgs: string[] = [];
+  const fakeOnebot = {
+    async sendPrivateSegments() {
+      return { ok: true, messageId: "dm_ok" };
+    },
+    async sendGroupSegments(_gid: string, segs: Array<{ type: string; data: { text?: string } }>) {
+      groupMsgs.push(segs.map((s) => s.data.text ?? "").join(""));
+      return { ok: true, messageId: `grp_${groupMsgs.length}` };
+    },
+    async fetchGroupHistory() {
+      return [];
+    },
+  };
+
+  let clockMs = Date.parse("2026-12-31T04:17:00Z"); // 12:17 BJ
+  let phase: "12_17_announce" | "13_45_clarify" | "next_morning_rollout" | "later_ok_reply" =
+    "12_17_announce";
+
+  const mockFetch = async (url: string): Promise<Response> => {
+    if (url === "https://airesetalert.com/api/events") {
+      const posts: Array<Record<string, unknown>> = [
+        {
+          id: announceId,
+          authorHandle: "thsottiaux",
+          url: `https://x.com/thsottiaux/status/${announceId}`,
+          role: "announce",
+          stage: "scheduled",
+          text: apologyTweet,
+        },
+      ];
+      let eventStage = "scheduled";
+      if (phase !== "12_17_announce") {
+        posts.push({
+          id: clarifyId,
+          authorHandle: "thsottiaux",
+          url: `https://x.com/thsottiaux/status/${clarifyId}`,
+          role: "update",
+          stage: "scheduled",
+          text: "@Cowsep Tomorrow = Reset",
+        });
+      }
+      if (phase === "next_morning_rollout" || phase === "later_ok_reply") {
+        eventStage = "rolling_out";
+        posts.push({
+          id: rolloutId,
+          authorHandle: "thsottiaux",
+          url: `https://x.com/thsottiaux/status/${rolloutId}`,
+          role: "update",
+          stage: "rolling_out",
+          text: "OK. We're going, limits are back to 100%!",
+        });
+      }
+      if (phase === "later_ok_reply") {
+        eventStage = "completed";
+        posts.push({
+          id: okFollowupId,
+          authorHandle: "thsottiaux",
+          url: `https://x.com/thsottiaux/status/${okFollowupId}`,
+          role: "complete",
+          stage: "completed",
+          text: "ok",
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          events: [
+            {
+              id: announceId,
+              tool: "codex",
+              type: "usage_reset",
+              stage: eventStage,
+              scope: "所有付费用户",
+              forecast: { at: "2027-01-01T08:00:00Z", bound: "before" },
+              posts,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.startsWith("https://didcodexreset.com")) {
+      // Simulate exact didcodexreset.com quirk that put clarifyId into confirmationSources under `kind: "reset_scheduled"`
+      const confirmationSources =
+        phase === "12_17_announce"
+          ? []
+          : [
+              {
+                handle: "thsottiaux",
+                postId: clarifyId,
+                url: `https://x.com/thsottiaux/status/${clarifyId}`,
+              },
+            ];
+      return new Response(
+        `<!doctype html><html><head><script type="application/json">${JSON.stringify({
+          feed: {
+            events: [
+              {
+                kind: "reset_scheduled",
+                scope: { plans: [], windows: [] },
+                confirmationSources,
+                source: {
+                  handle: "thsottiaux",
+                  postId: announceId,
+                  url: `https://x.com/thsottiaux/status/${announceId}`,
+                },
+                text: apologyTweet,
+              },
+            ],
+          },
+        })}</script></head><body></body></html>`,
+        { status: 200 },
+      );
+    }
+    if (url.startsWith("https://agyreset.com")) {
+      return new Response(
+        `<!doctype html><html><head><script type="application/json">{"feed":{"events":[]}}</script></head></html>`,
+        { status: 200 },
+      );
+    }
+    if (url === `https://api.fxtwitter.com/thsottiaux/status/${announceId}`) {
+      return new Response(
+        JSON.stringify({
+          tweet: { id: announceId, text: apologyTweet, author: { screen_name: "thsottiaux" } },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === `https://api.fxtwitter.com/thsottiaux/status/${clarifyId}`) {
+      return new Response(
+        JSON.stringify({
+          tweet: {
+            id: clarifyId,
+            text: "@Cowsep Tomorrow = Reset",
+            author: { screen_name: "thsottiaux" },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === `https://api.fxtwitter.com/thsottiaux/status/${rolloutId}`) {
+      return new Response(
+        JSON.stringify({
+          tweet: {
+            id: rolloutId,
+            text: "OK. We're going, limits are back to 100%!",
+            author: { screen_name: "thsottiaux" },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === `https://api.fxtwitter.com/thsottiaux/status/${okFollowupId}`) {
+      return new Response(
+        JSON.stringify({
+          tweet: { id: okFollowupId, text: "ok", author: { screen_name: "thsottiaux" } },
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const sync = new GrokFeedSync({
+    configMgr,
+    db,
+    onebot: fakeOnebot as never,
+    driver: {
+      async pollQuota() {
+        return null;
+      },
+      async runOneShotJson() {
+        return { sensitive_ids: [] };
+      },
+    } as never,
+    memoryRoot: path.join(tmpRoot, "memory"),
+    stateDir: path.join(tmpRoot, "state"),
+    nowFn: () => clockMs,
+    checkQuotaResets: (req) => grokCheckQuotaResets({ ...req, fetchFn: mockFetch }),
+  });
+
+  // Phase 1 (12:17 BJ): First schedule announcement -> broadcasts ONCE with 【AI 额度重置排期预告】, Beijing forecast, and tail quote!
+  const step1 = await sync.checkQuotaResetsNow();
+  assert.equal(step1.hitCount, 1);
+  assert.equal(groupMsgs.length, 1);
+  assert.match(groupMsgs[0]!, /^【AI 额度重置排期预告】/);
+  assert.match(groupMsgs[0]!, /📢 排期预告（尚未重置）｜GPT \/ Codex/);
+  assert.match(groupMsgs[0]!, /所有付费用户/);
+  assert.match(groupMsgs[0]!, /预计北京时间 2027-01-01 16:00 前生效（目前尚未重置）/);
+  assert.match(groupMsgs[0]!, /scheduled another one\. See you tomorrow\./);
+
+  // Phase 2 (13:45 BJ): Tibo replies "@Cowsep Tomorrow = Reset" in same wave -> suppressed! Zero duplicate broadcast and NEVER misclassified as ⚡ 额度已重置!
+  clockMs = Date.parse("2026-12-31T05:45:00Z");
+  phase = "13_45_clarify";
+  const step2 = await sync.checkQuotaResetsNow();
+  assert.equal(step2.hitCount, 0);
+  assert.equal(groupMsgs.length, 1);
+  const stateAfterStep2 = JSON.parse(
+    fs.readFileSync(path.join(tmpRoot, "state", "grok_sync_state.json"), "utf8"),
+  ) as { seenQuotaResetStatusIds: string[] };
+  assert.equal(stateAfterStep2.seenQuotaResetStatusIds.includes(clarifyId), true);
+
+  // Phase 3 (Next morning 07:35 BJ): Actual rollout lands under same wave -> broadcasts 【⚡ AI 额度已重置】!
+  clockMs = Date.parse("2026-12-31T23:35:00Z");
+  phase = "next_morning_rollout";
+  const step3 = await sync.checkQuotaResetsNow();
+  assert.equal(step3.hitCount, 1);
+  assert.equal(groupMsgs.length, 2);
+  assert.match(groupMsgs[1]!, /^【⚡ AI 额度已重置】/);
+  assert.match(groupMsgs[1]!, /⚡ 额度已重置｜GPT \/ Codex/);
+  assert.match(groupMsgs[1]!, /back to 100%/);
+
+  // Phase 4 (+2h later): Tibo replies "ok" confirming same wave completion -> suppressed (no duplicate reset alarm)!
+  clockMs = Date.parse("2027-01-01T01:20:00Z");
+  phase = "later_ok_reply";
+  const step4 = await sync.checkQuotaResetsNow();
+  assert.equal(step4.hitCount, 0);
+  assert.equal(groupMsgs.length, 2);
 });
