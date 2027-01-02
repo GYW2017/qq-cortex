@@ -10,6 +10,11 @@ import {
   type IpcProcessSecretRegistry,
 } from "../ipc/process-secrets.ts";
 import { attachBoundedJsonlReader, type BoundedJsonlHandle } from "../utils/bounded-jsonl.ts";
+import { buildSafeCliLaunchSpec } from "../utils/cli-launch.ts";
+import {
+  readResilientJsonStateSync,
+  writeResilientJsonStateSync,
+} from "../utils/resilient-json-state.ts";
 import type { AgentDriver, QuotaStatus, TurnExecutionResult } from "./types.ts";
 
 interface PendingTurnResolver {
@@ -181,6 +186,7 @@ export class AgySessionPool implements AgentDriver {
   private readonly scopeLocks = new Map<string, Promise<void>>();
   private readonly idleReaperTimer: NodeJS.Timeout;
   private readonly spawnFn: typeof spawn;
+  private readonly hasCustomSpawnFn: boolean;
   private quotaStatus: QuotaStatus | null = null;
   private activeModelMode: "normal" | "stepdown" | "emergency" = "normal";
   private closed = false;
@@ -203,6 +209,7 @@ export class AgySessionPool implements AgentDriver {
     this.ipcSecret = opts.ipcSecret;
     this.ipcSecretRegistry = opts.ipcSecretRegistry;
     this.spawnFn = opts.spawnFn ?? spawn;
+    this.hasCustomSpawnFn = Boolean(opts.spawnFn);
     this.quotaStatePath = path.join(path.resolve(opts.stateDir), "quota_state.json");
     fs.mkdirSync(path.dirname(this.quotaStatePath), { recursive: true });
     this.ensureSleepDistillerAgentProfile();
@@ -388,19 +395,25 @@ export class AgySessionPool implements AgentDriver {
       args.push("--conversation", resumeConvId);
     }
 
-    const child = this.spawnFn(cfg.models.agy_bin, args, {
+    const childEnv = this.buildChildEnv(
+      {
+        BOT_AGY_SCOPE_KEY: scopeKey,
+        BOT_AGY_PROC_GEN: procGen,
+        BOT_AGY_ROLE_MODE: "chat",
+      },
+      procSecret,
+    );
+    const launch = this.hasCustomSpawnFn
+      ? { command: cfg.models.agy_bin, args, windowsVerbatimArguments: false }
+      : buildSafeCliLaunchSpec(cfg.models.agy_bin, args, { pathEnv: childEnv.PATH });
+    const child = this.spawnFn(launch.command, launch.args, {
       cwd: this.agentHomeDir,
       windowsHide: true,
+      shell: false,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
-      env: this.buildChildEnv(
-        {
-          BOT_AGY_SCOPE_KEY: scopeKey,
-          BOT_AGY_PROC_GEN: procGen,
-          BOT_AGY_ROLE_MODE: "chat",
-        },
-        procSecret,
-      ),
+      env: childEnv,
     });
 
     let worker!: WarmWorker;
@@ -872,18 +885,24 @@ export class AgySessionPool implements AgentDriver {
     return new Promise<T>((resolve, reject) => {
       const oneShotProcGen = `sdpg_${crypto.randomBytes(8).toString("hex")}`;
       const oneShotSecret = crypto.randomBytes(32).toString("hex");
-      const child = this.spawnFn(cfg.models.agy_bin, args, {
+      const oneShotEnv = this.buildChildEnv(
+        {
+          BOT_AGY_PROC_GEN: oneShotProcGen,
+          BOT_AGY_ROLE_MODE: "sleep_distill",
+        },
+        oneShotSecret,
+      );
+      const launch = this.hasCustomSpawnFn
+        ? { command: cfg.models.agy_bin, args, windowsVerbatimArguments: false }
+        : buildSafeCliLaunchSpec(cfg.models.agy_bin, args, { pathEnv: oneShotEnv.PATH });
+      const child = this.spawnFn(launch.command, launch.args, {
         cwd: this.agentHomeDir,
         windowsHide: true,
+        shell: false,
+        windowsVerbatimArguments: launch.windowsVerbatimArguments,
         detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
-        env: this.buildChildEnv(
-          {
-            BOT_AGY_PROC_GEN: oneShotProcGen,
-            BOT_AGY_ROLE_MODE: "sleep_distill",
-          },
-          oneShotSecret,
-        ),
+        env: oneShotEnv,
       });
 
       let settled = false;
@@ -1049,12 +1068,20 @@ export class AgySessionPool implements AgentDriver {
   async pollQuota(): Promise<QuotaStatus | null> {
     const cfg = this.configMgr.snapshot.config;
     return new Promise<QuotaStatus | null>((resolve) => {
-      const child = spawn(cfg.models.agy_bin, ["usage", "--json"], {
+      const quotaEnv = this.buildChildEnv({ BOT_AGY_ROLE_MODE: "quota_poll" });
+      const launch = this.hasCustomSpawnFn
+        ? { command: cfg.models.agy_bin, args: ["usage", "--json"], windowsVerbatimArguments: false }
+        : buildSafeCliLaunchSpec(cfg.models.agy_bin, ["usage", "--json"], {
+            pathEnv: quotaEnv.PATH,
+          });
+      const child = this.spawnFn(launch.command, launch.args, {
         cwd: this.agentHomeDir,
         windowsHide: true,
+        shell: false,
+        windowsVerbatimArguments: launch.windowsVerbatimArguments,
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
-        env: this.buildChildEnv({ BOT_AGY_ROLE_MODE: "quota_poll" }),
+        env: quotaEnv,
       });
 
       let stdout = "";
@@ -1140,16 +1167,15 @@ export class AgySessionPool implements AgentDriver {
             nextMode = "normal";
           }
 
-          // 检测满血重置回血跳变（去重记录在 quota_state.json）
+          // 检测满血重置回血跳变（去重记录在 quota_state.json + .last-good.json 双快照）
           const resetAlerts: string[] = [];
-          let prevSaved: { geminiWeekly?: number; gemini5h?: number; claudeWeekly?: number } = {};
-          if (fs.existsSync(this.quotaStatePath)) {
-            try {
-              prevSaved = JSON.parse(fs.readFileSync(this.quotaStatePath, "utf8"));
-            } catch {
-              prevSaved = {};
-            }
-          }
+          const prevSaved = readResilientJsonStateSync<{
+            geminiWeekly?: number;
+            gemini5h?: number;
+            claudeWeekly?: number;
+          }>(this.quotaStatePath, {
+            fallback: () => ({}),
+          });
           if (typeof prevSaved.geminiWeekly === "number" && prevSaved.geminiWeekly <= 0.75 && geminiWeekly >= 0.98) {
             resetAlerts.push(`Gemini 周配额已满血重置回 100%（之前 ${(prevSaved.geminiWeekly * 100).toFixed(0)}%）`);
           }
@@ -1184,24 +1210,14 @@ export class AgySessionPool implements AgentDriver {
           };
           this.quotaStatus = status;
 
-          const tmp = `${this.quotaStatePath}.tmp`;
-          fs.writeFileSync(
-            tmp,
-            JSON.stringify(
-              {
-                fetchedAtMs: status.fetchedAtMs,
-                gemini5h,
-                geminiWeekly,
-                claude5h,
-                claudeWeekly,
-                mode: nextMode,
-              },
-              null,
-              2,
-            ),
-            "utf8",
-          );
-          fs.renameSync(tmp, this.quotaStatePath);
+          writeResilientJsonStateSync(this.quotaStatePath, {
+            fetchedAtMs: status.fetchedAtMs,
+            gemini5h,
+            geminiWeekly,
+            claude5h,
+            claudeWeekly,
+            mode: nextMode,
+          });
           resolve(status);
         } catch {
           resolve(this.quotaStatus);

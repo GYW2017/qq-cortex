@@ -29,7 +29,7 @@
 
 ---
 
-## 核心工具与 WebUI 能力速查 (`v2.18.9`)
+## 核心工具与 WebUI 能力速查 (`v2.19.0`)
 
 | 模块 | 代表工具 / 配置项 | 说明与安全机制 |
 | :--- | :--- | :--- |
@@ -89,9 +89,12 @@ Copy-Item config\persona\attention_rules.example.md config\persona\attention_rul
 - 按需调整 `[network]` 中的 OneBot 地址（`snowluma_ws` / `snowluma_http`）与代理 `proxy_url`（直连环境留空 `""`）。
 - 按需在 `[models]` 中指定 `agy_bin` 路径或切换 `backend = "codex"`。
 
-### 3. 启动守护进程与打开 WebUI
+### 3. 启动前环境自检、启动守护进程与打开 WebUI
 
 ```powershell
+# 可选：一键只读全栈环境体检（不写文件、不调付费模型，自动脱敏检查 Node/配置/SQLite/端口/CLI/ffmpeg/Python 工具链）
+npm run doctor
+
 # 直接前台启动守护进程（启动时会自动在 agent-home/ 下生成受控钩子与 MCP 桥接配置）
 npm start
 

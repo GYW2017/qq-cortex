@@ -8,6 +8,10 @@ import {
 } from "../guard/pre-tool-hook.ts";
 import { buildAllowlistedChildEnv } from "../ipc/process-secrets.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
+import {
+  readResilientJsonStateSync,
+  writeResilientJsonStateSync,
+} from "../utils/resilient-json-state.ts";
 
 export const OFFICIAL_WHALETOWN_ORIGIN = "https://whaletown.gerdor.top";
 const ALLOWED_PUBLIC_URL_HOSTS = new Set([
@@ -263,38 +267,41 @@ export class WhaleTownService {
 
   loadAutopilotState(): WhaleTownAutopilotState {
     const { autopilotJson } = this.paths;
-    if (!fs.existsSync(autopilotJson)) {
-      return { ...DEFAULT_AUTOPILOT_STATE };
-    }
-    try {
-      const raw = JSON.parse(fs.readFileSync(autopilotJson, "utf8")) as Partial<WhaleTownAutopilotState>;
-      const mode: WhaleTownAutopilotMode =
-        raw.mode === "gather_loop" || raw.mode === "watch_only" ? raw.mode : "paused";
-      return {
-        mode,
-        gatherResource: SAFE_FILTER_TOKEN_RE.test(String(raw.gatherResource ?? ""))
-          ? String(raw.gatherResource)
-          : "",
-        stopHunger: Math.min(460, Math.max(40, Math.floor(Number(raw.stopHunger ?? 85) || 85))),
-        autoEat: raw.autoEat !== false,
-        autoOfflineOnStop: Boolean(raw.autoOfflineOnStop),
-        maxRunsPerTick: Math.min(12, Math.max(1, Math.floor(Number(raw.maxRunsPerTick ?? 5) || 5))),
-        maxSecPerTick: Math.min(170, Math.max(30, Math.floor(Number(raw.maxSecPerTick ?? 150) || 150))),
-        lastTickAtMs: Math.max(0, Math.floor(Number(raw.lastTickAtMs ?? 0) || 0)),
-        lastTickSummary: String(raw.lastTickSummary ?? DEFAULT_AUTOPILOT_STATE.lastTickSummary).slice(0, 800),
-        lastAlertKey: String(raw.lastAlertKey ?? "").slice(0, 160),
-      };
-    } catch {
-      return { ...DEFAULT_AUTOPILOT_STATE };
-    }
+    return readResilientJsonStateSync<WhaleTownAutopilotState>(autopilotJson, {
+      fallback: () => ({ ...DEFAULT_AUTOPILOT_STATE }),
+      validate: (parsed) => {
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        const raw = parsed as Partial<WhaleTownAutopilotState>;
+        const mode: WhaleTownAutopilotMode =
+          raw.mode === "gather_loop" || raw.mode === "watch_only" ? raw.mode : "paused";
+        return {
+          mode,
+          gatherResource: SAFE_FILTER_TOKEN_RE.test(String(raw.gatherResource ?? ""))
+            ? String(raw.gatherResource)
+            : "",
+          stopHunger: Math.min(460, Math.max(40, Math.floor(Number(raw.stopHunger ?? 85) || 85))),
+          autoEat: raw.autoEat !== false,
+          autoOfflineOnStop: Boolean(raw.autoOfflineOnStop),
+          maxRunsPerTick: Math.min(12, Math.max(1, Math.floor(Number(raw.maxRunsPerTick ?? 5) || 5))),
+          maxSecPerTick: Math.min(170, Math.max(30, Math.floor(Number(raw.maxSecPerTick ?? 150) || 150))),
+          lastTickAtMs: Math.max(0, Math.floor(Number(raw.lastTickAtMs ?? 0) || 0)),
+          lastTickSummary: String(raw.lastTickSummary ?? DEFAULT_AUTOPILOT_STATE.lastTickSummary).slice(0, 800),
+          lastAlertKey: String(raw.lastAlertKey ?? "").slice(0, 160),
+        };
+      },
+      onRecovered: ({ reason, usedLastGood }) => {
+        this.appendAutopilotLog(
+          usedLastGood
+            ? `autopilot.json 异常 (${reason})，已从 .last-good.json 自动无损恢复挂机状态`
+            : `autopilot.json 损坏 (${reason}) 且无可用快照，已回退默认暂停态`,
+        );
+      },
+    });
   }
 
   private saveAutopilotState(next: WhaleTownAutopilotState): void {
     const { autopilotJson } = this.paths;
-    fs.mkdirSync(path.dirname(autopilotJson), { recursive: true });
-    const tmp = `${autopilotJson}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
-    fs.renameSync(tmp, autopilotJson);
+    writeResilientJsonStateSync(autopilotJson, next);
   }
 
   private appendAutopilotLog(line: string): void {

@@ -14,6 +14,7 @@ import zlib from "node:zlib";
 import { scopeToSafeDir, type AppConfig } from "../config.ts";
 import type { ActiveTurnAuth } from "../guard/pre-tool-hook.ts";
 import { buildAllowlistedChildEnv } from "../ipc/process-secrets.ts";
+import { resolveExecutableInPath, runBoundedCliCommand } from "../utils/cli-launch.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -146,12 +147,18 @@ const LEGACY_MAIBOT_PLATFORMS_PATH = process.env.QQ_CORTEX_LEGACY_DRAW_PLATFORMS
 const DEFAULT_PYTHON_PILLOW_BIN = process.env.QQ_CORTEX_PYTHON_BIN || "python";
 
 export function resolveDefaultGrokCliBin(): string {
-  return path.join(
+  const homeGrok = path.join(
     os.homedir(),
     ".grok",
     "bin",
     process.platform === "win32" ? "grok.exe" : "grok",
   );
+  if (fs.existsSync(homeGrok)) return homeGrok;
+  const fromPath = resolveExecutableInPath("grok");
+  if (fromPath && fromPath !== "grok" && fs.existsSync(fromPath)) {
+    return fromPath;
+  }
+  return homeGrok;
 }
 
 export function detectValidImageBufferExt(buf: Buffer): string | null {
@@ -1464,9 +1471,10 @@ export class DrawingManager {
         }
         const proxyUrl = String(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "").trim();
         const noProxy = process.env.NO_PROXY || "localhost,127.0.0.1,::1";
-        const { stdout } = await execFileAsync(grokBin, ["models"], {
-          timeout: 12_000,
-          windowsHide: true,
+        const { stdout } = await runBoundedCliCommand({
+          bin: grokBin,
+          args: ["models"],
+          timeoutMs: 12_000,
           env: {
             ...process.env,
             ...(proxyUrl
@@ -2133,7 +2141,7 @@ export class DrawingManager {
       trimmed !== "grok://cli" &&
       !trimmed.startsWith("http://") &&
       !trimmed.startsWith("https://") &&
-      /grok(?:\.exe)?$/i.test(trimmed) &&
+      /grok(?:\.(?:exe|cmd|bat|mjs|cjs|js))?$/i.test(trimmed) &&
       fs.existsSync(trimmed)
     ) {
       return path.resolve(trimmed);
@@ -2223,12 +2231,13 @@ export class DrawingManager {
     if (!subscriptionOnly && process.env.XAI_API_KEY) {
       grokEnv.XAI_API_KEY = process.env.XAI_API_KEY;
     }
-    const { stdout } = await execFileAsync(grokBin, cliArgs, {
+    const { stdout } = await runBoundedCliCommand({
+      bin: grokBin,
+      args: cliArgs,
       cwd: workDir,
       signal,
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
+      timeoutMs,
+      maxStdoutBytes: 16 * 1024 * 1024,
       env: grokEnv,
     });
 

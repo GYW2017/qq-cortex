@@ -2,6 +2,16 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.19.0] - 2027-01-03
+
+### Added & Hardened
+- **Windows `.cmd` Shim Direct-Node CLI Launcher & Guaranteed Process-Tree Reaping (`src/utils/cli-launch.ts` / `src/drivers/*` / `src/drawing/image-provider.ts`)**:
+  - Added `extractNpmNodeTargetFromCmd`, `buildSafeCliLaunchSpec`, `runBoundedCliCommand`, and `killProcessTreeAndWait`: automatically resolves Windows npm/pnpm/corepack `.cmd` shims straight to their underlying Node `.js/.mjs/.cjs` entrypoint (`process.execPath` with `shell: false`), eliminating `cmd.exe` quote/`%VAR%`/newline argument mangling and Node 24 `spawn EINVAL` errors across Grok CLI and Agy CLI invocations, while reaping full parent+grandchild process trees (`taskkill /T /F` on Windows / `-pid` on POSIX) and awaiting OS exit confirmation on timeouts or aborts.
+- **Crash-Proof `.last-good.json` Dual-Snapshot State Persistence (`src/utils/resilient-json-state.ts` / `src/scheduler/grok-feed-sync.ts` / `src/drivers/agy-session-pool.ts` / `src/whaletown/whaletown-service.ts`)**:
+  - Added `readResilientJsonStateSync` and `writeResilientJsonStateSync` with Windows `EPERM`/`EBUSY` atomic rename retry backoff: every validated state save (`grok_sync_state.json`, `quota_state.json`, `autopilot.json`) maintains a companion `.last-good.json` snapshot; if power loss or an abrupt crash leaves a state file empty or half-written, the corrupted file is preserved as `.corrupt-<ts>.bak` (capped at 3) and the daemon seamlessly self-heals from `.last-good.json` without losing broadcast deduplication watermarks or autopilot state.
+- **Zero-Side-Effect Read-Only Full-Stack Health Doctor (`scripts/doctor.ts` / `npm run doctor` / `src/qq/gif-motion-sheet.ts`)**:
+  - Added `npm run doctor` (`--json` supported): performs a fast, strictly read-only 10-point diagnostic across Node 24+ runtime, config/persona schemas, read-only SQLite `PRAGMA quick_check`, Daemon/OneBot/4B-Gate/outbound-proxy connectivity, active backend & Grok CLI binaries, and `ffmpeg`/Python (`PIL`, `av`, `pypdf`)/`yt-dlp`/ASR toolchains with automatic masking of QQ IDs and proxy endpoints, and enhanced `resolveFfmpegBinary` to discover `imageio_ffmpeg` inside custom configured Python virtual environments.
+
 ## [2.18.9] - 2027-01-03
 
 ### Added & Improved

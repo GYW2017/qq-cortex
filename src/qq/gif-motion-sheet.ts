@@ -10,9 +10,9 @@ const PROJECT_ROOT = path.resolve(__dirname, "..", "..");
 let cachedFfmpegBinary: string | null | undefined;
 
 /**
- * 自动定位本机可用 ffmpeg 二进制（兼容显式传入、项目虚拟环境 imageio_ffmpeg、WinGet Links 与系统 PATH）。
+ * 自动定位本机可用 ffmpeg 二进制（兼容显式传入、配置的 python_bin 所在虚拟环境 imageio_ffmpeg、项目 .venv、WinGet Links 与系统 PATH）。
  */
-export function resolveFfmpegBinary(override?: string | null): string | null {
+export function resolveFfmpegBinary(override?: string | null, pythonBin?: string): string | null {
   if (override && fs.existsSync(override)) {
     return override;
   }
@@ -23,10 +23,17 @@ export function resolveFfmpegBinary(override?: string | null): string | null {
     cachedFfmpegBinary = undefined;
   }
 
-  const searchDirs: string[] = [
+  const searchDirs: string[] = [];
+  const cleanPy = String(pythonBin ?? "").trim();
+  if (cleanPy && (cleanPy.includes("/") || cleanPy.includes("\\"))) {
+    searchDirs.push(
+      path.resolve(path.dirname(cleanPy), "..", "Lib", "site-packages", "imageio_ffmpeg", "binaries"),
+    );
+  }
+  searchDirs.push(
     path.join(PROJECT_ROOT, ".venv", "Lib", "site-packages", "imageio_ffmpeg", "binaries"),
     path.join(PROJECT_ROOT, "runtime", "python", "Lib", "site-packages", "imageio_ffmpeg", "binaries"),
-  ];
+  );
   if (process.platform === "win32" && process.env.LOCALAPPDATA) {
     searchDirs.push(path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links"));
   }

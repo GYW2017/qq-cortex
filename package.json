@@ -1,6 +1,6 @@
 {
   "name": "qq-cortex",
-  "version": "2.18.9",
+  "version": "2.19.0",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -9,6 +9,7 @@
   "description": "Agentic OneBot v11 QQ assistant daemon powered by Antigravity CLI / Codex CLI, local Qwen 4B attention gate, PreInvocation mid-turn steering, and isolated background subagents.",
   "scripts": {
     "start": "node src/index.ts",
+    "doctor": "node scripts/doctor.ts",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "check:privacy": "node scripts/check-privacy.ts"

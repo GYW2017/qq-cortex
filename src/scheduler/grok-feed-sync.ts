@@ -16,6 +16,10 @@ import {
 import { schedulingMode, type AgentDriver } from "../drivers/types.ts";
 import type { OneBotClient, OneBotSegment } from "../qq/onebot-client.ts";
 import type { ActivityBus } from "../webui/activity-bus.ts";
+import {
+  readResilientJsonStateSync,
+  writeResilientJsonStateSync,
+} from "../utils/resilient-json-state.ts";
 
 interface GrokSurfingItem {
   ts?: number | string;
@@ -836,26 +840,29 @@ export class GrokFeedSync {
   }
 
   private loadState(): SyncState {
-    if (fs.existsSync(this.statePath)) {
-      try {
-        return JSON.parse(fs.readFileSync(this.statePath, "utf8")) as SyncState;
-      } catch {
-        // ignore
-      }
-    }
-    return {
-      lastFeedMtimeMs: 0,
-      processedNewsTs: [],
-      lastKnownTunnelUrl: "",
-      lastBridgeAlertMs: 0,
-    };
+    return readResilientJsonStateSync<SyncState>(this.statePath, {
+      fallback: () => ({
+        lastFeedMtimeMs: 0,
+        processedNewsTs: [],
+        lastKnownTunnelUrl: "",
+        lastBridgeAlertMs: 0,
+      }),
+      validate: (parsed) => {
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        return parsed as SyncState;
+      },
+      onRecovered: ({ reason, corruptBackupPath, usedLastGood }) => {
+        const msg = usedLastGood
+          ? `[GrokFeedSync] 检测到 grok_sync_state.json 异常 (${reason})，已保留损坏备份${corruptBackupPath ? ` (${path.basename(corruptBackupPath)})` : ""}并从 .last-good.json 无损恢复去重水位`
+          : `[GrokFeedSync] 检测到 grok_sync_state.json 损坏 (${reason}) 且无可用快照，已保留损坏备份并重置初始状态`;
+        console.warn(msg);
+        this.activityBus?.push({ kind: "system", summary: msg });
+      },
+    });
   }
 
   private saveState(): void {
-    fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
-    const tmp = `${this.statePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), "utf8");
-    fs.renameSync(tmp, this.statePath);
+    writeResilientJsonStateSync(this.statePath, this.state);
   }
 
   start(): void {
