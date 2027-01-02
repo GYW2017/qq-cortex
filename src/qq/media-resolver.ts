@@ -650,24 +650,51 @@ export class MediaResolver {
   async materializeMedia(
     mediaId: string,
     scopeKey: string,
-    opts?: { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal; includeRecalledForWebUi?: boolean },
   ): Promise<MaterializedMediaResult> {
-    const flightKey = `${scopeKey}|${mediaId}`;
+    const includeRecalled = Boolean(opts?.includeRecalledForWebUi);
+    const flightKey = `${scopeKey}|${mediaId}|${includeRecalled ? "webui" : "ai"}`;
     return await this.mediaFlights.run(
       flightKey,
-      () => this.materializeMediaCore(mediaId, scopeKey),
+      () => this.materializeMediaCore(mediaId, scopeKey, includeRecalled),
       opts?.signal,
     );
+  }
+
+  /**
+   * 仅在开启 `webui_preserve_recalled_messages` 时于撤回瞬间异步抢存尚未落盘的图片/表情缩略缓存，
+   * 避免 NTQQ 客户端或 CDN 在撤回后回收原图导致本机 WebUI 后台裂图（严格隔离在 media_items.is_recalled=1，AI 不可见）。
+   */
+  async snapshotRecalledMediaForWebUi(scopeKey: string, rawMediaJson: string): Promise<void> {
+    let tokens: string[] = [];
+    try {
+      const parsed = JSON.parse(rawMediaJson || "[]");
+      if (Array.isArray(parsed)) {
+        tokens = parsed.map((x) => String(x ?? "").trim()).filter(Boolean);
+      }
+    } catch {
+      return;
+    }
+    for (const tok of tokens.slice(0, 6)) {
+      if (!/^(?:img|stk)_[a-zA-Z0-9_-]+$/.test(tok)) continue;
+      const item = this.db.getMediaItem(tok, scopeKey, { includeRecalledForWebUi: true });
+      if (!item || (item.local_path && fs.existsSync(item.local_path))) continue;
+      await this.materializeMedia(tok, scopeKey, {
+        includeRecalledForWebUi: true,
+        signal: AbortSignal.timeout(4_000),
+      }).catch(() => undefined);
+    }
   }
 
   private async materializeMediaCore(
     mediaId: string,
     scopeKey: string,
+    includeRecalledForWebUi = false,
   ): Promise<MaterializedMediaResult> {
     const maxBytes = this.configMgr.snapshot.config.limits.max_media_bytes;
     const cacheDir = this.getScopeCacheDir(scopeKey);
 
-    let item = this.db.getMediaItem(mediaId, scopeKey);
+    let item = this.db.getMediaItem(mediaId, scopeKey, { includeRecalledForWebUi });
     if (!item && mediaId.startsWith("gen_")) {
       item = this.hydrateScopedGeneratedImage(mediaId, scopeKey, cacheDir, maxBytes);
     }

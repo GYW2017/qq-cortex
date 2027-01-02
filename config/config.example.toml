@@ -197,6 +197,8 @@ disabled = []
 [storage]
 # 历史消息保留天数（0 = 永久保留；大于 0 时仅对已完成睡眠蒸馏的超期旧消息按单批 256 条无锁渐进清理）
 message_retention_days = 0
+# 是否在本地受口令保护的 WebUI 后台保留群/私聊已撤回消息的原文与图片预览（默认 false 物理擦除；开启 true 后仅本机 WebUI 可见，机器人 AI 上下文、工具查询与记忆蒸馏依然彻底屏蔽绝不外泄）
+webui_preserve_recalled_messages = false
 
 [search]
 # 公网检索提供方："default"（默认云端搜索）| "searxng_first"（本机 SearXNG 零配额优先，离线自动回退云端）| "searxng"（仅走本机 127.0.0.1 SearXNG）

@@ -424,6 +424,9 @@ async function main(): Promise<void> {
     heavyTasks?.cancelByRecalledMsg(scopeKey, platformMsgId);
     qqMcp.forgetPendingDrawByRecalledMsg(scopeKey, platformMsgId);
   });
+  turnQueue.setWebUiRecallMediaSnapshotter((scopeKey, rawMediaJson) => {
+    void mediaResolver.snapshotRecalledMediaForWebUi(scopeKey, rawMediaJson);
+  });
   onebot.on("socialRequest", (evt) => {
     void qqMcp.notifyOwnerSocialRequest(evt).catch((err) => {
       console.warn(`[OneBot] Failed to notify socialRequest: ${err instanceof Error ? err.message : String(err)}`);

@@ -726,6 +726,9 @@ export class WebUiController {
       }
       return { ok: false, version: res.version, error: res.error };
     }
+    if (!this.configMgr.snapshot.config.storage?.webui_preserve_recalled_messages) {
+      this.db.purgePreservedWebUiRecalledPayloads();
+    }
     const { restartRequired } = this.backendInfo(this.configMgr.snapshot.config);
     this.activityBus.push({
       kind: "config",
@@ -738,8 +741,21 @@ export class WebUiController {
     scopeKey: string,
     row: Record<string, unknown>,
     byPlatformId: Map<string, Record<string, unknown>>,
+    preserveRecalled = false,
   ): Record<string, unknown> {
-    let cleanText = String(row.rendered_text ?? "");
+    const isRecalled = Number(row.is_recalled) !== 0;
+    const webuiRendered = preserveRecalled ? String(row.webui_rendered_text ?? "") : "";
+    const webuiMediaJson = preserveRecalled ? String(row.webui_media_json ?? "") : "";
+    const hasPreservedRecall = Boolean(
+      preserveRecalled &&
+        isRecalled &&
+        (webuiRendered || (webuiMediaJson && webuiMediaJson !== "[]")),
+    );
+    let cleanText = webuiRendered || String(row.rendered_text ?? "");
+    const effectiveMediaJson =
+      isRecalled && webuiMediaJson && webuiMediaJson !== "[]"
+        ? webuiMediaJson
+        : String(row.media_json ?? "[]");
     let quote: { msgId: string; senderName: string; snippet: string } | undefined;
     let musicCard:
       | {
@@ -764,7 +780,7 @@ export class WebUiController {
 
     let rawTokens: string[] = [];
     try {
-      const parsed = JSON.parse(String(row.media_json ?? "[]"));
+      const parsed = JSON.parse(effectiveMediaJson);
       if (Array.isArray(parsed)) {
         rawTokens = parsed.map((x) => String(x ?? "").trim()).filter(Boolean);
       }
@@ -778,14 +794,25 @@ export class WebUiController {
         if (quoteId) {
           const target =
             byPlatformId.get(quoteId) ??
-            (this.db.getMessageByPlatformId(scopeKey, quoteId) as unknown as Record<string, unknown> | undefined);
+            (this.db.getMessageByPlatformId(scopeKey, quoteId, {
+              includeRecalledForWebUi: preserveRecalled,
+            }) as unknown as Record<string, unknown> | undefined);
+          const targetRecalled = Number(target?.is_recalled) !== 0;
+          const targetText =
+            preserveRecalled && target?.webui_rendered_text
+              ? String(target.webui_rendered_text)
+              : String(target?.rendered_text ?? "");
+          const rawSnippet = targetText
+            .replace(/^\[(?:引用|回复)[^\]]+\]\s*/, "")
+            .replace(/\s+/g, " ")
+            .slice(0, 90);
           quote = {
             msgId: quoteId,
             senderName: String(target?.sender_name ?? target?.sender_id ?? "引用消息"),
-            snippet: String(target?.rendered_text ?? "")
-              .replace(/^\[(?:引用|回复)[^\]]+\]\s*/, "")
-              .replace(/\s+/g, " ")
-              .slice(0, 90),
+            snippet:
+              preserveRecalled && targetRecalled && rawSnippet && rawSnippet !== "[消息已撤回]"
+                ? `[已撤回] ${rawSnippet}`
+                : rawSnippet,
           };
         }
         continue;
@@ -842,7 +869,9 @@ export class WebUiController {
       }
 
       if (/^(?:img|stk|voc|vid|avt)_[a-zA-Z0-9_-]+$/.test(tok)) {
-        const item = this.db.getMediaItem(tok, scopeKey);
+        const item = this.db.getMediaItem(tok, scopeKey, {
+          includeRecalledForWebUi: preserveRecalled,
+        });
         const itemKind = item?.kind;
         const kind: "image" | "sticker" | "voice" | "video" =
           itemKind && itemKind !== "file"
@@ -953,6 +982,8 @@ export class WebUiController {
 
     return {
       ...row,
+      rendered_text: isRecalled && webuiRendered ? webuiRendered : row.rendered_text,
+      webui_preserved_recall: hasPreservedRecall,
       ui: {
         cleanText,
         ...(quote ? { quote } : {}),
@@ -1210,6 +1241,16 @@ export class WebUiController {
       for (const gid of cfg.gate.blocked_groups) allScopes.add(`group:${gid}`);
       allScopes.add(`private:${cfg.bot.owner_qq}`);
 
+      const preserveRecalled = Boolean(cfg.storage?.webui_preserve_recalled_messages);
+      const latestAnyStmt = preserveRecalled
+        ? this.db.db.prepare(
+            `SELECT sender_name, rendered_text, webui_rendered_text, is_recalled
+             FROM messages
+             WHERE scope_key = ?
+             ORDER BY ts_ms DESC, id DESC
+             LIMIT 1`,
+          )
+        : null;
       const statMap = new Map(msgStats.map((r) => [r.scope_key, r]));
       const items = [...allScopes].map((scopeKey) => {
         const isGroup = scopeKey.startsWith("group:");
@@ -1239,7 +1280,29 @@ export class WebUiController {
 
         const st = statMap.get(scopeKey);
         const sess = sessions.get(scopeKey);
-        const lastMsg = this.db.getRecentMessages(scopeKey, 1)[0];
+        let lastPreview = "暂无聊天记录";
+        if (latestAnyStmt) {
+          const latestRow = latestAnyStmt.get(scopeKey) as
+            | {
+                sender_name?: string;
+                rendered_text?: string;
+                webui_rendered_text?: string;
+                is_recalled?: number;
+              }
+            | undefined;
+          if (latestRow) {
+            const isRec = Number(latestRow.is_recalled) !== 0;
+            const body = isRec
+              ? String(latestRow.webui_rendered_text || latestRow.rendered_text || "")
+              : String(latestRow.rendered_text || "");
+            lastPreview = `${latestRow.sender_name || ""}: ${isRec ? "[已撤回] " : ""}${body.slice(0, isRec ? 44 : 50)}`;
+          }
+        } else {
+          const lastMsg = this.db.getRecentMessages(scopeKey, 1)[0];
+          if (lastMsg) {
+            lastPreview = `${lastMsg.sender_name}: ${lastMsg.rendered_text.slice(0, 50)}`;
+          }
+        }
 
         let groupPolicy = "private";
         let threshold = 0;
@@ -1263,9 +1326,7 @@ export class WebUiController {
           msgCount: Number(st?.msg_count ?? 0),
           selfMsgCount: Number(st?.self_count ?? 0),
           lastTsMs: Number(st?.last_ts ?? sess?.last_active_ms ?? 0),
-          lastPreview: lastMsg
-            ? `${lastMsg.sender_name}: ${lastMsg.rendered_text.slice(0, 50)}`
-            : "暂无聊天记录",
+          lastPreview,
           groupPolicy,
           threshold,
           nsfwBlocked,
@@ -1290,6 +1351,7 @@ export class WebUiController {
         msgId: param("msgId"), turnId: param("turnId"),
         tier: param("tier") ? Number(param("tier")) : undefined,
         limit: Number(param("limit") ?? 20), offset: Number(param("offset") ?? 0),
+        preserveRecalledForWebUi: Boolean(cfg.storage?.webui_preserve_recalled_messages),
       });
       sendJson(res, 200, { ok: true, ...result });
       return;
@@ -1307,7 +1369,10 @@ export class WebUiController {
         return;
       }
 
-      const item = this.db.getMediaItem(mediaId, scopeKey);
+      const preserveRecalled = Boolean(cfg.storage?.webui_preserve_recalled_messages);
+      const item = this.db.getMediaItem(mediaId, scopeKey, {
+        includeRecalledForWebUi: preserveRecalled,
+      });
       if (!item) {
         res.writeHead(404);
         res.end();
@@ -1343,7 +1408,9 @@ export class WebUiController {
         }
       }
       if (!resolvedFile && this.mediaResolver) {
-        const mat = await this.mediaResolver.materializeMedia(mediaId, scopeKey);
+        const mat = await this.mediaResolver.materializeMedia(mediaId, scopeKey, {
+          includeRecalledForWebUi: preserveRecalled,
+        });
         if (mat.ok && mat.localPath) {
           resolvedFile = verifyInsideAllowed(mat.localPath);
         }
@@ -1377,6 +1444,7 @@ export class WebUiController {
       }
 
       this.db.maybePruneExpiredMessages(cfg.storage?.message_retention_days ?? 0);
+      const preserveRecalled = Boolean(cfg.storage?.webui_preserve_recalled_messages);
 
       let rows: Array<Record<string, unknown>>;
       let hasMore = false;
@@ -1389,6 +1457,7 @@ export class WebUiController {
           beforeId: Number.isInteger(beforeId) && beforeId > 0 ? beforeId : 0,
           selfOnly,
           limit,
+          includeWebUiRecalled: preserveRecalled,
         });
         rows = searched.rows;
         hasMore = searched.hasMore;
@@ -1424,7 +1493,7 @@ export class WebUiController {
       }
 
       const enrichedMessages = rows.map((r) =>
-        this.enrichChatMessageRow(scopeKey, r, byPlatformId),
+        this.enrichChatMessageRow(scopeKey, r, byPlatformId, preserveRecalled),
       );
 
       const scopeActivities = this.activityBus

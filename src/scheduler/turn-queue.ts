@@ -361,6 +361,7 @@ export class TurnQueue {
   /** 按单条机器人已确认消息引用链追踪话题分支衰减与自然收尾 (windDown) */
   readonly topicTracker = new TopicThreadTracker();
   private recallSideEffectHandler?: (scopeKey: string, platformMsgId: string) => void;
+  private webUiRecallMediaSnapshotter?: (scopeKey: string, rawMediaJson: string) => void;
   /** scopeKey -> last timestamp (ms) when P3 cold wake actually sent a bubble */
   private readonly coldLastSpokeMs = new Map<string, number>();
   /** scopeKey -> last timestamp (ms) when P3 cold wake peeked silently without sending */
@@ -485,6 +486,12 @@ export class TurnQueue {
     fn: ((scopeKey: string, platformMsgId: string) => void) | undefined,
   ): void {
     this.recallSideEffectHandler = fn;
+  }
+
+  setWebUiRecallMediaSnapshotter(
+    fn: ((scopeKey: string, rawMediaJson: string) => void) | undefined,
+  ): void {
+    this.webUiRecallMediaSnapshotter = fn;
   }
 
   setTurnTimeoutFallbackHandler(
@@ -1086,15 +1093,26 @@ export class TurnQueue {
   /** ISS-11 + v2.15.0: 单条精确撤回 + 引用链级联追踪清理 + 子孙消息内联引用擦除 + 在途轮次/分身联动中止 */
   async handleRecall(evt: RecallNoticeEvent): Promise<void> {
     if (evt.scopeKey.startsWith("group:")) this.gate4b.clearGroupTopic?.(evt.scopeKey.slice(6));
+    const preserveForWebUi = Boolean(
+      this.configMgr.snapshot.config.storage?.webui_preserve_recalled_messages,
+    );
     const recalledRow = this.db.getMessageByPlatformId(evt.scopeKey, evt.platformMsgId);
+    const preRecallMediaJson = recalledRow?.media_json || "";
     const cascade =
       typeof this.db.markMessageRecalledWithCascade === "function"
-        ? this.db.markMessageRecalledWithCascade(evt.scopeKey, evt.platformMsgId)
+        ? this.db.markMessageRecalledWithCascade(evt.scopeKey, evt.platformMsgId, Date.now(), {
+            preserveForWebUi,
+          })
         : {
-            recalled: this.db.markMessageRecalled(evt.scopeKey, evt.platformMsgId),
+            recalled: this.db.markMessageRecalled(evt.scopeKey, evt.platformMsgId, Date.now(), {
+              preserveForWebUi,
+            }),
             cascadeDependentIds: [] as string[],
             scrubbedCount: 0,
           };
+    if (preserveForWebUi && preRecallMediaJson && preRecallMediaJson !== "[]") {
+      this.webUiRecallMediaSnapshotter?.(evt.scopeKey, preRecallMediaJson);
+    }
     const allWithdrawnIds = new Set<string>([evt.platformMsgId, ...cascade.cascadeDependentIds]);
     if (cascade.cascadeDependentIds.length > 0) {
       this.noteCascadeWithdrawn(evt.scopeKey, cascade.cascadeDependentIds);
@@ -1168,16 +1186,45 @@ export class TurnQueue {
       }
     }
 
-    // 若该消息或其级联引用子消息已进入当前活跃轮次（或并非仅在防抖队列里），立即刹停并轮换会话防止复述已撤回原文
+    // 仅当被撤回消息（或其级联引用子消息）已进入当前运行中轮次、或确实已被送入过主脑历史上下文（id <= last_seen_msg_id）时才刹停/轮换会话；
+    // 群友撤回机器人根本未读过的无关消息（id > last_seen_msg_id）或防抖期未发出批次消息时，保留当前温热会话不被误重置！
     const activeSources = this.activeTurnSourceIds.get(evt.scopeKey);
-    const hitsActiveTurn = Boolean(
-      activeSources && [...allWithdrawnIds].some((id) => activeSources.has(id)),
-    );
-    if (!removedFromPending || hitsActiveTurn) {
+    const maxActivePromptRowId = this.runningScopes.has(evt.scopeKey)
+      ? (this.lastBuiltPromptMaxRowId.get(evt.scopeKey) ?? 0)
+      : 0;
+    const allAffectedRowsKnown = Boolean(recalledRow);
+    const minAffectedRowId = recalledRow
+      ? Math.min(
+          recalledRow.id,
+          ...cascade.cascadeDependentIds.map(
+            (cid) => this.db.getMessageByPlatformId(evt.scopeKey, cid)?.id ?? recalledRow.id,
+          ),
+        )
+      : 0;
+
+    const hitsActiveTurn =
+      Boolean(activeSources && [...allWithdrawnIds].some((id) => activeSources.has(id))) ||
+      Boolean(
+        this.runningScopes.has(evt.scopeKey) &&
+          (!allAffectedRowsKnown ||
+            (maxActivePromptRowId > 0 && minAffectedRowId <= maxActivePromptRowId)),
+      );
+
+    if (hitsActiveTurn) {
+      if (this.runningScopes.has(evt.scopeKey)) this.interruptedByRecall.add(evt.scopeKey);
+      await this.driver.invalidateScopeConversation(evt.scopeKey, "message_recalled");
+    } else if (!removedFromPending) {
       const sess = this.db.getScopeSession(evt.scopeKey);
-      if (sess?.conversation_id || this.runningScopes.has(evt.scopeKey)) {
-        if (this.runningScopes.has(evt.scopeKey)) this.interruptedByRecall.add(evt.scopeKey);
-        await this.driver.invalidateScopeConversation(evt.scopeKey, "message_recalled");
+      if (sess?.conversation_id) {
+        const lastSeenRowId =
+          typeof this.db.getScopeLastSeenMsgRowId === "function"
+            ? this.db.getScopeLastSeenMsgRowId(evt.scopeKey)
+            : Number(sess.last_seen_msg_id ?? 0);
+        const enteredWarmSession =
+          !allAffectedRowsKnown || lastSeenRowId <= 0 || minAffectedRowId <= lastSeenRowId;
+        if (enteredWarmSession) {
+          await this.driver.invalidateScopeConversation(evt.scopeKey, "message_recalled");
+        }
       }
     }
   }

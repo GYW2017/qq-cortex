@@ -54,6 +54,8 @@ interface ReviewFilter {
   turnId?: string;
   limit?: number;
   offset?: number;
+  /** 仅本机已鉴权 WebUI 开启撤回存档时传 true，用于复盘面板展示撤回前摘要 */
+  preserveRecalledForWebUi?: boolean;
 }
 
 interface ReviewRow {
@@ -225,14 +227,29 @@ export class TurnReviewStore {
     const timeline = this.db.prepare(`
       SELECT ts, stage, note, status, task_id AS taskId FROM turn_review_events WHERE turn_id=? ORDER BY rowid
     `);
-    // 只在打开复盘时读取同域、未撤回的消息预览。复盘表不复制昵称或正文。
-    const sources = this.db.prepare(`
-      SELECT s.msg_id AS msgId, s.is_direct AS direct, m.is_recalled AS recalled,
-        CASE WHEN m.is_recalled=0 THEN substr(m.sender_name, 1, 60) ELSE '' END AS senderName,
-        CASE WHEN m.is_recalled=0 THEN substr(m.rendered_text, 1, 160) ELSE '' END AS preview
-      FROM turn_review_sources s LEFT JOIN messages m ON m.scope_key=? AND m.platform_msg_id=s.msg_id
-      WHERE s.turn_id=? ORDER BY s.rowid
-    `);
+    const preserveRecalled = Boolean(filter.preserveRecalledForWebUi);
+    const sources = preserveRecalled
+      ? this.db.prepare(`
+          SELECT s.msg_id AS msgId, s.is_direct AS direct, m.is_recalled AS recalled,
+            CASE
+              WHEN m.is_recalled=0 OR m.webui_rendered_text != '' THEN substr(m.sender_name, 1, 60)
+              ELSE ''
+            END AS senderName,
+            CASE
+              WHEN m.is_recalled=0 THEN substr(m.rendered_text, 1, 160)
+              WHEN m.webui_rendered_text != '' THEN substr(m.webui_rendered_text, 1, 160)
+              ELSE ''
+            END AS preview
+          FROM turn_review_sources s LEFT JOIN messages m ON m.scope_key=? AND m.platform_msg_id=s.msg_id
+          WHERE s.turn_id=? ORDER BY s.rowid
+        `)
+      : this.db.prepare(`
+          SELECT s.msg_id AS msgId, s.is_direct AS direct, m.is_recalled AS recalled,
+            CASE WHEN m.is_recalled=0 THEN substr(m.sender_name, 1, 60) ELSE '' END AS senderName,
+            CASE WHEN m.is_recalled=0 THEN substr(m.rendered_text, 1, 160) ELSE '' END AS preview
+          FROM turn_review_sources s LEFT JOIN messages m ON m.scope_key=? AND m.platform_msg_id=s.msg_id
+          WHERE s.turn_id=? ORDER BY s.rowid
+        `);
     const items = rows.map(row => {
       const events = timeline.all(row.turnId) as Array<{ ts: number; stage: string; note: string; status: ReviewStatus | ""; taskId: string }>;
       return {

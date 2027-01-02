@@ -604,12 +604,16 @@
               <span class="card-title">全局工具总闸 · 历史消息无锁保留老化 · 原生 TTS 语音回复</span>
             </div>
             <div class="text-muted text-xs mb-8">
-              全局工具开关默认全开（取消勾选后将在所有会话隐藏并拦截对应工具）；历史消息保留天数填 <code>0</code> 代表永久保留（开启后仅对已完成睡眠蒸馏的超期旧消息按单批 256 条无锁渐进清理）；原生语音默认关闭（不暴露 <code>qq_send_voice</code> 工具，开启后若 TTS 临时离线会自动无缝降级为文字气泡）。
+              全局工具开关默认全开（取消勾选后将在所有会话隐藏并拦截对应工具）；历史消息保留天数填 <code>0</code> 代表永久保留（开启后仅对已完成睡眠蒸馏的超期旧消息按单批 256 条无锁渐进清理）；开启“后台保留已撤回消息”后，已撤回图文仅在本机控制台可见，AI 模型与记忆仍严格物理屏蔽；原生语音默认关闭（不暴露 <code>qq_send_voice</code> 工具，开启后若 TTS 临时离线会自动无缝降级为文字气泡）。
             </div>
             <div class="row-gap-8 wrap mb-12" id="cfGlobalToolChecks"></div>
             <div class="form-grid-4">
               <label>已蒸馏历史消息保留天数 (0=永久保留)
                 <input type="number" id="cfMsgRetentionDays" min="0" max="3650" class="input" />
+              </label>
+              <label class="checkbox-row" style="margin-top:20px">
+                <input type="checkbox" id="cfPreserveRecalled" />
+                <span>后台保留已撤回消息原文与图片（仅本机可见，AI 仍严格屏蔽）</span>
               </label>
               <label>公网搜索通道 (SearXNG 零配额)
                 <select id="cfSearchProvider" class="input">

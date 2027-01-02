@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.8] - 2027-01-02
+
+### Added & Improved
+- **Dual-Track Recall Physical Isolation (`storage.webui_preserve_recalled_messages`) & Smart Warm-Session Preservation on Unrelated Recalls (`src/db.ts` / `src/scheduler/turn-queue.ts` / `src/qq/media-resolver.ts` / `src/webui/*`)**:
+  - Added optional `storage.webui_preserve_recalled_messages` (default `false` in open-source template to preserve zero-disk-trace `PRAGMA secure_delete = ON` wiping; toggleable in WebUI Settings): when enabled, recalled messages freeze their pre-recall text, inline quote snippets, and media tokens (`is_recalled = 1` with eager pre-revocation image/sticker caching) into dedicated Owner-WebUI-only SQLite columns (`webui_rendered_text`, `webui_media_json`) rendered with a `已撤回 · 后台留档` badge in WebUI chat history and `【已撤回】` in Turn Reviews, while **all AI-visible columns, history/search tools, quote lookups, media resolvers, subagents, and memory distillers remain 100% physically scrubbed and isolated**; disabling the switch immediately purges all retained WebUI recall snapshots.
+  - Refined `TurnQueue.handleRecall` warm-conversation invalidation using `activeTurnSourceIds`, `lastBuiltPromptMaxRowId`, and `scope_sessions.last_seen_msg_id`: recalling unread ambient messages (`id > last_seen_msg_id`) or debounce-queued messages that never entered the LLM context no longer resets the group's warm session, while recalling any message (or cascaded quote ancestor) already delivered to an active or saved conversation continues to interrupt and rotate the session immediately.
+
 ## [2.18.7] - 2027-01-02
 
 ### Added

@@ -204,6 +204,7 @@ export const ConfigSchema = z.object({
   storage: z
     .object({
       message_retention_days: z.number().int().min(0).max(3650).default(0),
+      webui_preserve_recalled_messages: z.boolean().default(false),
     })
     .default({}),
   search: z

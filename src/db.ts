@@ -20,6 +20,8 @@ export interface StoredMessage {
   rendered_text: string;
   reply_to_msg_id?: string;
   media_json: string;
+  webui_rendered_text?: string;
+  webui_media_json?: string;
   is_recalled: number;
   distilled: number;
   ts_ms: number;
@@ -378,6 +380,9 @@ export class RuntimeDB {
     if (!mediaCols.has("source_forward_id")) {
       this.db.exec(`ALTER TABLE media_items ADD COLUMN source_forward_id TEXT NOT NULL DEFAULT ''`);
     }
+    if (!mediaCols.has("is_recalled")) {
+      this.db.exec(`ALTER TABLE media_items ADD COLUMN is_recalled INTEGER NOT NULL DEFAULT 0`);
+    }
     // R10-G: 旧库 media_items 单列主键平滑迁移为 (scope_key, media_id) 联合主键，避免同一用户头像跨群互相覆盖缓存索引
     const mediaPkCount = mediaInfo.filter((c) => Number(c.pk ?? 0) > 0).length;
     if (mediaPkCount === 1) {
@@ -400,13 +405,14 @@ export class RuntimeDB {
           local_path TEXT NOT NULL DEFAULT '',
           source_msg_id TEXT NOT NULL DEFAULT '',
           source_forward_id TEXT NOT NULL DEFAULT '',
+          is_recalled INTEGER NOT NULL DEFAULT 0,
           created_ms INTEGER NOT NULL,
           PRIMARY KEY (scope_key, media_id)
         );
         INSERT OR IGNORE INTO media_items_v2
-          (media_id, scope_key, kind, md5, file_ref, file_name, file_hash, url, package_id, emoji_id, sub_type, size_bytes, duration_sec, local_path, source_msg_id, source_forward_id, created_ms)
+          (media_id, scope_key, kind, md5, file_ref, file_name, file_hash, url, package_id, emoji_id, sub_type, size_bytes, duration_sec, local_path, source_msg_id, source_forward_id, is_recalled, created_ms)
         SELECT
-          media_id, scope_key, kind, md5, file_ref, file_name, file_hash, url, package_id, emoji_id, sub_type, size_bytes, duration_sec, local_path, source_msg_id, source_forward_id, created_ms
+          media_id, scope_key, kind, md5, file_ref, file_name, file_hash, url, package_id, emoji_id, sub_type, size_bytes, duration_sec, local_path, source_msg_id, source_forward_id, is_recalled, created_ms
         FROM media_items;
         DROP TABLE media_items;
         ALTER TABLE media_items_v2 RENAME TO media_items;
@@ -486,6 +492,12 @@ export class RuntimeDB {
     );
     if (!msgCols.has("reply_to_msg_id")) {
       this.db.exec(`ALTER TABLE messages ADD COLUMN reply_to_msg_id TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!msgCols.has("webui_rendered_text")) {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN webui_rendered_text TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!msgCols.has("webui_media_json")) {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN webui_media_json TEXT NOT NULL DEFAULT ''`);
     }
     this.db.exec(
       `CREATE INDEX IF NOT EXISTS idx_messages_scope_reply ON messages(scope_key, reply_to_msg_id)`,
@@ -646,24 +658,32 @@ export class RuntimeDB {
     return rows.reverse();
   }
 
-  markMessageRecalled(scopeKey: string, platformMsgId: string, nowMs = Date.now()): boolean {
-    return this.markMessageRecalledWithCascade(scopeKey, platformMsgId, nowMs).recalled;
+  markMessageRecalled(
+    scopeKey: string,
+    platformMsgId: string,
+    nowMs = Date.now(),
+    opts?: { preserveForWebUi?: boolean },
+  ): boolean {
+    return this.markMessageRecalledWithCascade(scopeKey, platformMsgId, nowMs, opts).recalled;
   }
 
   /**
    * 标记单条消息撤回并沿同会话引用链（`reply_to_msg_id` + 内联 `(msg_id=...)`）执行级联追踪：
-   * 1. 物理清零被撤回原消息正文与关联 `media_items`，自动销单未触发闹钟与自动收集的群表情包；
+   * 1. 对 AI 可见列（`raw_text` / `rendered_text` / `media_json`）始终清零覆写为 `[消息已撤回]`，自动销单未触发闹钟与自动收集的群表情包；
+   *    当 `opts.preserveForWebUi === true` 时，将撤回前的渲染文本与媒体列表单独冻结至仅本机 WebUI 可读的 `webui_rendered_text` / `webui_media_json` 并将 `media_items.is_recalled` 置 `1`（对所有 AI 工具隐藏）；否则物理彻底删除；
    * 2. 顺着引用关系递归定位所有引用了该撤回消息的子孙消息（`cascadeDependentIds`），
-   *    原地物理覆写擦除这些子孙消息 `rendered_text` 中内联缓存的被撤回引用摘要（替换为 `[引用消息已撤回]`），
+   *    原地覆写擦除子孙消息 AI 可见 `rendered_text` 中内联缓存的被撤回引用摘要（替换为 `[引用消息已撤回]`），
    *    并返回受级联影响的子孙消息 ID 供调度器联动中止在途/排队回复与后台任务。
    */
   markMessageRecalledWithCascade(
     scopeKey: string,
     platformMsgId: string,
     nowMs = Date.now(),
+    opts?: { preserveForWebUi?: boolean },
   ): { recalled: boolean; cascadeDependentIds: string[]; scrubbedCount: number } {
     const cleanScope = String(scopeKey ?? "").trim();
     const cleanId = String(platformMsgId ?? "").trim();
+    const preserveForWebUi = Boolean(opts?.preserveForWebUi);
     const cascadeDependentIds: string[] = [];
     let scrubbedCount = 0;
 
@@ -673,9 +693,15 @@ export class RuntimeDB {
           `INSERT OR IGNORE INTO recall_tombstones (scope_key, platform_msg_id, recalled_ms) VALUES (?, ?, ?)`,
         )
         .run(cleanScope, cleanId, nowMs);
-      this.db
-        .prepare(`DELETE FROM media_items WHERE scope_key = ? AND source_msg_id = ?`)
-        .run(cleanScope, cleanId);
+      if (preserveForWebUi) {
+        this.db
+          .prepare(`UPDATE media_items SET is_recalled = 1 WHERE scope_key = ? AND source_msg_id = ?`)
+          .run(cleanScope, cleanId);
+      } else {
+        this.db
+          .prepare(`DELETE FROM media_items WHERE scope_key = ? AND source_msg_id = ?`)
+          .run(cleanScope, cleanId);
+      }
 
       // 撤回联动 1：自动取消由该已撤回消息创建且尚未触发的定时闹钟，并物理擦除提醒正文与冻结提示词
       this.db
@@ -713,19 +739,45 @@ export class RuntimeDB {
       }
     }
 
-    const res = this.db
-      .prepare(
-        `UPDATE messages
-         SET is_recalled = 1, raw_text = '', rendered_text = '[消息已撤回]', media_json = '[]'
-         WHERE scope_key = ? AND platform_msg_id = ?`,
-      )
-      .run(cleanScope, cleanId);
+    const res = preserveForWebUi
+      ? this.db
+          .prepare(
+            `UPDATE messages
+             SET webui_rendered_text = CASE
+                   WHEN webui_rendered_text != '' THEN webui_rendered_text
+                   WHEN is_recalled = 0 AND rendered_text != '[消息已撤回]' THEN rendered_text
+                   ELSE webui_rendered_text
+                 END,
+                 webui_media_json = CASE
+                   WHEN webui_media_json != '' THEN webui_media_json
+                   WHEN is_recalled = 0 THEN media_json
+                   ELSE webui_media_json
+                 END,
+                 is_recalled = 1,
+                 raw_text = '',
+                 rendered_text = '[消息已撤回]',
+                 media_json = '[]'
+             WHERE scope_key = ? AND platform_msg_id = ?`,
+          )
+          .run(cleanScope, cleanId)
+      : this.db
+          .prepare(
+            `UPDATE messages
+             SET is_recalled = 1,
+                 raw_text = '',
+                 rendered_text = '[消息已撤回]',
+                 media_json = '[]',
+                 webui_rendered_text = '',
+                 webui_media_json = ''
+             WHERE scope_key = ? AND platform_msg_id = ?`,
+          )
+          .run(cleanScope, cleanId);
 
     if (cleanScope && cleanId) {
       // 撤回联动 3：级联引用依赖图遍历 + 子孙消息内联引用原文快照物理覆写擦除
       const candidates = this.db
         .prepare(
-          `SELECT id, platform_msg_id, reply_to_msg_id, rendered_text
+          `SELECT id, platform_msg_id, reply_to_msg_id, rendered_text, webui_rendered_text
            FROM messages
            WHERE scope_key = ? AND is_recalled = 0 AND (reply_to_msg_id != '' OR rendered_text LIKE '%msg_id=%')
            ORDER BY id DESC
@@ -736,6 +788,7 @@ export class RuntimeDB {
         platform_msg_id: string;
         reply_to_msg_id: string;
         rendered_text: string;
+        webui_rendered_text?: string;
       }>;
 
       if (candidates.length > 0) {
@@ -769,9 +822,19 @@ export class RuntimeDB {
         }
 
         const exactRecalledSet = new Set<string>([cleanId]);
-        const updateRenderedStmt = this.db.prepare(
-          `UPDATE messages SET rendered_text = ? WHERE id = ?`,
-        );
+        const updateRenderedStmt = preserveForWebUi
+          ? this.db.prepare(
+              `UPDATE messages
+               SET webui_rendered_text = CASE
+                     WHEN webui_rendered_text != '' THEN webui_rendered_text
+                     ELSE rendered_text
+                   END,
+                   rendered_text = ?
+               WHERE id = ?`,
+            )
+          : this.db.prepare(
+              `UPDATE messages SET rendered_text = ?, webui_rendered_text = '' WHERE id = ?`,
+            );
         for (const row of candidates) {
           const scrubbed = scrubRecalledQuoteSnippets(row.rendered_text, exactRecalledSet);
           if (scrubbed.changed) {
@@ -807,8 +870,19 @@ export class RuntimeDB {
     return rows.reverse();
   }
 
-  getMessageByPlatformId(scopeKey: string, platformMsgId: string): StoredMessage | undefined {
+  getMessageByPlatformId(
+    scopeKey: string,
+    platformMsgId: string,
+    opts?: { includeRecalledForWebUi?: boolean },
+  ): StoredMessage | undefined {
     if (!platformMsgId) return undefined;
+    if (opts?.includeRecalledForWebUi) {
+      return this.db
+        .prepare(
+          `SELECT * FROM messages WHERE scope_key = ? AND platform_msg_id = ? LIMIT 1`,
+        )
+        .get(scopeKey, platformMsgId) as unknown as StoredMessage | undefined;
+    }
     return this.db
       .prepare(
         `SELECT * FROM messages WHERE scope_key = ? AND platform_msg_id = ? AND is_recalled = 0 LIMIT 1`,
@@ -844,21 +918,23 @@ export class RuntimeDB {
 
     const rows = this.db
       .prepare(
-        `SELECT id, raw_text, rendered_text FROM messages WHERE scope_key = ? ORDER BY id DESC LIMIT ?`,
+        `SELECT id, raw_text, rendered_text, webui_rendered_text FROM messages WHERE scope_key = ? ORDER BY id DESC LIMIT ?`,
       )
       .all(scopeKey, Math.max(1, Math.min(100, Math.floor(lookback)))) as Array<{
       id: number;
       raw_text: string;
       rendered_text: string;
+      webui_rendered_text?: string;
     }>;
 
     let updated = 0;
     const upd = this.db.prepare(
-      `UPDATE messages SET raw_text = ?, rendered_text = ? WHERE id = ?`,
+      `UPDATE messages SET raw_text = ?, rendered_text = ?, webui_rendered_text = ? WHERE id = ?`,
     );
     for (const row of rows) {
       let nextRaw = String(row.raw_text ?? "");
       let nextRendered = String(row.rendered_text ?? "");
+      let nextWebuiRendered = String(row.webui_rendered_text ?? "");
       let changed = false;
       for (const sec of cleanSecrets) {
         if (nextRaw.includes(sec)) {
@@ -869,9 +945,13 @@ export class RuntimeDB {
           nextRendered = nextRendered.split(sec).join("[REDACTED_MCP_TOKEN]");
           changed = true;
         }
+        if (nextWebuiRendered.includes(sec)) {
+          nextWebuiRendered = nextWebuiRendered.split(sec).join("[REDACTED_MCP_TOKEN]");
+          changed = true;
+        }
       }
       if (changed) {
-        upd.run(nextRaw, nextRendered, row.id);
+        upd.run(nextRaw, nextRendered, nextWebuiRendered, row.id);
         updated += 1;
       }
     }
@@ -1104,10 +1184,29 @@ export class RuntimeDB {
       );
   }
 
-  getMediaItem(mediaId: string, scopeKey: string): MediaItemRow | undefined {
+  getMediaItem(
+    mediaId: string,
+    scopeKey: string,
+    opts?: { includeRecalledForWebUi?: boolean },
+  ): MediaItemRow | undefined {
+    if (opts?.includeRecalledForWebUi) {
+      return this.db
+        .prepare(`SELECT * FROM media_items WHERE media_id = ? AND scope_key = ?`)
+        .get(mediaId, scopeKey) as unknown as MediaItemRow | undefined;
+    }
     return this.db
-      .prepare(`SELECT * FROM media_items WHERE media_id = ? AND scope_key = ?`)
+      .prepare(`SELECT * FROM media_items WHERE media_id = ? AND scope_key = ? AND is_recalled = 0`)
       .get(mediaId, scopeKey) as unknown as MediaItemRow | undefined;
+  }
+
+  /** 当主人在配置中关闭 `webui_preserve_recalled_messages` 时，立即物理擦除历史保留的全部 WebUI 撤回快照与媒体索引 */
+  purgePreservedWebUiRecalledPayloads(): void {
+    this.db.exec(`
+      UPDATE messages
+      SET webui_rendered_text = '', webui_media_json = ''
+      WHERE webui_rendered_text != '' OR webui_media_json != '';
+      DELETE FROM media_items WHERE is_recalled = 1;
+    `);
   }
 
   /** 判断某 QQ 号是否在指定会话中有过发言记录 */
@@ -1798,6 +1897,7 @@ export class RuntimeDB {
     selfOnly?: boolean;
     limit?: number;
     scanWindow?: number;
+    includeWebUiRecalled?: boolean;
   }): {
     rows: Array<Record<string, unknown>>;
     hasMore: boolean;
@@ -1809,8 +1909,11 @@ export class RuntimeDB {
     const limit = Math.min(300, Math.max(1, Math.floor(opts.limit ?? 80)));
     const scanWindow = Math.min(10_000, Math.max(limit + 16, Math.floor(opts.scanWindow ?? 2000)));
     const beforeId = Number(opts.beforeId ?? 0);
+    const includeWebUiRecalled = Boolean(opts.includeWebUiRecalled);
 
-    const baseClauses = ["scope_key = ?", "is_recalled = 0"];
+    const baseClauses = includeWebUiRecalled
+      ? ["scope_key = ?"]
+      : ["scope_key = ?", "is_recalled = 0"];
     const baseParams: Array<string | number> = [scopeKey];
     if (opts.selfOnly) {
       baseClauses.push("is_self = 1");
@@ -1834,9 +1937,15 @@ export class RuntimeDB {
       searchParams.push(floorId);
     }
     if (q) {
-      searchClauses.push(
-        "(instr(lower(rendered_text), lower(?)) > 0 OR instr(lower(raw_text), lower(?)) > 0 OR instr(lower(sender_name), lower(?)) > 0 OR sender_id = ? OR platform_msg_id = ?)",
-      );
+      if (includeWebUiRecalled) {
+        searchClauses.push(
+          "(instr(lower(CASE WHEN is_recalled = 1 AND webui_rendered_text != '' THEN webui_rendered_text ELSE rendered_text END), lower(?)) > 0 OR instr(lower(raw_text), lower(?)) > 0 OR instr(lower(sender_name), lower(?)) > 0 OR sender_id = ? OR platform_msg_id = ?)",
+        );
+      } else {
+        searchClauses.push(
+          "(instr(lower(rendered_text), lower(?)) > 0 OR instr(lower(raw_text), lower(?)) > 0 OR instr(lower(sender_name), lower(?)) > 0 OR sender_id = ? OR platform_msg_id = ?)",
+        );
+      }
       searchParams.push(q, q, q, q, q);
     }
     searchParams.push(limit + 1);

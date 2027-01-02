@@ -637,7 +637,10 @@ async function selectChatScope(scopeKey) {
 
 function computeMessagesSig(scopeKey, messages, hasMore, selfOnly, query = "") {
   const tail = (messages || [])
-    .map((m) => `${m.id}:${m.is_recalled}:${(m.rendered_text || "").length}`)
+    .map(
+      (m) =>
+        `${m.id}:${m.is_recalled}:${m.webui_preserved_recall ? 1 : 0}:${(m.rendered_text || "").length}`,
+    )
     .join(",");
   return `${scopeKey}|${selfOnly ? 1 : 0}|${query}|${hasMore ? 1 : 0}|${tail}`;
 }
@@ -661,10 +664,11 @@ function jumpToQuotedMessage(msgId) {
 function buildRichMessageItem(scopeKey, m) {
   const isSelf = Number(m.is_self) === 1;
   const isRecalled = Number(m.is_recalled) !== 0;
+  const isPreservedRecall = isRecalled && Boolean(m.webui_preserved_recall);
   const ui = m.ui || { cleanText: m.rendered_text || "", media: [] };
 
   const item = document.createElement("div");
-  item.className = `msg-item${isSelf ? " self" : ""}${isRecalled ? " recalled" : ""}`;
+  item.className = `msg-item${isSelf ? " self" : ""}${isRecalled ? " recalled" : ""}${isPreservedRecall ? " preserved-recall" : ""}`;
   if (m.platform_msg_id) {
     item.dataset.platformMsgId = String(m.platform_msg_id);
   }
@@ -672,7 +676,7 @@ function buildRichMessageItem(scopeKey, m) {
   const avatar = createAvatarBadge("msg", m.sender_id, m.sender_name || m.sender_id);
 
   const row = document.createElement("div");
-  row.className = `msg-row${isSelf ? " self" : ""}${isRecalled ? " recalled" : ""}`;
+  row.className = `msg-row${isSelf ? " self" : ""}${isRecalled ? " recalled" : ""}${isPreservedRecall ? " preserved-recall" : ""}`;
 
   const meta = document.createElement("div");
   meta.className = "msg-meta";
@@ -694,11 +698,21 @@ function buildRichMessageItem(scopeKey, m) {
       });
 
   const nameSpan = document.createElement("span");
-  nameSpan.textContent = `${m.sender_name} (${m.sender_id}) · ${tStr}${isRecalled ? " [已撤回]" : ""}`;
+  nameSpan.textContent = `${m.sender_name} (${m.sender_id}) · ${tStr}`;
   if (m.platform_msg_id) {
     nameSpan.title = `msg_id=${m.platform_msg_id}`;
   }
   meta.appendChild(nameSpan);
+
+  if (isRecalled) {
+    const recallBadge = document.createElement("span");
+    recallBadge.className = "tag tag-warn";
+    recallBadge.textContent = isPreservedRecall ? "已撤回 · 后台留档" : "已撤回";
+    recallBadge.title = isPreservedRecall
+      ? "原消息已在 QQ 撤回；原文与图片仅本机 WebUI 可见，AI 模型与记忆已物理屏蔽"
+      : "原消息已撤回";
+    meta.appendChild(recallBadge);
+  }
 
   if (isSelf) {
     const selfBadge = document.createElement("span");
@@ -712,7 +726,7 @@ function buildRichMessageItem(scopeKey, m) {
     meta.appendChild(botBadge);
   }
 
-  if (!isSelf && !isRecalled && m.platform_msg_id) {
+  if (!isSelf && (!isRecalled || isPreservedRecall) && m.platform_msg_id) {
     const review = document.createElement("button");
     review.type = "button";
     review.className = "pill ml-8";
@@ -1215,9 +1229,10 @@ function reviewDuration(ms) {
 }
 
 function reviewPreview(m) {
-  if (m.recalled) return "消息已撤回";
+  if (m.recalled && !m.preview) return "消息已撤回";
   const text = [m.senderName, m.preview].filter(Boolean).join(" · ") || "消息预览不可用";
-  return m.direct ? "【强唤醒】" + text : text;
+  const prefix = (m.recalled ? "【已撤回】" : "") + (m.direct ? "【强唤醒】" : "");
+  return prefix + text;
 }
 
 function primaryReviewMessage(messages) {
@@ -1666,9 +1681,11 @@ function populateVisualConfigForm() {
   document.getElementById("cfVideoMaxSec").value = vcCfg.max_watch_duration_sec ?? 480;
   document.getElementById("cfVideoMaxMb").value = vcCfg.max_watch_mb ?? 20;
 
-  c.storage = c.storage || { message_retention_days: 0 };
+  c.storage = c.storage || { message_retention_days: 0, webui_preserve_recalled_messages: false };
   const retEl = document.getElementById("cfMsgRetentionDays");
   if (retEl) retEl.value = c.storage.message_retention_days ?? 0;
+  const presRecEl = document.getElementById("cfPreserveRecalled");
+  if (presRecEl) presRecEl.checked = Boolean(c.storage.webui_preserve_recalled_messages);
 
   c.search = c.search || { provider: "default", searxng_port: 18794, max_results: 6 };
   if (document.getElementById("cfSearchProvider")) {
@@ -2279,11 +2296,16 @@ document.getElementById("btnCfgSave").addEventListener("click", async () => {
         Math.max(2, Number(document.getElementById("cfVideoMaxMb").value) || 20),
       );
 
-      c.storage = c.storage || { message_retention_days: 0 };
+      c.storage = c.storage || { message_retention_days: 0, webui_preserve_recalled_messages: false };
       c.storage.message_retention_days = Math.min(
         3650,
         Math.max(0, Math.floor(Number(document.getElementById("cfMsgRetentionDays")?.value) || 0)),
       );
+      if (document.getElementById("cfPreserveRecalled")) {
+        c.storage.webui_preserve_recalled_messages = Boolean(
+          document.getElementById("cfPreserveRecalled").checked,
+        );
+      }
 
       c.search = c.search || { provider: "default", searxng_port: 18794, max_results: 6 };
       if (document.getElementById("cfSearchProvider")) {

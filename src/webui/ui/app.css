@@ -702,10 +702,22 @@ body {
   border: 1px solid rgba(34, 211, 238, 0.38);
 }
 
-.msg-item.recalled .msg-bubble,
-.msg-row.recalled .msg-bubble {
+.msg-item.recalled:not(.preserved-recall) .msg-bubble,
+.msg-row.recalled:not(.preserved-recall) .msg-bubble {
   opacity: 0.5;
   text-decoration: line-through;
+}
+
+.msg-item.recalled.preserved-recall .msg-bubble:not(.sticker-only),
+.msg-row.recalled.preserved-recall .msg-bubble:not(.sticker-only) {
+  opacity: 0.92;
+  border: 1px dashed rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.07);
+}
+
+.msg-item.recalled.preserved-recall .msg-bubble.sticker-only,
+.msg-row.recalled.preserved-recall .msg-bubble.sticker-only {
+  opacity: 0.88;
 }
 
 .msg-item.msg-highlight .msg-bubble {
