@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.7] - 2027-01-02
+
+### Added
+- **Multimodal Group-File Video (`.mp4`/`.mov`/`.m4v`/`.webm`/`.mkv`) & Original-Image Viewing (`src/qq/onebot-client.ts` / `src/qq/media-resolver.ts` / `src/mcp/router.ts`)**:
+  - Enabled `OneBotClient` (across direct group messages, merged forwards, and quote lookups) to register group-file video and original-image uploads (`type: "file"`) as watchable scoped `vid_*` / `img_*` media items via `qq_prepare_media`, while keeping arbitrary non-media group files (`.zip`, `.exe`, documents) safely isolated.
+  - Extended `MediaResolver` to recognize Tencent FTN (`*.ftn.qq.com`) download expirations and automatically refresh signed URLs via OneBot `/get_group_file_url`, validate MP4/QuickTime/Matroska/WebM container headers, pass `<= 20 MB` native `.mp4` files directly to `read_file` with zero transcoding overhead, and automatically transcode `> 20 MB` (up to `150 MB`) or `.mov`/`.webm`/`.mkv` group video files into `360p` H.264+AAC MP4s via `ffmpeg`.
+
 ## [2.18.6] - 2027-01-02
 
 ### Fixed & Improved

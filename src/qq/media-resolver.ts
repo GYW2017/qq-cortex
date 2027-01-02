@@ -121,6 +121,25 @@ function isValidMp4Header(buf: Buffer): boolean {
   return buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70;
 }
 
+function isValidVideoContainerHeader(buf: Buffer): boolean {
+  if (isValidMp4Header(buf)) return true;
+  if (buf.length < 12) return false;
+  // QuickTime MOV without ftyp box (....moov / ....wide / ....mdat / ....free)
+  const box = buf.subarray(4, 8).toString("ascii");
+  if (box === "moov" || box === "wide" || box === "mdat" || box === "free") return true;
+  // Matroska / WebM EBML header: 1A 45 DF A3
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return true;
+  return false;
+}
+
+/** 识别可通过多模态视频/图片安全管线查看的群文件扩展名（其余任意群压缩包/可执行文件仍保持隔离不自动拉取） */
+export function classifyGroupFileMediaKind(fileName: string): "video" | "image" | null {
+  const clean = String(fileName ?? "").trim();
+  if (/\.(?:mp4|mov|m4v|webm|mkv)$/i.test(clean)) return "video";
+  if (/\.(?:png|jpe?g|webp|gif)$/i.test(clean)) return "image";
+  return null;
+}
+
 function extractMd5Hex(input: string): string {
   const m = input.match(/([a-fA-F0-9]{32})/);
   return m ? m[1]!.toLowerCase() : "";
@@ -196,7 +215,11 @@ export class MediaResolver {
               ? "fil"
               : "vid";
     const mediaId = `${prefix}_${suffix}_${crypto.randomBytes(3).toString("hex")}`;
-    const safeFileName = desc.kind === "file" ? sanitizeSafeFileName(desc.fileName, "file.bin") : "";
+    const safeFileName = desc.fileName
+      ? sanitizeSafeFileName(desc.fileName, desc.kind === "file" ? "file.bin" : "")
+      : desc.kind === "file"
+        ? "file.bin"
+        : "";
 
     const row: MediaItemRow = {
       media_id: mediaId,
@@ -266,11 +289,23 @@ export class MediaResolver {
     }
 
     if (desc.kind === "video") {
+      const groupFileNote = safeFileName
+        ? `，群文件 "${safeFileName}" ${formatHumanBytes(desc.sizeBytes ?? 0)}`
+        : "";
       return {
         mediaId,
         kind: "video",
         knownStickerHit: false,
-        placeholderText: `[短视频(id=${mediaId}，需查看画面时先调 qq_prepare_media 再调 read_file)]`,
+        placeholderText: `[短视频(id=${mediaId}${groupFileNote}，需查看画面时先调 qq_prepare_media 再调 read_file)]`,
+      };
+    }
+
+    if (desc.kind === "image" && safeFileName) {
+      return {
+        mediaId,
+        kind: "image",
+        knownStickerHit: false,
+        placeholderText: `[图片(id=${mediaId}，群文件 "${safeFileName}" ${formatHumanBytes(desc.sizeBytes ?? 0)}，需看清具体内容时先调 qq_prepare_media 再调 read_file)]`,
       };
     }
 
@@ -918,10 +953,13 @@ export class MediaResolver {
       return this.materializeVideoMedia(item, scopeKey, cacheDir, maxBytes);
     }
 
-    // C. 图片 / 表情包 / 商城表情：优先 NTQQ 本地目录零网络直读，未命中回退 SnowLuma / CDN
-    let imgBuf = this.probeNtqqLocalImage(item, maxBytes);
+    // C. 图片 / 表情包 / 商城表情（兼容群文件方式发送的原图）：优先 NTQQ 本地目录零网络直读，未命中回退 SnowLuma / CDN
+    const isGroupFileImg =
+      scopeKey.startsWith("group:") &&
+      Boolean((item.file_ref && item.file_ref.startsWith("/")) || item.file_name);
+    let imgBuf = isGroupFileImg ? null : this.probeNtqqLocalImage(item, maxBytes);
 
-    if (!imgBuf && item.file_ref) {
+    if (!imgBuf && !isGroupFileImg && item.file_ref) {
       const data = await this.callSnowLumaApi("/get_image", { file: item.file_ref });
       if (data) {
         if (typeof data.file === "string" && fs.existsSync(data.file)) {
@@ -941,6 +979,14 @@ export class MediaResolver {
 
     if (!imgBuf && item.url) {
       imgBuf = await this.downloadBoundedUrl(item.url, maxBytes);
+    }
+
+    if (!imgBuf && isGroupFileImg && item.file_ref) {
+      const freshUrl = await this.fetchFreshGroupFileUrl(scopeKey, item.file_ref);
+      if (freshUrl) {
+        this.db.updateMediaUrl(item.media_id, scopeKey, freshUrl);
+        imgBuf = await this.downloadBoundedUrl(freshUrl, maxBytes);
+      }
     }
 
     if (!imgBuf || imgBuf.length > maxBytes) {
@@ -1169,10 +1215,48 @@ export class MediaResolver {
     }
   }
 
+  private isFileValidVideoContainer(filePath: string): boolean {
+    let fd: number | null = null;
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile() || st.size < 16) return false;
+      const head = Buffer.alloc(16);
+      fd = fs.openSync(filePath, "r");
+      const n = fs.readSync(fd, head, 0, 16, 0);
+      return n >= 12 && isValidVideoContainerHeader(head);
+    } catch {
+      return false;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  private async fetchFreshGroupFileUrl(scopeKey: string, fileId: string): Promise<string | null> {
+    if (!scopeKey.startsWith("group:") || !fileId) return null;
+    const gid = scopeKey.slice("group:".length).trim();
+    if (!gid) return null;
+    const data = await this.callSnowLumaApi("/get_group_file_url", {
+      group_id: /^\d+$/.test(gid) ? Number(gid) : gid,
+      file_id: fileId,
+    });
+    const url = typeof data?.url === "string" ? data.url.trim() : "";
+    return url || null;
+  }
+
   /** 第 1 级视频复活：探测显式本地路径或本机 NTQQ Video/YYYY-MM/Ori 本地原片缓存 */
   private probeNtqqLocalVideoFile(item: MediaItemRow): string | null {
     const candidates: string[] = [];
-    if (item.file_ref && path.isAbsolute(item.file_ref)) {
+    if (
+      item.file_ref &&
+      path.isAbsolute(item.file_ref) &&
+      !/^\/[0-9a-fA-F-]{8,}/.test(item.file_ref)
+    ) {
       candidates.push(item.file_ref);
     }
     const ntRoot = this.configMgr.snapshot.config.network.ntqq_data_dir;
@@ -1262,7 +1346,9 @@ export class MediaResolver {
         }
         if (
           /-5503007|expired|timeout|rkey/i.test(errBody) ||
-          ((resp.status === 400 || resp.status === 403) && url.includes("multimedia.nt.qq.com.cn"))
+          ((resp.status === 400 || resp.status === 403) && url.includes("multimedia.nt.qq.com.cn")) ||
+          ((resp.status === 400 || resp.status === 403 || resp.status === 404 || resp.status === 500) &&
+            (url.includes(".ftn.qq.com") || url.includes("qqdownloadftn")))
         ) {
           return {
             ok: false,
@@ -1311,8 +1397,16 @@ export class MediaResolver {
         }
         if (!outStream.write(b)) {
           await new Promise<void>((resolve, reject) => {
-            outStream!.once("drain", resolve);
-            outStream!.once("error", reject);
+            const onDrain = () => {
+              outStream?.off("error", onErr);
+              resolve();
+            };
+            const onErr = (err: Error) => {
+              outStream?.off("drain", onDrain);
+              reject(err);
+            };
+            outStream!.once("drain", onDrain);
+            outStream!.once("error", onErr);
           });
         }
       }
@@ -1322,9 +1416,9 @@ export class MediaResolver {
       });
       outStream = null;
 
-      if (!this.isFileValidMp4(destPath)) {
+      if (!this.isFileValidVideoContainer(destPath)) {
         fs.rmSync(destPath, { force: true });
-        return { ok: false, kind: "invalid_format", detail: "文件头非合法 MP4 (ftyp)" };
+        return { ok: false, kind: "invalid_format", detail: "文件头非受支持视频容器 (MP4/MOV/MKV/WebM)" };
       }
       return { ok: true, sizeBytes: total };
     } catch (err) {
@@ -1349,9 +1443,10 @@ export class MediaResolver {
   }
 
   private matchesTargetVideoSegment(item: MediaItemRow, segData: Record<string, unknown>): boolean {
-    const f = String(segData.file ?? "").trim();
+    const f = String(segData.file_id ?? segData.id ?? segData.file ?? "").trim();
+    const n = String(segData.name ?? "").trim();
     const u = String(segData.url ?? "").trim();
-    if (!u) return false;
+    if (!u && !f) return false;
     const segMd5 = extractMd5Hex(f) || extractMd5Hex(u);
     if (item.md5 && segMd5 && item.md5.toLowerCase() === segMd5.toLowerCase()) {
       return true;
@@ -1359,11 +1454,31 @@ export class MediaResolver {
     if (item.file_ref && f && item.file_ref === f) {
       return true;
     }
-    return !item.md5 && !item.file_ref;
+    if (item.file_name && n && sanitizeSafeFileName(n, "") === item.file_name) {
+      return true;
+    }
+    return !item.md5 && !item.file_ref && !item.file_name;
+  }
+
+  private async extractVideoUrlFromMatchedSegment(
+    scopeKey: string,
+    segType: string,
+    segData: Record<string, unknown>,
+  ): Promise<string | null> {
+    const directUrl = String(segData.url ?? "").trim();
+    if (segType === "file" && scopeKey.startsWith("group:")) {
+      const fid = String(segData.file_id ?? segData.id ?? "").trim();
+      if (fid) {
+        const fresh = await this.fetchFreshGroupFileUrl(scopeKey, fid);
+        if (fresh) return fresh;
+      }
+    }
+    return directUrl || null;
   }
 
   private async searchVideoUrlInForwardTree(
     item: MediaItemRow,
+    scopeKey: string,
     forwardId: string,
     depth: number,
     visited: Set<string>,
@@ -1384,8 +1499,13 @@ export class MediaResolver {
           ? (node.content as Array<{ type?: string; data?: Record<string, unknown> }>)
           : [];
       for (const seg of segs) {
-        if (seg?.type === "video" && seg.data && this.matchesTargetVideoSegment(item, seg.data)) {
-          return String(seg.data.url ?? "").trim() || null;
+        if (
+          (seg?.type === "video" || seg?.type === "file") &&
+          seg.data &&
+          this.matchesTargetVideoSegment(item, seg.data)
+        ) {
+          const hit = await this.extractVideoUrlFromMatchedSegment(scopeKey, seg.type, seg.data);
+          if (hit) return hit;
         }
         if (seg?.type === "forward") {
           const nid = String(seg.data?.id ?? "").trim();
@@ -1395,22 +1515,38 @@ export class MediaResolver {
     }
 
     for (const nid of nestedFwdIds) {
-      const found = await this.searchVideoUrlInForwardTree(item, nid, depth + 1, visited);
+      const found = await this.searchVideoUrlInForwardTree(item, scopeKey, nid, depth + 1, visited);
       if (found) return found;
     }
     return null;
   }
 
-  /** 第 2 级视频复活：当缓存 URL 过期 (-5503007) 时，按源 msg_id / forward_id 重新向 SnowLuma 拉取重签后的视频直链 */
+  /** 第 2 级视频复活：当缓存 URL 过期 (-5503007 或群文件 FTN 链接失效) 时，向 SnowLuma 重签直链 */
   private async refreshExpiredVideoUrlFromSnowLuma(
     item: MediaItemRow,
     scopeKey: string,
   ): Promise<string | null> {
+    // 0. 群文件视频优先直接调 /get_group_file_url 换取最新 FTN 下载签名直链
+    if (
+      scopeKey.startsWith("group:") &&
+      item.file_ref &&
+      (item.file_ref.startsWith("/") || Boolean(item.file_name))
+    ) {
+      const freshGroupUrl = await this.fetchFreshGroupFileUrl(scopeKey, item.file_ref);
+      if (freshGroupUrl) return freshGroupUrl;
+    }
+
     const visited = new Set<string>();
 
     // 1. 若入库时已知直接所属的合并转发节点 forward_id，优先精准展开该节点
     if (item.source_forward_id) {
-      const fromFwd = await this.searchVideoUrlInForwardTree(item, item.source_forward_id, 0, visited);
+      const fromFwd = await this.searchVideoUrlInForwardTree(
+        item,
+        scopeKey,
+        item.source_forward_id,
+        0,
+        visited,
+      );
       if (fromFwd) return fromFwd;
     }
 
@@ -1450,15 +1586,20 @@ export class MediaResolver {
       ? (msgData.message as Array<{ type?: string; data?: Record<string, unknown> }>)
       : [];
     for (const seg of segs) {
-      if (seg?.type === "video" && seg.data && this.matchesTargetVideoSegment(item, seg.data)) {
-        return String(seg.data.url ?? "").trim() || null;
+      if (
+        (seg?.type === "video" || seg?.type === "file") &&
+        seg.data &&
+        this.matchesTargetVideoSegment(item, seg.data)
+      ) {
+        const hit = await this.extractVideoUrlFromMatchedSegment(scopeKey, seg.type, seg.data);
+        if (hit) return hit;
       }
     }
     for (const seg of segs) {
       if (seg?.type === "forward") {
         const fid = String(seg.data?.id ?? "").trim();
         if (fid) {
-          const fromNested = await this.searchVideoUrlInForwardTree(item, fid, 0, visited);
+          const fromNested = await this.searchVideoUrlInForwardTree(item, scopeKey, fid, 0, visited);
           if (fromNested) return fromNested;
         }
       }
@@ -1586,9 +1727,12 @@ export class MediaResolver {
       const rawBytes = rawStat.size;
       const finalMp4Path = path.join(cacheDir, `${item.media_id}.mp4`);
       const directThreshold = Math.min(this.directVideoMaxBytes, maxModelBytes);
+      const requiresContainerTranscode =
+        !this.isFileValidMp4(rawSourcePath) ||
+        /\.(?:mov|webm|mkv)$/i.test(item.file_name ?? "");
 
-      // 原片 <= 20MB：零转码开销，直接落盘供多模态 read_file 原生观看
-      if (rawBytes <= directThreshold) {
+      // 原生 MP4 且 <= 20MB：零转码开销，直接落盘供多模态 read_file 原生观看
+      if (!requiresContainerTranscode && rawBytes <= directThreshold) {
         if (shouldDeleteRawSource) {
           fs.renameSync(rawSourcePath, finalMp4Path);
           shouldDeleteRawSource = false;

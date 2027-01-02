@@ -6,7 +6,12 @@ import WebSocket from "ws";
 import type { ConfigManager } from "../config.ts";
 import type { RuntimeDB } from "../db.ts";
 import { normalizeCardTargetUrl, stripTrackingUrlParams } from "./card-inspector.ts";
-import { formatHumanBytes, sanitizeSafeFileName, type MediaResolver } from "./media-resolver.ts";
+import {
+  classifyGroupFileMediaKind,
+  formatHumanBytes,
+  sanitizeSafeFileName,
+  type MediaResolver,
+} from "./media-resolver.ts";
 
 export interface OneBotSegment {
   type: string;
@@ -1377,7 +1382,14 @@ export class OneBotClient extends EventEmitter {
       return { senderId: "", senderName: "", snippet: "", recalled: true };
     }
     const localHit = this.db.getMessageByPlatformId(scopeKey, replyMsgId);
-    if (localHit) {
+    const hasLegacyUnindexedGroupMediaFile =
+      Boolean(localHit) &&
+      !skipRemoteLookup &&
+      /\[群文件:\s*"[^"]+\.(?:mp4|mov|m4v|webm|mkv|png|jpe?g|webp|gif)"/i.test(
+        localHit!.rendered_text,
+      ) &&
+      !/\bid=(?:vid|img)_/.test(localHit!.rendered_text);
+    if (localHit && !hasLegacyUnindexedGroupMediaFile) {
       let snip = localHit.rendered_text.slice(0, 240).replace(/"\]/g, "”］");
       const hasLegacyUnexpandedFwd =
         localHit.rendered_text.includes("[合并转发") &&
@@ -1420,6 +1432,27 @@ export class OneBotClient extends EventEmitter {
             if (s.type === "text") return String(s.data?.text ?? "");
             if (s.type === "json") return parseJsonCardSummary(String(s.data?.data ?? ""));
             if (s.type === "forward") return `[合并转发]`;
+            if (s.type === "file") {
+              const rawName = String(s.data?.name ?? s.data?.file ?? "file.bin");
+              const safeName = sanitizeSafeFileName(rawName, "file.bin");
+              const fileSize = Number(s.data?.file_size ?? s.data?.size ?? 0);
+              const groupMediaKind = scopeKey.startsWith("group:")
+                ? classifyGroupFileMediaKind(safeName)
+                : null;
+              if (groupMediaKind) {
+                const reg = this.mediaResolver.registerInboundMedia(scopeKey, {
+                  kind: groupMediaKind,
+                  fileRef: String(s.data?.file_id ?? s.data?.id ?? "").trim(),
+                  fileName: safeName,
+                  fileHash: String(s.data?.file_hash ?? "").trim(),
+                  url: String(s.data?.url ?? "").trim(),
+                  sizeBytes: fileSize,
+                  sourceMsgId: replyMsgId,
+                });
+                return reg.placeholderText;
+              }
+              return `[群文件: "${safeName}" (${formatHumanBytes(fileSize)})]`;
+            }
             return `[${s.type}]`;
           })
           .join("")
@@ -1532,6 +1565,47 @@ export class OneBotClient extends EventEmitter {
       }
       if (t === "json") {
         parts.push(parseJsonCardSummary(String(d.data ?? "")));
+        continue;
+      }
+      if (t === "file") {
+        const rawName = String(d.name ?? d.file ?? "file.bin");
+        const safeName = sanitizeSafeFileName(rawName, "file.bin");
+        const fileSize = Number(d.file_size ?? d.size ?? 0);
+        const fileId = String(d.file_id ?? d.id ?? "").trim();
+        const fileHash = String(d.file_hash ?? "").trim();
+        const url = String(d.url ?? "").trim();
+        if (!scopeKey.startsWith("group:")) {
+          const reg = this.mediaResolver.registerInboundMedia(scopeKey, {
+            kind: "file",
+            fileRef: fileId,
+            fileName: safeName,
+            fileHash,
+            url,
+            sizeBytes: fileSize,
+            sourceMsgId: opts.sourceMsgId,
+            sourceForwardId: opts.sourceForwardId,
+          });
+          mediaIdsOut.push(reg.mediaId);
+          parts.push(reg.placeholderText);
+        } else {
+          const groupMediaKind = classifyGroupFileMediaKind(safeName);
+          if (groupMediaKind) {
+            const reg = this.mediaResolver.registerInboundMedia(scopeKey, {
+              kind: groupMediaKind,
+              fileRef: fileId,
+              fileName: safeName,
+              fileHash,
+              url,
+              sizeBytes: fileSize,
+              sourceMsgId: opts.sourceMsgId,
+              sourceForwardId: opts.sourceForwardId,
+            });
+            mediaIdsOut.push(reg.mediaId);
+            parts.push(reg.placeholderText);
+          } else {
+            parts.push(`[群文件: "${safeName}" (${formatHumanBytes(fileSize)})]`);
+          }
+        }
         continue;
       }
       if (t === "forward") {
@@ -1979,11 +2053,27 @@ export class OneBotClient extends EventEmitter {
             fileHash,
             url,
             sizeBytes: fileSize,
+            sourceMsgId: platformMsgId,
           });
           mediaIds.push(reg.mediaId);
           renderedParts.push(reg.placeholderText);
         } else {
-          renderedParts.push(`[群文件: "${safeName}" (${formatHumanBytes(fileSize)})]`);
+          const groupMediaKind = classifyGroupFileMediaKind(safeName);
+          if (groupMediaKind) {
+            const reg = this.mediaResolver.registerInboundMedia(scopeKey, {
+              kind: groupMediaKind,
+              fileRef: fileId,
+              fileName: safeName,
+              fileHash,
+              url,
+              sizeBytes: fileSize,
+              sourceMsgId: platformMsgId,
+            });
+            mediaIds.push(reg.mediaId);
+            renderedParts.push(reg.placeholderText);
+          } else {
+            renderedParts.push(`[群文件: "${safeName}" (${formatHumanBytes(fileSize)})]`);
+          }
         }
         continue;
       }

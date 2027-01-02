@@ -237,7 +237,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_prepare_media",
     description:
-      "按需将当前会话中的 [图片(id=...)] / [语音(id=...)] / [短视频(id=...)]、本会话之前发出的 AI 绘画 (gen_xxx) / 草稿图 (img_draft_xxx) 或当前会话可用表情包图库原图 (stk_<32位md5> 或直接传 32位 md5) 物化到本地缓存目录，返回可供 read_file 读取的绝对路径（对超清静态大图或报错截图角落小字，可可选传 crop_region='x,y,width,height' 裁剪高清局部）。看过/听过之前严禁瞎猜画面或语音内容（注：私聊收到的 [私聊文件(id=fil_xxx)] 请调用 qq_prepare_file）。",
+      "按需将当前会话中的 [图片(id=...)] / [语音(id=...)] / [短视频(id=...)]（含以群文件形式发在群里的 .mp4/.mov/.webm/.mkv 视频及原图文件）、本会话之前发出的 AI 绘画 (gen_xxx) / 草稿图 (img_draft_xxx) 或当前会话可用表情包图库原图 (stk_<32位md5> 或直接传 32位 md5) 物化到本地缓存目录，返回可供 read_file 读取的绝对路径（对超清静态大图或报错截图角落小字，可可选传 crop_region='x,y,width,height' 裁剪高清局部）。看过/听过之前严禁瞎猜画面或语音内容（注：私聊收到的 [私聊文件(id=fil_xxx)] 请调用 qq_prepare_file）。",
     inputSchema: {
       type: "object",
       properties: {
