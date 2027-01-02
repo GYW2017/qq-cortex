@@ -2,6 +2,13 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.6] - 2027-01-02
+
+### Fixed & Improved
+- **Focused Morning Brief Search Budget, Activity-Aware Streaming Watchdog & Partial-Stream Salvage (`src/drivers/grok-search.ts`)**:
+  - Added an explicit `6–9` query `SEARCH BUDGET & SPEED RULE` (batching broad topic queries and avoiding slow `open_page` deep crawls when search snippets already confirm facts and primary URLs) to `buildMorningDigestInstructions`, preventing `grok-4.7-build-fast` from running 30+ sequential `web_search`/`open_page` calls that stretched generation past 3 minutes.
+  - Replaced the fixed `180s` `execFile` wall-clock timeout in `grokGenerateMorningDigest` with an activity-aware streaming subprocess runner (`runStreamingGrokCliProcess`: `180s` per-event idle watchdog + `360s` total ceiling + `8 MiB` stream buffer + completed `assistant` digest salvage + granular `429` / auth / proxy / timeout diagnostics), and normalized all Grok CLI `--cwd` paths via `path.resolve`.
+
 ## [2.18.5] - 2027-01-01
 
 ### Added & Improved
