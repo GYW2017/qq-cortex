@@ -513,7 +513,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_inspect_card",
     description:
-      "按需点开并解析当前会话中的链接或分享卡片/小程序卡片（全面支持：① X / Twitter 推文 x.com / twitter.com / t.co 的原生视频、动图与多张配图；② B 站小程序、b23.tv/bili2233.cn 短链、BV 号视频；③ YouTube / Shorts / youtu.be / TikTok 短视频［需本机 yt-dlp］；④ 知乎/公众号/GitHub/新闻等常规网页卡片）。对于 X 推文视频、B 站及外站中短视频（默认 ≤8 分钟），会自动将音画合一 MP4 视频（及 X 多图原图）下载到当前会话沙箱——拿到返回的本地 .mp4 或图片路径后，你必须立即调用 read_file 亲自看完视频真实画面变化、听清配音/音效后再回答（严禁未读原片仅凭文字或评论区盲猜）；超长视频自动返回简介、字幕与热评省流摘要。可传入链接 url（或 BV 号），也可传包含或引用该链接/卡片的 msg_id。",
+      "按需点开并解析当前会话中的链接或分享卡片/小程序卡片（全面支持：① GitHub 仓库主页/分支目录树+完整 README、/blob/ 单文件源码［支持 #L行号锚点］、/commit/ 原始 .patch 逐行 Diff、Issue/PR/Release/Gist；② 微信公众号 mp.weixin.qq.com 图文与纯图版多页 2×2 拼图；③ X / Twitter 推文 x.com / twitter.com / t.co 的原生视频、动图与多张配图；④ B 站小程序、b23.tv/bili2233.cn 短链、BV 号视频；⑤ YouTube / Shorts / youtu.be / TikTok 短视频［需本机 yt-dlp］；⑥ Reddit/HuggingFace/arXiv/知乎/新闻等海内外网页卡片）。对于 X 推文视频、B 站及外站中短视频（默认 ≤8 分钟），会自动将音画合一 MP4（及配图）下载到当前会话沙箱——拿到本地 .mp4 或图片/长文 .md 路径后，请立即调用 read_file 亲自读完再回答；若遇到纯前端 JS 动态渲染的 SPA 空壳网页（静态 HTML 无正文且 search_web 未收录），请主动调用 qq_browser_game 启动无头浏览器实机渲染读取页面，无需等群友提醒。可传入链接 url（或 BV 号），也可传包含或引用该链接/卡片的 msg_id。",
     inputSchema: {
       type: "object",
       properties: {
@@ -879,7 +879,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "qq_browser_game",
     description:
-      "【非阻塞后台无头浏览器游戏与网页交互试玩分身工具（主对话零阻塞 · 零个人 Cookie 隔离沙箱 · 群友可共玩同一局）】在守护进程后台拉起或操控独立的隔离无头浏览器分身，打开公网网页亲自点击/拖拽/按键试玩网页 Demo、Web 小应用或网页游戏（如群友自制网页 Demo 上手实测锐评、打牌、2048、扫雷、汉兜/Wordle、数独、人生重开模拟器、文字冒险等）。调用后毫秒级异步返回，主对话先简短回一句预告即可立刻结束本轮，完全不阻塞聊天！分身完成交互后会自动带着 1280x800 真实网页实况截图唤醒你汇报，且网页标签页在后台保活 15 分钟支持多回合续玩。注意：凡需打开网页交互试玩或截图，一律调本工具，严禁在主对话调用内置 invoke_subagent('browser')（无头 CLI 下不可用且会阻塞队列）。",
+      "【非阻塞后台无头浏览器网页实机渲染、交互评测与游戏分身工具（主对话零阻塞 · 零个人 Cookie 隔离沙箱 · 群友可共玩同一局）】在守护进程后台拉起或操控独立的隔离无头浏览器分身，适用于：① 当 qq_inspect_card 提示目标网页属于纯前端 JS 动态渲染（SPA 空壳页、静态抓不到正文且搜索引擎未收录）时，主动打开公网网页实机渲染提取完整正文并截图汇报；② 打开群友发来的网页 Demo、Web 小应用或网页游戏亲自点击/拖拽/按键试玩（如上手实测锐评、打牌、2048、扫雷、汉兜/Wordle、数独、文字冒险等）。调用后毫秒级异步返回，主对话先简短回一句预告即可立刻结束本轮，完全不阻塞聊天！分身完成渲染/交互后会自动带着 1280x800 真实网页实况截图与页面提取文本唤醒你汇报，且标签页在后台保活 15 分钟支持多回合续操作。注意：凡需无头浏览器渲染网页或交互截图，一律调本工具，严禁在主对话调用内置 invoke_subagent('browser')（无头 CLI 下不可用且会阻塞队列）。",
     inputSchema: {
       type: "object",
       properties: {

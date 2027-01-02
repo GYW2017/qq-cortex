@@ -1462,17 +1462,20 @@ export class DrawingManager {
         if (!fs.existsSync(grokBin)) {
           return { ok: false, latencyMs: 0, detail: `未找到官方 Grok CLI 可执行文件 (${grokBin})` };
         }
-        const proxyUrl =
-          process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "http://127.0.0.1:7897";
+        const proxyUrl = String(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "").trim();
         const noProxy = process.env.NO_PROXY || "localhost,127.0.0.1,::1";
         const { stdout } = await execFileAsync(grokBin, ["models"], {
           timeout: 12_000,
           windowsHide: true,
           env: {
             ...process.env,
-            HTTP_PROXY: proxyUrl,
-            HTTPS_PROXY: proxyUrl,
-            ALL_PROXY: proxyUrl,
+            ...(proxyUrl
+              ? {
+                  HTTP_PROXY: proxyUrl,
+                  HTTPS_PROXY: proxyUrl,
+                  ALL_PROXY: proxyUrl,
+                }
+              : {}),
             NO_PROXY: noProxy,
           },
         });
@@ -2155,11 +2158,9 @@ export class DrawingManager {
   ): Promise<Buffer> {
     const grokBin = this.resolveGrokCliExecutable(entry.baseUrl);
     const model = entry.model.trim() || "grok-4.7-build-fast";
-    const proxyUrl =
-      cfg?.network?.proxy_url ||
-      process.env.HTTPS_PROXY ||
-      process.env.HTTP_PROXY ||
-      "http://127.0.0.1:7897";
+    const proxyUrl = String(
+      cfg?.network?.proxy_url || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "",
+    ).trim();
     const noProxy = cfg?.network?.no_proxy || process.env.NO_PROXY || "localhost,127.0.0.1,::1";
     const workDir = path.join(this.rootDir, "data", "state", "grok_cli_workdir");
     fs.mkdirSync(workDir, { recursive: true });

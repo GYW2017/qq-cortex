@@ -8,8 +8,8 @@ primary_name = "小助手"
 aliases = [ "小助手", "AI助手" ]
 
 [network]
-# 若你的 Agent CLI 需要走本地代理访问模型服务则保留，直连环境可改为空字符串 ""
-proxy_url = "http://127.0.0.1:7897"
+# 可选：若你的环境需要经代理访问模型或海外站点可在此填入代理地址，直连环境保持空字符串 ""
+proxy_url = ""
 no_proxy = "localhost,127.0.0.1,::1"
 snowluma_ws = "ws://127.0.0.1:3002"
 snowluma_http = "http://127.0.0.1:3003"

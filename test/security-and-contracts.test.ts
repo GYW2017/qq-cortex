@@ -3399,6 +3399,7 @@ test("17. Drawing fallback chain: delayed cooldown, original-image interception,
     assert.equal(dBeforeGrok.decision, "deny");
     assert.ok(dBeforeGrok.reason?.includes("qq_draw_fallback"));
 
+    cfgMgr.snapshot.config.network.proxy_url = "http://127.0.0.1:18080";
     // 3b. Calling qq_draw_fallback tries #1 grok_cli_direct first; when Grok CLI fails, it records grok_cli_direct as failed and unlocks #2 generate_image!
     const tier1Res = await qqMcp.drawWithFallbackChain(turn, {
       prompt: "Add a bright red Santa hat on top",
@@ -3490,7 +3491,7 @@ test("17. Drawing fallback chain: delayed cooldown, original-image interception,
     assert.equal(dAfterCommit.decision, "deny");
     assert.ok(dAfterCommit.reason?.includes("冷却中"));
     assert.equal(grokCliCalls.length, 1);
-    assert.equal(grokCliCalls[0]!.proxyUrl, "http://127.0.0.1:7897");
+    assert.equal(grokCliCalls[0]!.proxyUrl, "http://127.0.0.1:18080");
     assert.equal(grokCliCalls[0]!.refCount, 1);
 
     // Owner calling qq_draw_fallback directly succeeds on #1 grok_cli_direct when Grok CLI has quota!

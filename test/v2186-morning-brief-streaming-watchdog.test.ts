@@ -12,7 +12,7 @@ import {
 } from "../src/drivers/grok-search.ts";
 
 test("v2.18.6-1: Grok CLI command builders resolve absolute --cwd on relative rootDir and include morning brief search budget rule", () => {
-  const net = { proxy_url: "http://127.0.0.1:7897", no_proxy: "localhost,127.0.0.1" };
+  const net = { proxy_url: "http://127.0.0.1:18080", no_proxy: "localhost,127.0.0.1" };
   const c1 = grokMorningDigestCommand(".", net);
   const c2 = grokSearchCommand(".", net, "test");
   const c3 = grokXSearchCommand(".", net, { query: "test" });

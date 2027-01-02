@@ -180,7 +180,7 @@ function isPrivateOrLocalIp(ip: string): boolean {
   return false;
 }
 
-const BLOCKED_LOCAL_PORTS = new Set(["18790", "18791", "3002", "3003", "7897", "8766"]);
+const BLOCKED_LOCAL_PORTS = new Set(["18790", "18791", "3002", "3003", "8766"]);
 
 export function validatePublicGameUrl(rawUrl: string): { ok: boolean; normalizedUrl?: string; reason?: string } {
   const trimmed = String(rawUrl ?? "").trim();

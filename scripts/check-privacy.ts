@@ -79,6 +79,22 @@ function collectDynamicTerms(): DynamicTerm[] {
       }
       add(cfg?.grok_sync?.primary_news_group, "config.grok_sync.primary_news_group");
       add(cfg?.grok_sync?.fallback_news_group, "config.grok_sync.fallback_news_group");
+
+      const rawProxy = String(cfg?.network?.proxy_url ?? "").trim();
+      if (rawProxy) {
+        add(rawProxy, "config.network.proxy_url");
+        try {
+          const pu = new URL(rawProxy);
+          if (pu.host) add(pu.host, "config.network.proxy_url(host:port)");
+          if (pu.port && pu.port !== "80" && pu.port !== "443" && pu.port !== "18080") {
+            add(pu.port, "config.network.proxy_url(port)");
+          }
+          if (pu.username) add(decodeURIComponent(pu.username), "config.network.proxy_url(user)");
+          if (pu.password) add(decodeURIComponent(pu.password), "config.network.proxy_url(password)");
+        } catch {
+          // ignore malformed proxy_url
+        }
+      }
     } catch (err) {
       console.error(`[check-privacy] Failed to parse local config/config.toml:`, err);
       process.exit(2);

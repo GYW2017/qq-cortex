@@ -44,10 +44,10 @@ switch ($Service) {
         $pidFile = Join-Path $StateDir "daemon.pid"
 
         $cfgFile = Join-Path $RootDir "config\config.toml"
-        $cfgProxy = "http://127.0.0.1:7897"
+        $cfgProxy = ""
         if (Test-Path $cfgFile) {
             $m = Select-String -Path $cfgFile -Pattern '^\s*proxy_url\s*=\s*"([^"]*)"' | Select-Object -First 1
-            if ($m) { $cfgProxy = $m.Matches[0].Groups[1].Value }
+            if ($m) { $cfgProxy = $m.Matches[0].Groups[1].Value.Trim() }
         }
 
         $env:NODE_NO_WARNINGS = "1"

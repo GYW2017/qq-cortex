@@ -589,13 +589,13 @@ test("v2.17.0-5: Subprocess env allowlist strips ambient secrets, per-process IP
     CUSTOM_DB_PASSWORD: "should_never_leak_to_child_5",
   };
   const cleanEnv = buildAllowlistedChildEnv(
-    { proxy_url: "http://127.0.0.1:7897", no_proxy: "localhost,127.0.0.1" },
+    { proxy_url: "http://127.0.0.1:18080", no_proxy: "localhost,127.0.0.1" },
     { BOT_AGY_PROC_GEN: "proc_unit_1" },
     pollutedHostEnv,
   );
   assert.equal(cleanEnv.PATH, "/usr/local/bin:/usr/bin");
   assert.equal(cleanEnv.USERPROFILE, "C:\\Users\\demo");
-  assert.equal(cleanEnv.HTTPS_PROXY, "http://127.0.0.1:7897");
+  assert.equal(cleanEnv.HTTPS_PROXY, "http://127.0.0.1:18080");
   assert.equal(cleanEnv.BOT_AGY_PROC_GEN, "proc_unit_1");
   assert.equal(cleanEnv.OPENAI_API_KEY, undefined);
   assert.equal(cleanEnv.GITHUB_TOKEN, undefined);

@@ -27,13 +27,15 @@ if (Test-LocalPort 8001) {
     throw "Another bot service is still listening on :8001! Stop the conflicting bot process before starting BotAgy_Daemon."
 }
 
-if (-not (Test-LocalPort 7897)) {
-    Write-Warning "Local proxy 127.0.0.1:7897 is NOT listening. If your agent CLI requires a proxy, make sure it is up."
-}
-
 # 1. 若本机注册了配套 OneBot / 可选桥接计划任务，按配置按需确保在线（纯本机早报模式不再自动拉起旧版 :8766 桥接与公网隧道）
 $cfgTomlPath = Join-Path $RootDir "config\config.toml"
 $cfgRaw = if (Test-Path $cfgTomlPath) { Get-Content -Path $cfgTomlPath -Raw -ErrorAction SilentlyContinue } else { "" }
+if ($cfgRaw -match '(?m)^\s*proxy_url\s*=\s*"https?://(?:127\.0\.0\.1|localhost):(\d+)') {
+    $cfgProxyPort = [int]$Matches[1]
+    if (-not (Test-LocalPort $cfgProxyPort)) {
+        Write-Warning "Configured local proxy port :$cfgProxyPort is NOT listening. If your agent CLI requires a proxy, make sure it is up."
+    }
+}
 $useLegacyBridge = $cfgRaw -match '(?m)^\s*bridge_health_url\s*=\s*"https?://[^"]*:8766'
 $useLegacyTunnel = (-not $SkipTunnel) -and ($cfgRaw -match '(?m)^\s*tunnel_log_path\s*=\s*"[^"]+"')
 

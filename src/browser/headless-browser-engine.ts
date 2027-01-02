@@ -4,7 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-const BLOCKED_PORTS = new Set(["18790", "18791", "3002", "3003", "7897", "8766"]);
+const BLOCKED_PORTS = new Set(["18790", "18791", "3002", "3003", "8766"]);
 const VIEWPORT_WIDTH = 1280;
 const VIEWPORT_HEIGHT = 800;
 
@@ -141,6 +141,7 @@ export class HeadlessBrowserSession {
   readonly sessionId: string;
   readonly screenshotDir: string;
   private readonly proxyUrl: string;
+  private readonly proxyPort: string;
   private readonly staticFixtures?: Readonly<Record<string, string>>;
 
   // Typed loosely at field boundary so playwright-core stays 100% lazy-imported
@@ -170,6 +171,15 @@ export class HeadlessBrowserSession {
     this.sessionId = opts.sessionId;
     this.screenshotDir = path.resolve(opts.screenshotDir);
     this.proxyUrl = String(opts.proxyUrl ?? "").trim();
+    let parsedProxyPort = "";
+    if (this.proxyUrl) {
+      try {
+        parsedProxyPort = new URL(this.proxyUrl).port;
+      } catch {
+        parsedProxyPort = "";
+      }
+    }
+    this.proxyPort = parsedProxyPort;
     this.staticFixtures = opts.staticFixtures;
     fs.mkdirSync(this.screenshotDir, { recursive: true });
   }
@@ -215,7 +225,7 @@ export class HeadlessBrowserSession {
     if (parsed.username || parsed.password) {
       return { ok: false, reason: "URL credentials prohibited" };
     }
-    if (parsed.port && BLOCKED_PORTS.has(parsed.port)) {
+    if (parsed.port && (BLOCKED_PORTS.has(parsed.port) || (this.proxyPort && parsed.port === this.proxyPort))) {
       return { ok: false, reason: `protected port ${parsed.port}` };
     }
 

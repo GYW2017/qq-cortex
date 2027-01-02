@@ -2,6 +2,15 @@
 
 All notable changes to **qq-cortex** are documented in this file.
 
+## [2.18.9] - 2027-01-03
+
+### Added & Improved
+- **Overseas Tech/Community Proxy Allowlist, Structured GitHub Deep Inspector & Proactive SPA Headless-Browser Guidance (`src/qq/card-inspector.ts` / `src/mcp/router.ts`)**:
+  - Expanded `PINNED_FOREIGN_PROXY_DOMAINS` in `CardInspector` to cover mainstream overseas developer, AI, research, package-registry, and community domains (`github.com`, `githubusercontent.com`, `gitlab.com`, `huggingface.co`, `arxiv.org`, `reddit.com`, `wikipedia.org`, `stackoverflow.com`, `npmjs.com`, `pypi.org`, `crates.io`, `medium.com`, `substack.com`, `news.ycombinator.com`, etc.) when `network.proxy_url` is configured, while keeping unlisted domains strictly on socket `lookup`-pinned direct connections and sanitizing proxy socket error strings so proxy host/port details are never echoed.
+  - Added `parseGitHubTarget` and `inspectGitHubUrl`: natively parses GitHub repository/tree pages (metadata, stars/language/license, directory listing, and full `README.md` with automatic `raw.githubusercontent.com` + HTML `<article>` fallback on anonymous `403/429` API rate limits and `.md` persistence for long READMEs), single source files (`/blob/` & `raw.githubusercontent.com` with `#Lstart-Lend` line-anchor extraction), commit `.patch` unified diffs, Issues/PRs, Releases, and Gists, plus CJK fullwidth punctuation boundary trimming in `normalizeCardTargetUrl`.
+  - Added automatic SPA empty-shell detection and updated `qq_inspect_card` / `qq_browser_game` tool prompts so pure client-rendered SPA pages without static HTML text proactively guide the agent to render and read via `qq_browser_game`.
+  - Sanitized `config/config.example.toml` (`network.proxy_url = ""`) and extended `scripts/check-privacy.ts` to dynamically scan for local `config.network.proxy_url` endpoints/ports.
+
 ## [2.18.8] - 2027-01-02
 
 ### Added & Improved

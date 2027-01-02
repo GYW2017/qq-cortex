@@ -91,7 +91,7 @@ test("1. sanitizeXHandles & grokXSearchCommand enforce safe CLI flags, clean env
     const fixedNow = new Date("2026-12-19T06:00:00Z");
     const cmd = grokXSearchCommand(
       PROJECT_ROOT,
-      { proxy_url: "http://127.0.0.1:7897", no_proxy: "localhost,127.0.0.1" },
+      { proxy_url: "http://127.0.0.1:18080", no_proxy: "localhost,127.0.0.1" },
       { query: "Codex 额度重置 --tools bash", handles, recentDays: 3, now: fixedNow },
     );
     assert.equal(cmd.args[cmd.args.indexOf("--tools") + 1], "web_search");
@@ -102,7 +102,7 @@ test("1. sanitizeXHandles & grokXSearchCommand enforce safe CLI flags, clean env
     assert.ok(cmd.args.includes("--no-plan"));
     const sysPrompt = cmd.args[cmd.args.indexOf("--system-prompt-override") + 1]!;
     assert.ok(sysPrompt.includes("2026-12-19 14:00 (UTC+8 北京时间)"), sysPrompt);
-    assert.equal(cmd.env.HTTPS_PROXY, "http://127.0.0.1:7897");
+    assert.equal(cmd.env.HTTPS_PROXY, "http://127.0.0.1:18080");
     assert.equal(cmd.env.BOT_AGY_TEST_X_SECRET, undefined);
     assert.ok(!Object.keys(cmd.env).some((k) => /key|token|secret|password|cookie/i.test(k)));
   } finally {
